@@ -9,6 +9,8 @@ import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 
 data class Song(
     val id: Long,
@@ -36,10 +38,28 @@ data class Song(
         const val SOURCE_SD = "SD card"
     }
 
-    val albumArtUri: Uri
-        get() = ContentUris.withAppendedId(
-            Uri.parse("content://media/external/audio/albumart"), albumId
-        )
+    /**
+     * True only when MediaStore gave this song a real album id.
+     * Folder (SAF) songs and playlist entries carry albumId 0, which
+     * is not a real album: building an ".../albumart/0" URI for them
+     * made the player metadata claim artwork exists, so the lock
+     * screen / queue / widgets tried to decode a bogus URI (and on
+     * some providers got a generic placeholder) instead of falling
+     * back to the companion face right away.
+     */
+    val hasAlbumArt: Boolean
+        get() = albumId > 0L
+
+    /** Album artwork URI, or null when there is no album art. */
+    val albumArtUri: Uri?
+        get() = if (hasAlbumArt) {
+            ContentUris.withAppendedId(
+                Uri.parse("content://media/external/audio/albumart"),
+                albumId
+            )
+        } else {
+            null
+        }
 }
 
 object MusicRepository {
@@ -337,6 +357,51 @@ object MusicRepository {
     }
 }
 
+/**
+ * One song of the persisted playback queue (see
+ * [HibikiPrefs.savePersistedQueueItems]). Everything needed to rebuild
+ * the MediaItem after process death without rescanning the library:
+ * [mediaId] is the original MediaItem id (the song id as a string),
+ * [uri] the playable content URI, plus display metadata. [durationMs]
+ * is 0 when unknown (the player re-derives it on prepare anyway).
+ * [artworkUri] is null when the song has no album art.
+ */
+data class PersistedQueueItem(
+    val mediaId: String,
+    val uri: String,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val durationMs: Long,
+    val artworkUri: String?
+) {
+    /** Numeric song id, null if the media id was not a song id. */
+    val songId: Long?
+        get() = mediaId.toLongOrNull()
+}
+
+/**
+ * The persisted queue plus where playback left off. [currentIndex] is
+ * an index into [items] (already adjusted if the queue was windowed
+ * for storage), [positionMs] the saved position inside that song.
+ * [repeatMode] is the raw Player.REPEAT_MODE_* value (0 off, 1 all,
+ * 2 one), stored as an Int so this file needs no media3 dependency.
+ * [currentIsFavorite] is a snapshot only: favorites themselves live in
+ * [HibikiPrefs.favorites] and stay authoritative on restore, so a
+ * favorite toggled after the snapshot is never overwritten.
+ */
+data class PersistedQueue(
+    val items: List<PersistedQueueItem>,
+    val currentIndex: Int,
+    val positionMs: Long,
+    val shuffleEnabled: Boolean,
+    val repeatMode: Int,
+    val currentIsFavorite: Boolean
+) {
+    val currentItem: PersistedQueueItem?
+        get() = items.getOrNull(currentIndex)
+}
+
 /** Small SharedPreferences store: favorites, recents, EQ preset. */
 class HibikiPrefs(context: Context) {
     private val prefs = context.getSharedPreferences("hibiki_prefs", Context.MODE_PRIVATE)
@@ -484,6 +549,146 @@ class HibikiPrefs(context: Context) {
         prefs.edit().putInt(KEY_TERMS_VERSION, version).apply()
     }
 
+    /**
+     * Sleep timer, owned by PlaybackService and persisted here so it
+     * survives the UI (and the process) going away. The UI only writes
+     * these keys; the service polls and acts on them.
+     * [sleepEndsAtMs] is an epoch-ms deadline, 0 = no timed timer.
+     * [sleepAtEndOfSong] arms pause-at-end for [sleepEndSongId]
+     * (-1 = unknown / not armed). The two modes are exclusive.
+     */
+    fun sleepEndsAtMs(): Long = prefs.getLong(KEY_SLEEP_ENDS_AT, 0L)
+    fun setSleepEndsAtMs(endsAtMs: Long) {
+        prefs.edit().putLong(KEY_SLEEP_ENDS_AT, endsAtMs).apply()
+    }
+    fun sleepAtEndOfSong(): Boolean = prefs.getBoolean(KEY_SLEEP_END_OF_SONG, false)
+    fun setSleepAtEndOfSong(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SLEEP_END_OF_SONG, enabled).apply()
+    }
+    fun sleepEndSongId(): Long = prefs.getLong(KEY_SLEEP_END_SONG_ID, -1L)
+    fun setSleepEndSongId(songId: Long) {
+        prefs.edit().putLong(KEY_SLEEP_END_SONG_ID, songId).apply()
+    }
+    /** Clear every sleep timer mode in one edit. */
+    fun clearSleepTimer() {
+        prefs.edit()
+            .putLong(KEY_SLEEP_ENDS_AT, 0L)
+            .putBoolean(KEY_SLEEP_END_OF_SONG, false)
+            .putLong(KEY_SLEEP_END_SONG_ID, -1L)
+            .apply()
+    }
+
+    /**
+     * Persisted playback queue, owned by PlaybackService (it sees
+     * every queue change, whoever made it) and read back by the
+     * widgets when no live session queue exists, e.g. after process
+     * death. Split in two so the cheap part stays cheap: the item
+     * list is one JSON string rewritten only when the queue itself
+     * changes, while index / position / shuffle / repeat are plain
+     * primitives rewritten on pause, seek, track change and a slow
+     * tick while playing. apply() keeps every write off the caller's
+     * critical path; the worst case after a hard kill is losing the
+     * last few seconds of position, never a corrupt queue.
+     */
+    fun savePersistedQueueItems(items: List<PersistedQueueItem>) {
+        if (items.isEmpty()) {
+            clearPersistedQueue()
+            return
+        }
+        val array = JSONArray()
+        for (item in items) {
+            val obj = JSONObject()
+            obj.put("id", item.mediaId)
+            obj.put("uri", item.uri)
+            obj.put("title", item.title)
+            obj.put("artist", item.artist)
+            obj.put("album", item.album)
+            obj.put("dur", item.durationMs)
+            if (item.artworkUri != null) obj.put("art", item.artworkUri)
+            array.put(obj)
+        }
+        val root = JSONObject()
+        root.put("v", 1)
+        root.put("items", array)
+        prefs.edit().putString(KEY_QUEUE_ITEMS_JSON, root.toString()).apply()
+    }
+
+    /**
+     * Save where playback left off. [currentIndex] must index into
+     * the items last given to [savePersistedQueueItems] (the service
+     * adjusts it when it windows a very large queue for storage).
+     */
+    fun savePersistedQueueState(
+        currentIndex: Int,
+        positionMs: Long,
+        shuffleEnabled: Boolean,
+        repeatMode: Int,
+        currentIsFavorite: Boolean
+    ) {
+        prefs.edit()
+            .putInt(KEY_QUEUE_INDEX, currentIndex)
+            .putLong(KEY_QUEUE_POSITION_MS, positionMs.coerceAtLeast(0L))
+            .putBoolean(KEY_QUEUE_SHUFFLE, shuffleEnabled)
+            .putInt(KEY_QUEUE_REPEAT, repeatMode)
+            .putBoolean(KEY_QUEUE_CURRENT_FAVORITE, currentIsFavorite)
+            .apply()
+    }
+
+    /** The persisted queue, or null if none / unreadable / empty. */
+    fun loadPersistedQueue(): PersistedQueue? {
+        val json = prefs.getString(KEY_QUEUE_ITEMS_JSON, null)
+            ?.takeIf { it.isNotBlank() } ?: return null
+        val items = try {
+            val array = JSONObject(json).optJSONArray("items")
+                ?: return null
+            (0 until array.length()).mapNotNull { i ->
+                val obj = array.optJSONObject(i) ?: return@mapNotNull null
+                val uri = obj.optString("uri")
+                if (uri.isBlank()) return@mapNotNull null
+                PersistedQueueItem(
+                    mediaId = obj.optString("id"),
+                    uri = uri,
+                    title = obj.optString("title")
+                        .ifBlank { "Unknown title" },
+                    artist = obj.optString("artist"),
+                    album = obj.optString("album"),
+                    durationMs = obj.optLong("dur", 0L).coerceAtLeast(0L),
+                    artworkUri = obj.optString("art")
+                        .takeIf { it.isNotBlank() }
+                )
+            }
+        } catch (e: Exception) {
+            // Corrupt / older-format JSON: no queue to restore.
+            return null
+        }
+        if (items.isEmpty()) return null
+        return PersistedQueue(
+            items = items,
+            currentIndex = prefs.getInt(KEY_QUEUE_INDEX, 0)
+                .coerceIn(0, items.lastIndex),
+            positionMs = prefs.getLong(KEY_QUEUE_POSITION_MS, 0L)
+                .coerceAtLeast(0L),
+            shuffleEnabled = prefs.getBoolean(KEY_QUEUE_SHUFFLE, false),
+            // Player.REPEAT_MODE_OFF / _ALL / _ONE are 0 / 1 / 2.
+            repeatMode = prefs.getInt(KEY_QUEUE_REPEAT, 0)
+                .takeIf { it in 0..2 } ?: 0,
+            currentIsFavorite =
+                prefs.getBoolean(KEY_QUEUE_CURRENT_FAVORITE, false)
+        )
+    }
+
+    /** Forget the persisted queue (queue cleared while service alive). */
+    fun clearPersistedQueue() {
+        prefs.edit()
+            .remove(KEY_QUEUE_ITEMS_JSON)
+            .remove(KEY_QUEUE_INDEX)
+            .remove(KEY_QUEUE_POSITION_MS)
+            .remove(KEY_QUEUE_SHUFFLE)
+            .remove(KEY_QUEUE_REPEAT)
+            .remove(KEY_QUEUE_CURRENT_FAVORITE)
+            .apply()
+    }
+
     fun effectValue(key: String, default: Float): Float = prefs.getFloat(key, default)
 
     fun setEffectValue(key: String, value: Float) {
@@ -518,6 +723,16 @@ class HibikiPrefs(context: Context) {
         private const val KEY_COMPANION = "companion_choice"
         private const val KEY_WAIFU_THEME = "waifu_theme_enabled"
         private const val KEY_WAIFU_BG_OPACITY = "waifu_bg_opacity"
+        private const val KEY_SLEEP_ENDS_AT = "sleep_ends_at_ms"
+        private const val KEY_SLEEP_END_OF_SONG = "sleep_at_end_of_song"
+        private const val KEY_SLEEP_END_SONG_ID = "sleep_end_song_id"
+        private const val KEY_QUEUE_ITEMS_JSON = "queue_items_json"
+        private const val KEY_QUEUE_INDEX = "queue_current_index"
+        private const val KEY_QUEUE_POSITION_MS = "queue_position_ms"
+        private const val KEY_QUEUE_SHUFFLE = "queue_shuffle"
+        private const val KEY_QUEUE_REPEAT = "queue_repeat_mode"
+        private const val KEY_QUEUE_CURRENT_FAVORITE =
+            "queue_current_is_favorite"
     }
 }
 

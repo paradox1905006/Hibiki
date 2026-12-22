@@ -1,0 +1,1 @@
+Re-check fixes: Custom EQ effects saved properly, pick .lrc lyrics in-app, greetings rotate always, Waifu widget face crop, lock screen face/hide sync, popup format metadata.

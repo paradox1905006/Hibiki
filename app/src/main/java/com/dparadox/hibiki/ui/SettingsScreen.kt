@@ -1,5 +1,8 @@
 package com.dparadox.hibiki.ui
 
+import android.content.ComponentName
+import android.content.Context
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -9,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -52,9 +56,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -72,6 +79,7 @@ import com.dparadox.hibiki.data.VisualizerColorMode
 import com.dparadox.hibiki.data.VisualizerSettingsStore
 import com.dparadox.hibiki.data.VisualizerStyle
 import com.dparadox.hibiki.player.FloatingVisualizer
+import com.dparadox.hibiki.player.HibikiWidgets
 import kotlin.math.roundToInt
 
 /**
@@ -120,6 +128,10 @@ fun SettingsScreen(
         Spacer(Modifier.height(22.dp))
         SettingsHeader("Companion")
         CompanionSettingsSection()
+
+        Spacer(Modifier.height(22.dp))
+        SettingsHeader("Launcher icon")
+        LauncherIconSection()
 
         Spacer(Modifier.height(22.dp))
         SettingsHeader("Appearance")
@@ -213,6 +225,10 @@ fun SettingsScreen(
         LockScreenToggle()
 
         Spacer(Modifier.height(22.dp))
+        SettingsHeader("Home screen widgets")
+        WidgetSettingsSection()
+
+        Spacer(Modifier.height(22.dp))
         SettingsHeader("Library")
         LibrarySettingsSection()
 
@@ -230,13 +246,13 @@ fun SettingsScreen(
         ) {
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                 Text(
-                    text = "Hibiki 0.4.3",
+                    text = "Hibiki 0.5.9",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "Fully offline music player. No internet " +
-                        "permission, no accounts, nothing leaves your phone.",
+                    text = "Offline music player. No accounts; internet " +
+                        "is used only to fetch lyrics when you ask.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -350,6 +366,10 @@ private fun CompanionSettingsSection() {
                                 )
                                 .clickable {
                                     CompanionStore.update(context, optionChoice)
+                                    // Widgets show the companion face /
+                                    // pose / greeting: re-render them
+                                    // with the new companion right away.
+                                    HibikiWidgets.refreshAll(context)
                                 }
                                 .padding(vertical = 10.dp, horizontal = 4.dp)
                                 .semantics {
@@ -458,6 +478,163 @@ private fun WaifuThemeControls(currentName: String) {
     }
 }
 
+/**
+ * Home-screen launcher icon picker (activity-alias). Exactly one
+ * alias stays enabled. Changing it can make the home-screen
+ * shortcut disappear and reappear, and some launchers drop the
+ * pinned shortcut, so the user confirms with that warning first.
+ */
+@Composable
+private fun LauncherIconSection() {
+    val context = LocalContext.current
+    val aliases: List<Pair<String, String>> = listOf(
+        "Default" to "LauncherDefault"
+    ) + COMPANION_CHARACTERS.map {
+        it.shortName to "Launcher" + it.shortName
+    }
+    fun enabledAlias(): String {
+        val pm = context.packageManager
+        return aliases.firstOrNull { (_, alias) ->
+            pm.getComponentEnabledSetting(
+                ComponentName(context.packageName, context.packageName + "." + alias)
+            ) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+                (alias == "LauncherDefault" &&
+                    pm.getComponentEnabledSetting(
+                        ComponentName(
+                            context.packageName,
+                            context.packageName + "." + alias
+                        )
+                    ) == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+        }?.second ?: "LauncherDefault"
+    }
+    var current by remember { mutableStateOf(enabledAlias()) }
+    var pending by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    pending?.let { (label, alias) ->
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            title = { Text("Change launcher icon?") },
+            text = {
+                Text(
+                    "The home-screen icon will change to $label. " +
+                        "The shortcut may disappear for a moment and " +
+                        "some launchers remove the pinned shortcut, " +
+                        "so you may need to add Hibiki to the home " +
+                        "screen again."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val pm = context.packageManager
+                    // Enable the new alias first so the app never
+                    // has zero launcher entries, then disable rest.
+                    pm.setComponentEnabledSetting(
+                        ComponentName(
+                            context.packageName,
+                            context.packageName + "." + alias
+                        ),
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                        PackageManager.DONT_KILL_APP
+                    )
+                    aliases.forEach { (_, other) ->
+                        if (other != alias) {
+                            pm.setComponentEnabledSetting(
+                                ComponentName(
+                                    context.packageName,
+                                    context.packageName + "." + other
+                                ),
+                                PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                                PackageManager.DONT_KILL_APP
+                            )
+                        }
+                    }
+                    current = alias
+                    pending = null
+                    Toast.makeText(
+                        context, "Launcher icon changed", Toast.LENGTH_SHORT
+                    ).show()
+                }) { Text("Change") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pending = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = glassCardColor(
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+            )
+        ),
+        modifier = Modifier.fillMaxWidth()
+            .liquidGlass(RoundedCornerShape(22.dp))
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Text(
+                text = "Pick the home-screen icon. Warning: changing " +
+                    "it can reset the home-screen shortcut.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                aliases.forEach { (label, alias) ->
+                    val character = COMPANION_CHARACTERS
+                        .firstOrNull { it.shortName == label }
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .border(
+                                width = if (current == alias) 2.dp else 1.dp,
+                                color = if (current == alias) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                },
+                                shape = RoundedCornerShape(16.dp)
+                            )
+                            .clickable {
+                                if (current != alias) pending = label to alias
+                            }
+                            .padding(8.dp)
+                    ) {
+                        Image(
+                            painter = painterResource(
+                                if (character != null) {
+                                    logoResFor(character)
+                                } else {
+                                    com.dparadox.hibiki.R.drawable.hibiki_logo
+                                }
+                            ),
+                            contentDescription = "$label icon",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (current == alias) {
+                                FontWeight.Bold
+                            } else {
+                                FontWeight.Normal
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun SettingsHeader(text: String) {
     Text(
@@ -468,6 +645,74 @@ private fun SettingsHeader(text: String) {
     Spacer(Modifier.height(10.dp))
 }
 
+/**
+ * Home-screen widget background opacity slider. Persists to the same
+ * SharedPreferences file HibikiPrefs uses ("hibiki_prefs", key
+ * "widget_bg_opacity", default 0.85) and refreshes placed widgets when
+ * the drag finishes. Applies to all four widgets in the same
+ * direction: higher makes the panel more solid, and on the Waifu
+ * widget it makes the pose itself stronger (the scrim over the pose
+ * is fixed and light).
+ */
+@Composable
+private fun WidgetSettingsSection() {
+    val context = LocalContext.current
+    var opacity by remember {
+        mutableStateOf(HibikiWidgets.backgroundOpacity(context))
+    }
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = glassCardColor(
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+            )
+        ),
+        modifier = Modifier.fillMaxWidth()
+            .liquidGlass(RoundedCornerShape(22.dp))
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Widget background opacity",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "${(opacity * 100).roundToInt()}%",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            Slider(
+                value = opacity,
+                onValueChange = { value ->
+                    opacity = value
+                    context.getSharedPreferences(
+                        HibikiWidgets.PREFS_NAME, Context.MODE_PRIVATE
+                    ).edit()
+                        .putFloat(HibikiWidgets.KEY_BG_OPACITY, value)
+                        .apply()
+                },
+                onValueChangeFinished = {
+                    HibikiWidgets.refreshAll(context)
+                },
+                valueRange = 0f..1f
+            )
+            Text(
+                text = "How solid the background of the Hibiki home-screen " +
+                    "widgets looks. Higher is more solid, and on the " +
+                    "Waifu widget the pose shows more strongly. Lower is " +
+                    "more transparent. Add widgets by long-pressing your " +
+                    "home screen.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
 /** Visualizer style (Beam/Box), color mode (Static/RGB) + live preview. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -475,8 +720,16 @@ fun VisualizerSettingsSection() {
     val context = androidx.compose.ui.platform.LocalContext.current
     androidx.compose.runtime.LaunchedEffect(Unit) {
         VisualizerSettingsStore.init(context)
+        WaifuThemeStore.init(context)
     }
     val settings by VisualizerSettingsStore.settings.collectAsState()
+    val waifu by WaifuThemeStore.state.collectAsState()
+    // Waifu Theme UI fixes the wave to the character theme color
+    // (see BottomWaveVisualizer), so the Static / Auto RGB choice
+    // has no effect while it is on. The controls below are dimmed
+    // and disabled then, but the stored mode and static color are
+    // left untouched and apply again when Waifu Theme is off.
+    val waifuOn = waifu.enabled
 
     Card(
         shape = RoundedCornerShape(22.dp),
@@ -582,10 +835,13 @@ fun VisualizerSettingsSection() {
             Spacer(Modifier.height(8.dp))
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.horizontalScroll(rememberScrollState())
+                modifier = Modifier
+                    .horizontalScroll(rememberScrollState())
+                    .alpha(if (waifuOn) 0.45f else 1f)
             ) {
                 FilterChip(
                     selected = settings.colorMode == VisualizerColorMode.STATIC,
+                    enabled = !waifuOn,
                     onClick = {
                         VisualizerSettingsStore.update(
                             context,
@@ -596,6 +852,7 @@ fun VisualizerSettingsSection() {
                 )
                 FilterChip(
                     selected = settings.colorMode == VisualizerColorMode.RGB,
+                    enabled = !waifuOn,
                     onClick = {
                         VisualizerSettingsStore.update(
                             context,
@@ -605,12 +862,25 @@ fun VisualizerSettingsSection() {
                     label = { Text("Auto RGB", maxLines = 1, softWrap = false) }
                 )
             }
+            if (waifuOn) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Waifu Theme is on, so the visualizer uses " +
+                        "the waifu theme color. Your saved Static / " +
+                        "Auto RGB choice is kept and will apply again " +
+                        "when Waifu Theme is off.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
 
             if (settings.colorMode == VisualizerColorMode.STATIC) {
                 Spacer(Modifier.height(12.dp))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .alpha(if (waifuOn) 0.45f else 1f)
                 ) {
                     VISUALIZER_SWATCHES.forEach { (name, argb) ->
                         val selected = settings.staticColorArgb == argb
@@ -629,7 +899,7 @@ fun VisualizerSettingsSection() {
                                     shape = CircleShape
                                 )
                                 .semantics { contentDescription = "$name visualizer color" }
-                                .clickable {
+                                .clickable(enabled = !waifuOn) {
                                     VisualizerSettingsStore.update(
                                         context,
                                         settings.copy(staticColorArgb = argb)
@@ -638,7 +908,7 @@ fun VisualizerSettingsSection() {
                         )
                     }
                 }
-            } else {
+            } else if (!waifuOn) {
                 Spacer(Modifier.height(8.dp))
                 Text(
                     text = "Colors cycle smoothly through the RGB spectrum.",

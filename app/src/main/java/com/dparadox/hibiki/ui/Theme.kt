@@ -25,6 +25,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -48,7 +49,16 @@ private val HibikiDark = darkColorScheme(
     surface = Color(0xFF1C1729),
     onSurface = Color(0xFFE9E2F2),
     surfaceVariant = Color(0xFF2A2338),
-    onSurfaceVariant = Color(0xFFCBC2D8)
+    onSurfaceVariant = Color(0xFFCBC2D8),
+    surfaceDim = Color(0xFF14101F),
+    surfaceBright = Color(0xFF332A45),
+    surfaceContainerLowest = Color(0xFF0E0B16),
+    surfaceContainerLow = Color(0xFF1A1526),
+    surfaceContainer = Color(0xFF1C1729),
+    surfaceContainerHigh = Color(0xFF26203A),
+    surfaceContainerHighest = Color(0xFF2A2338),
+    outline = Color(0xFF8D819E),
+    outlineVariant = Color(0xFF453B57)
 )
 
 /** True-black AMOLED: pure black background/surface, accents kept. */
@@ -57,7 +67,15 @@ private val HibikiAmoled = HibikiDark.copy(
     surface = Color.Black,
     surfaceVariant = Color(0xFF111111),
     primaryContainer = Color(0xFF3A1E2C),
-    secondaryContainer = Color(0xFF241D38)
+    secondaryContainer = Color(0xFF241D38),
+    // Containers stay dim on AMOLED: barely lifted from true black.
+    surfaceDim = Color.Black,
+    surfaceBright = Color(0xFF16121F),
+    surfaceContainerLowest = Color.Black,
+    surfaceContainerLow = Color(0xFF0A0810),
+    surfaceContainer = Color(0xFF0E0B16),
+    surfaceContainerHigh = Color(0xFF14101F),
+    surfaceContainerHighest = Color(0xFF1A1526)
 )
 
 private val HibikiLight = lightColorScheme(
@@ -75,7 +93,16 @@ private val HibikiLight = lightColorScheme(
     surface = Color(0xFFFFF8FB),
     onSurface = Color(0xFF211A2E),
     surfaceVariant = Color(0xFFF0E4EC),
-    onSurfaceVariant = Color(0xFF4E4356)
+    onSurfaceVariant = Color(0xFF4E4356),
+    surfaceDim = Color(0xFFE9DCE6),
+    surfaceBright = Color(0xFFFFF8FB),
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFFBF1F7),
+    surfaceContainer = Color(0xFFF6EAF2),
+    surfaceContainerHigh = Color(0xFFF0E4EC),
+    surfaceContainerHighest = Color(0xFFE9DCE6),
+    outline = Color(0xFF7D7186),
+    outlineVariant = Color(0xFFD5C6D4)
 )
 
 
@@ -98,28 +125,138 @@ private fun waifuPalette(choice: CompanionChoice): WaifuPalette? = when (choice)
     CompanionChoice.AUTO -> null
 }
 
-/** Recolors a scheme with the character palette; light mode flips containers. */
-private fun ColorScheme.waifu(choice: CompanionChoice, light: Boolean): ColorScheme {
+/**
+ * Recolors the WHOLE scheme from the character palette, not just
+ * the accents: every on-color, outline and surface container is
+ * derived from the palette (lerps toward black/white), so dynamic
+ * wallpaper colors never leak into a waifu theme and text keeps
+ * contrast on every surface. Light mode tints the background with
+ * the character's own hue (not a fixed pink) and darkens the
+ * pastel tertiary enough to read on light surfaces. AMOLED keeps
+ * true black with dim, barely-lifted containers.
+ */
+private fun ColorScheme.waifu(
+    choice: CompanionChoice,
+    light: Boolean,
+    amoled: Boolean = false
+): ColorScheme {
     val w = waifuPalette(choice) ?: return this
+    val primary = Color(w.primary)
+    val container = Color(w.container)
+    val onContainer = Color(w.onContainer)
+    val secondary = Color(w.secondary)
+    val secondaryContainer = Color(w.secondaryContainer)
+    val tertiary = Color(w.tertiary)
+    val background = Color(w.background)
+    val surface = Color(w.surface)
+    val surfaceVariant = Color(w.surfaceVariant)
     return if (light) copy(
-        primary = Color(w.container), onPrimary = Color.White,
-        primaryContainer = Color(w.onContainer), onPrimaryContainer = Color(0xFF2A1620),
-        secondary = Color(w.secondaryContainer), secondaryContainer = Color(w.secondary),
-        tertiary = Color(w.tertiary),
-        background = Color(0xFFFFF8FA), surface = Color(0xFFFFF8FA),
-        surfaceVariant = Color(w.onContainer)
+        primary = lerp(container, Color.Black, 0.08f),
+        onPrimary = Color.White,
+        primaryContainer = onContainer,
+        onPrimaryContainer = lerp(container, Color.Black, 0.45f),
+        secondary = lerp(secondaryContainer, Color.Black, 0.05f),
+        onSecondary = Color.White,
+        secondaryContainer = lerp(secondary, Color.White, 0.45f),
+        onSecondaryContainer = lerp(secondaryContainer, Color.Black, 0.45f),
+        // Pastel tertiary is unreadable on light surfaces: darken it.
+        tertiary = lerp(tertiary, Color.Black, 0.48f),
+        onTertiary = Color.White,
+        tertiaryContainer = lerp(tertiary, Color.White, 0.55f),
+        onTertiaryContainer = lerp(tertiary, Color.Black, 0.62f),
+        error = Color(0xFFBA1A1A),
+        onError = Color.White,
+        errorContainer = Color(0xFFFFDAD6),
+        onErrorContainer = Color(0xFF410002),
+        // Background/surface tinted with this character's hue.
+        background = lerp(onContainer, Color.White, 0.72f),
+        onBackground = lerp(container, Color.Black, 0.55f),
+        surface = lerp(onContainer, Color.White, 0.82f),
+        onSurface = lerp(container, Color.Black, 0.55f),
+        surfaceVariant = lerp(onContainer, Color.White, 0.45f),
+        onSurfaceVariant = lerp(container, Color.Black, 0.25f),
+        outline = lerp(container, Color.White, 0.35f),
+        outlineVariant = lerp(onContainer, container, 0.18f),
+        surfaceDim = lerp(onContainer, Color.White, 0.35f),
+        surfaceBright = lerp(onContainer, Color.White, 0.82f),
+        surfaceContainerLowest = Color.White,
+        surfaceContainerLow = lerp(onContainer, Color.White, 0.62f),
+        surfaceContainer = lerp(onContainer, Color.White, 0.50f),
+        surfaceContainerHigh = lerp(onContainer, Color.White, 0.38f),
+        surfaceContainerHighest = lerp(onContainer, Color.White, 0.26f),
+        inverseSurface = lerp(container, Color.Black, 0.35f),
+        inverseOnSurface = lerp(onContainer, Color.White, 0.55f),
+        inversePrimary = primary,
+        scrim = Color.Black
     ) else copy(
-        primary = Color(w.primary), onPrimary = Color(0xFF33151F),
-        primaryContainer = Color(w.container), onPrimaryContainer = Color(w.onContainer),
-        secondary = Color(w.secondary), secondaryContainer = Color(w.secondaryContainer),
-        tertiary = Color(w.tertiary),
+        primary = primary,
+        onPrimary = lerp(container, Color.Black, 0.35f),
+        primaryContainer = container,
+        onPrimaryContainer = onContainer,
+        secondary = secondary,
+        onSecondary = lerp(secondaryContainer, Color.Black, 0.30f),
+        secondaryContainer = secondaryContainer,
+        onSecondaryContainer = lerp(secondary, Color.White, 0.55f),
+        tertiary = tertiary,
+        onTertiary = lerp(tertiary, Color.Black, 0.68f),
+        tertiaryContainer = lerp(tertiary, background, 0.68f),
+        onTertiaryContainer = lerp(tertiary, Color.White, 0.60f),
+        error = Color(0xFFFFB4AB),
+        onError = Color(0xFF690005),
+        errorContainer = Color(0xFF93000A),
+        onErrorContainer = Color(0xFFFFDAD6),
         // AMOLED stays true black even in waifu mode.
-        background = if (background == Color.Black) Color.Black
-            else Color(w.background),
-        surface = if (surface == Color.Black) Color.Black
-            else Color(w.surface),
-        surfaceVariant = Color(w.surfaceVariant)
+        background = if (amoled) Color.Black else background,
+        onBackground = lerp(onContainer, Color.White, 0.35f),
+        surface = if (amoled) Color.Black else surface,
+        onSurface = lerp(onContainer, Color.White, 0.35f),
+        surfaceVariant = if (amoled) {
+            lerp(surfaceVariant, Color.Black, 0.55f)
+        } else {
+            surfaceVariant
+        },
+        onSurfaceVariant = lerp(onContainer, surface, 0.25f),
+        outline = lerp(primary, background, 0.45f),
+        outlineVariant = lerp(surfaceVariant, primary, 0.25f),
+        surfaceDim = if (amoled) Color.Black else background,
+        surfaceBright = if (amoled) {
+            lerp(surfaceVariant, Color.Black, 0.45f)
+        } else {
+            lerp(surfaceVariant, Color.White, 0.08f)
+        },
+        // AMOLED containers are dimmed hard toward black so cards
+        // and the drawer barely lift off the true-black background.
+        surfaceContainerLowest = if (amoled) Color.Black
+            else lerp(background, Color.Black, 0.35f),
+        surfaceContainerLow = if (amoled) lerp(surface, Color.Black, 0.82f)
+            else lerp(surface, background, 0.50f),
+        surfaceContainer = if (amoled) lerp(surface, Color.Black, 0.72f)
+            else surface,
+        surfaceContainerHigh = if (amoled) {
+            lerp(surfaceVariant, Color.Black, 0.65f)
+        } else {
+            lerp(surfaceVariant, surface, 0.40f)
+        },
+        surfaceContainerHighest = if (amoled) {
+            lerp(surfaceVariant, Color.Black, 0.50f)
+        } else {
+            surfaceVariant
+        },
+        inverseSurface = lerp(onContainer, Color.White, 0.20f),
+        inverseOnSurface = lerp(container, Color.Black, 0.40f),
+        inversePrimary = container,
+        scrim = Color.Black
     )
+}
+
+/**
+ * Fixed visualizer color for a waifu character (ARGB), for surfaces
+ * outside Compose (floating overlay). Matches the scheme primary:
+ * pastel primary in dark/AMOLED, deep container tone in light.
+ */
+fun waifuVisualizerColorArgb(choice: CompanionChoice, light: Boolean): Long? {
+    val w = waifuPalette(choice) ?: return null
+    return if (light) w.container else w.primary
 }
 
 /** True when Waifu Theme UI is on; hero/mini-player read this. */
@@ -150,7 +287,11 @@ fun HibikiTheme(
             } else HibikiLight
     }
     val themed = if (waifuChoice != null) {
-        colorScheme.waifu(waifuChoice, light = mode == ThemeMode.LIGHT)
+        colorScheme.waifu(
+            waifuChoice,
+            light = mode == ThemeMode.LIGHT,
+            amoled = mode == ThemeMode.AMOLED
+        )
     } else colorScheme
     CompositionLocalProvider(
         LocalLiquidGlass provides liquidGlass,

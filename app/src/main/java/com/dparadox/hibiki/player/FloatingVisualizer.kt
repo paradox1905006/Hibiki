@@ -17,7 +17,13 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import com.dparadox.hibiki.data.CompanionStore
+import com.dparadox.hibiki.data.ThemeMode
+import com.dparadox.hibiki.data.ThemeSettingsStore
 import com.dparadox.hibiki.data.VisualizerColorMode
+import com.dparadox.hibiki.data.WaifuThemeStore
+import com.dparadox.hibiki.ui.resolveCompanion
+import com.dparadox.hibiki.ui.waifuVisualizerColorArgb
 import com.dparadox.hibiki.data.VisualizerSettingsStore
 import com.dparadox.hibiki.data.VisualizerStyle
 import kotlinx.coroutines.CoroutineScope
@@ -77,6 +83,9 @@ object FloatingVisualizer {
     fun init(context: Context) {
         appContext = context.applicationContext
         VisualizerSettingsStore.init(context)
+        CompanionStore.init(context)
+        WaifuThemeStore.init(context)
+        ThemeSettingsStore.init(context)
         if (!observing) {
             observing = true
             scope.launch {
@@ -270,12 +279,20 @@ private class FloatingWaveView(context: Context) : View(context) {
             val t = if (i < target.size) target[i] else 0f
             displayed[i] += (t - displayed[i]) * chase
         }
-        val baseColor = when (settings.colorMode) {
-            VisualizerColorMode.STATIC -> settings.staticColorArgb.toInt()
-            VisualizerColorMode.RGB -> {
+        // Waifu Theme UI: fixed character theme color, no RGB
+        // cycling. Auto RGB only applies in the main/normal theme.
+        val waifuColor = if (WaifuThemeStore.state.value.enabled) {
+            val choice = resolveCompanion(CompanionStore.choice.value).choice
+            val light = ThemeSettingsStore.settings.value.mode == ThemeMode.LIGHT
+            waifuVisualizerColorArgb(choice, light)?.toInt()
+        } else null
+        val baseColor = when {
+            waifuColor != null -> waifuColor
+            settings.colorMode == VisualizerColorMode.RGB -> {
                 val hue = ((System.currentTimeMillis() / 25L) % 360L).toFloat()
                 AndroidColor.HSVToColor(floatArrayOf(hue, 0.72f, 1f))
             }
+            else -> settings.staticColorArgb.toInt()
         }
         val bars = displayed.size
         if (bars == 0 || width == 0 || height == 0) return

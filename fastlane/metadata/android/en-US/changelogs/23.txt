@@ -1,0 +1,1 @@
+Deep re-check fixes: unique greetings, service sleep timer, widget thumbnails/progress, lyrics re-fetch, popup flip, drawer swipe, full Waifu theme, EQ guard, lock screen timeout.

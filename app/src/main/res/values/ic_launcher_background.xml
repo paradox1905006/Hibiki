@@ -1,4 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#F6C6D9</color>
+    <color name="ic_launcher_bg_nezuko">#FDFDFD</color>
+    <color name="ic_launcher_bg_mitsuri">#FCD0DD</color>
+    <color name="ic_launcher_bg_shinobu">#C7A8DD</color>
+    <color name="ic_launcher_bg_hinata">#D5C3E9</color>
+    <color name="ic_launcher_bg_marin">#FDFDFD</color>
+    <color name="ic_launcher_bg_roxy">#FDFDFC</color>
+    <color name="ic_launcher_bg_rem">#AFD7F4</color>
+    <color name="ic_launcher_bg_ram">#FCD1D9</color>
 </resources>

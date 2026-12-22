@@ -1,14 +1,13 @@
 package com.dparadox.hibiki.audio
 
 import android.content.Context
-import android.media.audiofx.Virtualizer
 import com.dparadox.hibiki.data.HibikiPrefs
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.roundToInt
+import kotlin.math.pow
 
 /**
  * Hibiki's equalizer state. The 10 bands, bass boost and loudness are
@@ -19,10 +18,17 @@ import kotlin.math.roundToInt
  * the pipeline is guaranteed audible and identical on every device:
  * always 10 bands, always available, no waiting for playback/session.
  *
- * Only the Virtualizer remains an audiofx effect attached to the
- * player's session via [attach] (spatialization is not something a
- * simple PCM processor does well); if a device ignores it, the EQ,
- * bass and loudness still work.
+ * The Virtualizer is DSP too (stereo mid/side widening in
+ * [DspEqAudioProcessor]): the audiofx Virtualizer attached to the
+ * session was just as inaudible on that phone as the audiofx EQ
+ * was, so manual virtualizer changes did nothing there. [attach]
+ * and [detach] remain as no-op API for the playback service.
+ *
+ * Preset edits are NOT auto-saved: moving a band or effect on a
+ * built-in/user preset switches the label to Custom and sets
+ * [EqState.hasUnsavedCustom]; the UI asks Save/Discard when the
+ * user leaves the EQ screen. Only [saveUnsavedCustom],
+ * [saveUserPreset], import, delete and [resetCustom] persist.
  *
  * Band levels keep the old millibel semantics for the UI
  * (-1500..+1500 mb = -15..+15 dB, fractions -1f..1f). Old saved
@@ -37,8 +43,18 @@ object EqualizerManager {
     const val MIN_LEVEL_MB = -1500
     const val MAX_LEVEL_MB = 1500
     const val MAX_GAIN_DB = 15f
-    const val MAX_BASS_DB = 8f
-    const val MAX_LOUDNESS_DB = 6f
+    // Manual-effect ceilings. The old caps (+8 dB bass shelf,
+    // +6 dB loudness, linear) felt weak by hand: a preset changes
+    // bands + effects + preamp all at once, while one manual slider
+    // only moved its own slice and the DSP headroom compensation
+    // ate part of it. publishSnapshot() now maps the 0f..1f slider
+    // values through curves anchored near the old linear values in
+    // the range presets actually use (bass <= 0.55, loudness
+    // <= 0.15), so preset values and their effect stay essentially
+    // as tuned, while the manual-only upper range keeps growing to
+    // these ceilings instead of flattening out.
+    const val MAX_BASS_DB = 12.5f
+    const val MAX_LOUDNESS_DB = 10f
 
     data class EqState(
         // DSP EQ is always available; kept for UI/API compatibility.
@@ -49,9 +65,15 @@ object EqualizerManager {
         val maxLevelMb: Int = MAX_LEVEL_MB,
         val bandFractions: List<Float> = List(BAND_COUNT) { 0f },
         val presetName: String = "Flat",
-        val bassStrength: Float = 0f,        // 0f..1f -> 0..+8 dB shelf
-        val virtualizerStrength: Float = 0f, // 0f..1f, audiofx
-        val loudnessGain: Float = 0f,        // 0f..1f -> 0..+6 dB DSP gain
+        val bassStrength: Float = 0f,        // 0f..1f, curved to 0..+12.5 dB shelf
+        val virtualizerStrength: Float = 0f, // 0f..1f, DSP stereo widening
+        val loudnessGain: Float = 0f,        // 0f..1f, curved to 0..+10 dB DSP gain
+        /**
+         * True while the audible Custom tuning differs from the
+         * last saved/selected preset and has not been saved yet.
+         * Leaving the EQ screen in this state asks Save/Discard.
+         */
+        val hasUnsavedCustom: Boolean = false,
         val preAmpDb: Float = 0f,            // preset preamp, usually negative
         /** What the selected preset is for (small text in the UI). */
         val presetDescription: String = "",
@@ -88,6 +110,7 @@ object EqualizerManager {
         val bassDb: Float,
         val loudnessDb: Float,
         val preAmpDb: Float,
+        val virtualizerStrength: Float,
         val version: Long
     )
 
@@ -221,9 +244,73 @@ object EqualizerManager {
     )
 
     const val CUSTOM_DESCRIPTION =
-        "Your own tuning. Move any band or effect and it is saved here automatically."
+        "Your saved Custom tuning. Reset returns it to flat."
+
+    const val UNSAVED_CUSTOM_DESCRIPTION =
+        "Unsaved Custom tuning. Leaving the equalizer asks whether " +
+            "to save or discard it."
 
     const val CUSTOM = "Custom"
+
+    // Saved-Custom effect values live under their own keys. The
+    // shared fx_* keys always hold the CURRENTLY selected preset's
+    // effects (applyPreset overwrites them), so reading Custom back
+    // from the shared keys after a preset round-trip used to return
+    // that preset's bass/virtualizer/loudness/preamp instead of
+    // Custom's own. These keys are written only when Custom itself
+    // is saved/reset/imported/deleted-into, never by preset applies.
+    private const val KEY_CUSTOM_BASS = "fx_custom_bass"
+    private const val KEY_CUSTOM_VIRTUALIZER = "fx_custom_virtualizer"
+    private const val KEY_CUSTOM_LOUDNESS = "fx_custom_loudness"
+    private const val KEY_CUSTOM_PREAMP = "fx_custom_preamp_db"
+
+    private data class FxValues(
+        val bass: Float,
+        val virtualizer: Float,
+        val loudness: Float,
+        val preAmpDb: Float
+    )
+
+    /** Persist [fx] as the saved Custom effects (fx_custom_* keys). */
+    private fun persistCustomEffects(fx: FxValues) {
+        prefs?.setEffectValue(KEY_CUSTOM_BASS, fx.bass)
+        prefs?.setEffectValue(KEY_CUSTOM_VIRTUALIZER, fx.virtualizer)
+        prefs?.setEffectValue(KEY_CUSTOM_LOUDNESS, fx.loudness)
+        prefs?.setEffectValue(KEY_CUSTOM_PREAMP, fx.preAmpDb)
+    }
+
+    /**
+     * Saved Custom effects. Migration: installs from before the
+     * fx_custom_* keys have none, so a missing key falls back to
+     * the shared fx_* value (correct when Custom was the selected
+     * preset at upgrade) and is then seeded into fx_custom_*, so a
+     * later preset round-trip cannot lose it again. [fallback] is
+     * used only when prefs are unavailable.
+     */
+    private fun savedCustomEffects(fallback: FxValues): FxValues {
+        val p = prefs ?: return fallback
+        fun read(customKey: String, sharedKey: String, fb: Float): Float {
+            val saved = p.effectValue(customKey, Float.NaN)
+            if (!saved.isNaN()) return saved
+            val migrated = p.effectValue(sharedKey, fb)
+            p.setEffectValue(customKey, migrated)
+            return migrated
+        }
+        return FxValues(
+            bass = read(KEY_CUSTOM_BASS, HibikiPrefs.KEY_BASS, fallback.bass),
+            virtualizer = read(
+                KEY_CUSTOM_VIRTUALIZER,
+                HibikiPrefs.KEY_VIRTUALIZER,
+                fallback.virtualizer
+            ),
+            loudness = read(
+                KEY_CUSTOM_LOUDNESS, HibikiPrefs.KEY_LOUDNESS, fallback.loudness
+            ),
+            preAmpDb = read(
+                KEY_CUSTOM_PREAMP, HibikiPrefs.KEY_PREAMP, fallback.preAmpDb
+            )
+        )
+    }
 
     private val _state = MutableStateFlow(EqState())
     val state: StateFlow<EqState> = _state
@@ -236,14 +323,44 @@ object EqualizerManager {
         bassDb = 0f,
         loudnessDb = 0f,
         preAmpDb = 0f,
+        virtualizerStrength = 0f,
         version = 0L
     )
 
+    /**
+     * The last saved/selected sound: what Discard returns to and
+     * what manual edits are compared against. Captured after init,
+     * preset apply, save, import, delete and reset - i.e. whenever
+     * the audible state and the persisted state agree.
+     */
+    private data class Baseline(
+        val presetName: String,
+        val bandFractions: List<Float>,
+        val bassStrength: Float,
+        val virtualizerStrength: Float,
+        val loudnessGain: Float,
+        val preAmpDb: Float,
+        val presetDescription: String
+    )
+
+    private var baseline: Baseline? = null
+
+    private fun captureBaseline() {
+        val s = _state.value
+        baseline = Baseline(
+            presetName = s.presetName,
+            bandFractions = s.bandFractions,
+            bassStrength = s.bassStrength,
+            virtualizerStrength = s.virtualizerStrength,
+            loudnessGain = s.loudnessGain,
+            preAmpDb = s.preAmpDb,
+            presetDescription = s.presetDescription
+        )
+    }
+
     fun dspSnapshot(): DspSnapshot = snapshot
 
-    private var virtualizer: Virtualizer? = null
     private var prefs: HibikiPrefs? = null
-    private var attachedSessionId: Int = -1
 
     fun init(context: Context) {
         if (prefs != null) return
@@ -251,46 +368,49 @@ object EqualizerManager {
         val p = prefs!!
         val preset = p.eqPresetName()
         val userPresets = loadUserPresets()
+        // Custom's effects come from fx_custom_* (migrating from the
+        // shared keys on first run); any other preset's are in the
+        // shared keys. Seeding here, while Custom is selected and
+        // the shared keys still hold Custom's values, is what makes
+        // the migration exact.
+        val sharedFx = FxValues(
+            bass = p.effectValue(HibikiPrefs.KEY_BASS, 0f),
+            virtualizer = p.effectValue(HibikiPrefs.KEY_VIRTUALIZER, 0f),
+            loudness = p.effectValue(HibikiPrefs.KEY_LOUDNESS, 0f),
+            preAmpDb = p.effectValue(
+                HibikiPrefs.KEY_PREAMP,
+                (BUILT_IN_PRESETS + userPresets).firstOrNull { it.name == preset }?.preAmpDb ?: 0f
+            )
+        )
+        val fx = if (preset == CUSTOM) {
+            savedCustomEffects(sharedFx)
+        } else {
+            sharedFx
+        }
         _state.value = EqState(
             attached = true,
             presetName = preset,
             bandFractions = fractionsFor(preset, userPresets),
-            bassStrength = p.effectValue(HibikiPrefs.KEY_BASS, 0f),
-            virtualizerStrength = p.effectValue(HibikiPrefs.KEY_VIRTUALIZER, 0f),
-            loudnessGain = p.effectValue(HibikiPrefs.KEY_LOUDNESS, 0f),
-            preAmpDb = p.effectValue(
-                HibikiPrefs.KEY_PREAMP,
-                (BUILT_IN_PRESETS + userPresets).firstOrNull { it.name == preset }?.preAmpDb ?: 0f
-            ),
+            bassStrength = fx.bass,
+            virtualizerStrength = fx.virtualizer,
+            loudnessGain = fx.loudness,
+            preAmpDb = fx.preAmpDb,
             presetDescription = descriptionFor(preset, userPresets),
             userPresets = userPresets
         )
+        captureBaseline()
         publishSnapshot()
     }
 
     /**
-     * Attach the audiofx Virtualizer to the ExoPlayer audio session.
-     * The EQ/bass/loudness DSP needs no session and is always on;
-     * this only exists for the virtualizer. Safe to call repeatedly;
-     * ignores 0/unset ids and no-ops on the same session.
+     * Kept for the playback service, which calls this with the
+     * ExoPlayer audio session id. The virtualizer is DSP now
+     * (mid/side widening in [DspEqAudioProcessor]) because the
+     * audiofx Virtualizer was inaudible on devices whose HAL
+     * ignores session effects, so there is nothing to attach.
      */
     fun attach(audioSessionId: Int) {
-        if (audioSessionId <= 0) return
-        if (audioSessionId == attachedSessionId && virtualizer != null) {
-            applyVirtualizer()
-            return
-        }
-        releaseVirtualizer()
-        attachedSessionId = audioSessionId
-        virtualizer = try {
-            Virtualizer(0, audioSessionId).apply { enabled = true }
-        } catch (e: Exception) {
-            // Unsupported on this device: allow a later retry, and
-            // everything else (DSP EQ/bass/loudness) keeps working.
-            attachedSessionId = -1
-            null
-        }
-        applyVirtualizer()
+        // No-op: all EQ processing happens in the PCM pipeline.
     }
 
     /** All selectable presets: built-ins first, then the user's own. */
@@ -301,18 +421,43 @@ object EqualizerManager {
 
     /**
      * Apply a preset completely: bands AND its tuned bass boost,
-     * virtualizer and loudness, all at once. Unknown names fall
-     * back to Custom (saved bands, effects untouched).
+     * virtualizer and loudness, all at once. Custom (and unknown
+     * names) restore the saved Custom bands and Custom's own
+     * fx_custom_* effect values (see [savedCustomEffects]), so a
+     * round-trip through another preset returns Custom exactly as
+     * saved. Applying any preset discards unsaved edits and
+     * clears the flag; the UI asks Save/Discard first.
      */
     fun applyPreset(name: String) {
         val preset = presetByName(name)
         if (preset == null) {
-            prefs?.setEqPresetName(CUSTOM)
-            _state.value = _state.value.copy(
-                presetName = CUSTOM,
-                bandFractions = fractionsFor(CUSTOM, _state.value.userPresets),
-                presetDescription = CUSTOM_DESCRIPTION
+            val current = _state.value
+            val fx = savedCustomEffects(
+                FxValues(
+                    bass = current.bassStrength,
+                    virtualizer = current.virtualizerStrength,
+                    loudness = current.loudnessGain,
+                    preAmpDb = current.preAmpDb
+                )
             )
+            prefs?.setEqPresetName(CUSTOM)
+            // Shared keys mirror the now-current (Custom) sound, as
+            // init() and discard read them for non-Custom presets.
+            prefs?.setEffectValue(HibikiPrefs.KEY_BASS, fx.bass)
+            prefs?.setEffectValue(HibikiPrefs.KEY_VIRTUALIZER, fx.virtualizer)
+            prefs?.setEffectValue(HibikiPrefs.KEY_LOUDNESS, fx.loudness)
+            prefs?.setEffectValue(HibikiPrefs.KEY_PREAMP, fx.preAmpDb)
+            _state.value = current.copy(
+                presetName = CUSTOM,
+                bandFractions = fractionsFor(CUSTOM, current.userPresets),
+                bassStrength = fx.bass,
+                virtualizerStrength = fx.virtualizer,
+                loudnessGain = fx.loudness,
+                preAmpDb = fx.preAmpDb,
+                presetDescription = CUSTOM_DESCRIPTION,
+                hasUnsavedCustom = false
+            )
+            captureBaseline()
             publishSnapshot()
             return
         }
@@ -328,10 +473,11 @@ object EqualizerManager {
             virtualizerStrength = preset.virtualizer,
             loudnessGain = preset.loudness,
             preAmpDb = preset.preAmpDb,
-            presetDescription = preset.description
+            presetDescription = preset.description,
+            hasUnsavedCustom = false
         )
+        captureBaseline()
         publishSnapshot()
-        applyVirtualizer()
     }
 
     /**
@@ -359,11 +505,19 @@ object EqualizerManager {
         val updated = s.userPresets.filter { it.name != clean } + preset
         persistUserPresets(updated)
         prefs?.setEqPresetName(clean)
+        // Persist effects/preamp as well: manual edits no longer
+        // auto-save them, and init() reads them back from prefs.
+        prefs?.setEffectValue(HibikiPrefs.KEY_BASS, s.bassStrength)
+        prefs?.setEffectValue(HibikiPrefs.KEY_VIRTUALIZER, s.virtualizerStrength)
+        prefs?.setEffectValue(HibikiPrefs.KEY_LOUDNESS, s.loudnessGain)
+        prefs?.setEffectValue(HibikiPrefs.KEY_PREAMP, s.preAmpDb)
         _state.value = s.copy(
             presetName = clean,
             presetDescription = preset.description,
-            userPresets = updated
+            userPresets = updated,
+            hasUnsavedCustom = false
         )
+        captureBaseline()
         return true
     }
 
@@ -374,14 +528,35 @@ object EqualizerManager {
         if (updated.size == s.userPresets.size) return
         persistUserPresets(updated)
         if (s.presetName == name) {
+            // Keep the current sound, now as the saved Custom.
             prefs?.setCustomBandFractions(s.bandFractions)
+            persistCustomEffects(
+                FxValues(
+                    s.bassStrength, s.virtualizerStrength,
+                    s.loudnessGain, s.preAmpDb
+                )
+            )
+            prefs?.setEffectValue(HibikiPrefs.KEY_BASS, s.bassStrength)
+            prefs?.setEffectValue(
+                HibikiPrefs.KEY_VIRTUALIZER, s.virtualizerStrength
+            )
+            prefs?.setEffectValue(HibikiPrefs.KEY_LOUDNESS, s.loudnessGain)
+            prefs?.setEffectValue(HibikiPrefs.KEY_PREAMP, s.preAmpDb)
             prefs?.setEqPresetName(CUSTOM)
             _state.value = s.copy(
                 presetName = CUSTOM,
                 presetDescription = CUSTOM_DESCRIPTION,
-                userPresets = updated
+                userPresets = updated,
+                hasUnsavedCustom = false
             )
+            captureBaseline()
         } else {
+            if (baseline?.presetName == name) {
+                baseline = baseline?.copy(
+                    presetName = CUSTOM,
+                    presetDescription = CUSTOM_DESCRIPTION
+                )
+            }
             _state.value = s.copy(userPresets = updated)
         }
     }
@@ -466,6 +641,32 @@ object EqualizerManager {
     }
 
     /**
+     * True when [text] is an importable EQ file (same shapes
+     * [importJson] accepts), without applying anything. The UI
+     * uses this to ask Save/Discard about unsaved edits only for
+     * an import that will actually succeed.
+     */
+    fun canImportJson(text: String): Boolean {
+        return try {
+            val root = JSONObject(text)
+            val pack = root.optJSONArray("presets")
+            if (pack != null && pack.length() > 0) {
+                return (0 until pack.length()).any { i ->
+                    val gains = pack.optJSONObject(i)
+                        ?.optJSONArray("bandGains")
+                    gains != null && gains.length() > 0
+                }
+            }
+            val gainsArray = root.optJSONArray("bandGains")
+            if (gainsArray != null && gainsArray.length() > 0) return true
+            val bandsArray = root.optJSONArray("bands") ?: return false
+            bandsArray.length() > 0
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
      * Import an EQ preset JSON previously exported by Hibiki (or a
      * plain {"bands":[...]} file). Old version-1 files with 5 bands
      * are interpolated to 10. Returns true on success. Imported
@@ -519,6 +720,7 @@ object EqualizerManager {
                 .ifBlank { "Imported preset." }
             if (rawName.isBlank() || rawName == CUSTOM) {
                 prefs?.setCustomBandFractions(fractions)
+                persistCustomEffects(FxValues(bass, virt, loud, preAmp))
                 prefs?.setEqPresetName(CUSTOM)
                 _state.value = _state.value.copy(
                     presetName = CUSTOM,
@@ -527,7 +729,8 @@ object EqualizerManager {
                     virtualizerStrength = virt,
                     loudnessGain = loud,
                     preAmpDb = preAmp,
-                    presetDescription = CUSTOM_DESCRIPTION
+                    presetDescription = CUSTOM_DESCRIPTION,
+                    hasUnsavedCustom = false
                 )
             } else {
                 val name = if (BUILT_IN_PRESETS.any {
@@ -560,11 +763,12 @@ object EqualizerManager {
                     loudnessGain = loud,
                     preAmpDb = preAmp,
                     presetDescription = description,
-                    userPresets = updated
+                    userPresets = updated,
+                    hasUnsavedCustom = false
                 )
             }
+            captureBaseline()
             publishSnapshot()
-            applyVirtualizer()
             true
         } catch (e: Exception) {
             false
@@ -633,11 +837,44 @@ object EqualizerManager {
             loudnessGain = first.loudness,
             preAmpDb = first.preAmpDb,
             presetDescription = first.description,
-            userPresets = updated
+            userPresets = updated,
+            hasUnsavedCustom = false
         )
+        captureBaseline()
         publishSnapshot()
-        applyVirtualizer()
         return true
+    }
+
+    /**
+     * Manual edit entry point. The new sound is audible at once
+     * and the label switches to Custom, but NOTHING is persisted:
+     * [EqState.hasUnsavedCustom] stays true until the user saves
+     * (leaving the EQ screen asks Save/Discard). Dragging every
+     * value back to exactly the saved/selected preset restores
+     * that preset's label and clears the flag.
+     */
+    private fun applyManualEdit(updated: EqState) {
+        val base = baseline
+        val matchesBaseline = base != null &&
+            updated.bandFractions == base.bandFractions &&
+            updated.bassStrength == base.bassStrength &&
+            updated.virtualizerStrength == base.virtualizerStrength &&
+            updated.loudnessGain == base.loudnessGain &&
+            updated.preAmpDb == base.preAmpDb
+        _state.value = if (matchesBaseline && base != null) {
+            updated.copy(
+                presetName = base.presetName,
+                presetDescription = base.presetDescription,
+                hasUnsavedCustom = false
+            )
+        } else {
+            updated.copy(
+                presetName = CUSTOM,
+                presetDescription = UNSAVED_CUSTOM_DESCRIPTION,
+                hasUnsavedCustom = true
+            )
+        }
+        publishSnapshot()
     }
 
     fun setBandFraction(band: Int, fraction: Float) {
@@ -645,64 +882,136 @@ object EqualizerManager {
         val current = _state.value.bandFractions.toMutableList()
         while (current.size < BAND_COUNT) current.add(0f)
         current[band] = fraction.coerceIn(-1f, 1f)
-        prefs?.setCustomBandFractions(current)
-        prefs?.setEqPresetName(CUSTOM)
-        _state.value = _state.value.copy(
-            presetName = CUSTOM,
-            bandFractions = current,
-            presetDescription = CUSTOM_DESCRIPTION
-        )
-        publishSnapshot()
+        applyManualEdit(_state.value.copy(bandFractions = current))
     }
 
     fun setBassStrength(value: Float) {
-        val v = value.coerceIn(0f, 1f)
-        prefs?.setEffectValue(HibikiPrefs.KEY_BASS, v)
-        // Touching an effect by hand makes it your own tuning.
-        prefs?.setCustomBandFractions(_state.value.bandFractions)
-        prefs?.setEqPresetName(CUSTOM)
-        _state.value = _state.value.copy(
-            bassStrength = v,
-            presetName = CUSTOM,
-            presetDescription = CUSTOM_DESCRIPTION
+        applyManualEdit(
+            _state.value.copy(bassStrength = value.coerceIn(0f, 1f))
         )
-        publishSnapshot()
     }
 
     fun setVirtualizerStrength(value: Float) {
-        val v = value.coerceIn(0f, 1f)
-        prefs?.setEffectValue(HibikiPrefs.KEY_VIRTUALIZER, v)
-        // Touching an effect by hand makes it your own tuning.
-        prefs?.setCustomBandFractions(_state.value.bandFractions)
-        prefs?.setEqPresetName(CUSTOM)
-        _state.value = _state.value.copy(
-            virtualizerStrength = v,
-            presetName = CUSTOM,
-            presetDescription = CUSTOM_DESCRIPTION
+        // DSP widening via the snapshot, like every other effect;
+        // the old audiofx path never published a snapshot and was
+        // inaudible on HALs that ignore session effects.
+        applyManualEdit(
+            _state.value.copy(
+                virtualizerStrength = value.coerceIn(0f, 1f)
+            )
         )
-        applyVirtualizer()
     }
 
     fun setLoudnessGain(value: Float) {
-        val v = value.coerceIn(0f, 1f)
-        prefs?.setEffectValue(HibikiPrefs.KEY_LOUDNESS, v)
-        // Touching an effect by hand makes it your own tuning.
-        prefs?.setCustomBandFractions(_state.value.bandFractions)
+        applyManualEdit(
+            _state.value.copy(loudnessGain = value.coerceIn(0f, 1f))
+        )
+    }
+
+    /**
+     * Persist the current (possibly unsaved) tuning as the saved
+     * Custom preset: bands, bass, virtualizer, loudness, preamp.
+     */
+    fun saveUnsavedCustom() {
+        val s = _state.value
+        prefs?.setCustomBandFractions(s.bandFractions)
+        persistCustomEffects(
+            FxValues(
+                s.bassStrength, s.virtualizerStrength,
+                s.loudnessGain, s.preAmpDb
+            )
+        )
+        prefs?.setEffectValue(HibikiPrefs.KEY_BASS, s.bassStrength)
+        prefs?.setEffectValue(
+            HibikiPrefs.KEY_VIRTUALIZER, s.virtualizerStrength
+        )
+        prefs?.setEffectValue(HibikiPrefs.KEY_LOUDNESS, s.loudnessGain)
+        prefs?.setEffectValue(HibikiPrefs.KEY_PREAMP, s.preAmpDb)
         prefs?.setEqPresetName(CUSTOM)
-        _state.value = _state.value.copy(
-            loudnessGain = v,
+        _state.value = s.copy(
             presetName = CUSTOM,
-            presetDescription = CUSTOM_DESCRIPTION
+            presetDescription = CUSTOM_DESCRIPTION,
+            hasUnsavedCustom = false
+        )
+        captureBaseline()
+    }
+
+    /**
+     * Throw away unsaved edits and return to the last
+     * saved/selected preset (built-in, user, or saved Custom),
+     * bands and effects together.
+     */
+    fun discardUnsavedCustom() {
+        val base = baseline
+        if (base == null) {
+            _state.value = _state.value.copy(hasUnsavedCustom = false)
+            return
+        }
+        // Re-persist the baseline defensively; normally prefs
+        // already hold it because edits are never auto-saved.
+        // Saved Custom bands are only rewritten when the baseline
+        // IS Custom, so discarding back to a preset never clobbers
+        // the previously saved Custom tuning.
+        prefs?.setEqPresetName(base.presetName)
+        prefs?.setEffectValue(HibikiPrefs.KEY_BASS, base.bassStrength)
+        prefs?.setEffectValue(
+            HibikiPrefs.KEY_VIRTUALIZER, base.virtualizerStrength
+        )
+        prefs?.setEffectValue(HibikiPrefs.KEY_LOUDNESS, base.loudnessGain)
+        prefs?.setEffectValue(HibikiPrefs.KEY_PREAMP, base.preAmpDb)
+        if (base.presetName == CUSTOM) {
+            prefs?.setCustomBandFractions(base.bandFractions)
+            persistCustomEffects(
+                FxValues(
+                    base.bassStrength, base.virtualizerStrength,
+                    base.loudnessGain, base.preAmpDb
+                )
+            )
+        }
+        _state.value = _state.value.copy(
+            presetName = base.presetName,
+            bandFractions = base.bandFractions,
+            bassStrength = base.bassStrength,
+            virtualizerStrength = base.virtualizerStrength,
+            loudnessGain = base.loudnessGain,
+            preAmpDb = base.preAmpDb,
+            presetDescription = base.presetDescription,
+            hasUnsavedCustom = false
         )
         publishSnapshot()
     }
 
-    /** Release the audiofx virtualizer (playback service going away). */
+    /**
+     * Reset the saved Custom preset to flat: all bands and
+     * effects zero, preamp zero, persisted immediately. Only
+     * applies while Custom is selected.
+     */
+    fun resetCustom() {
+        if (_state.value.presetName != CUSTOM) return
+        val flat = List(BAND_COUNT) { 0f }
+        prefs?.setCustomBandFractions(flat)
+        persistCustomEffects(FxValues(0f, 0f, 0f, 0f))
+        prefs?.setEffectValue(HibikiPrefs.KEY_BASS, 0f)
+        prefs?.setEffectValue(HibikiPrefs.KEY_VIRTUALIZER, 0f)
+        prefs?.setEffectValue(HibikiPrefs.KEY_LOUDNESS, 0f)
+        prefs?.setEffectValue(HibikiPrefs.KEY_PREAMP, 0f)
+        prefs?.setEqPresetName(CUSTOM)
+        _state.value = _state.value.copy(
+            bandFractions = flat,
+            bassStrength = 0f,
+            virtualizerStrength = 0f,
+            loudnessGain = 0f,
+            preAmpDb = 0f,
+            presetDescription = CUSTOM_DESCRIPTION,
+            hasUnsavedCustom = false
+        )
+        captureBaseline()
+        publishSnapshot()
+    }
+
+    /** Kept for the playback service; DSP needs no teardown. */
     fun detach() {
-        releaseVirtualizer()
-        attachedSessionId = -1
-        // attached stays true: the DSP EQ is always available and the
-        // sliders must keep working for the next playback.
+        // No-op: see attach().
     }
 
     private fun fractionsFor(
@@ -745,27 +1054,23 @@ object EqualizerManager {
         val gains = FloatArray(BAND_COUNT) { i ->
             (s.bandFractions.getOrElse(i) { 0f }).coerceIn(-1f, 1f) * MAX_GAIN_DB
         }
+        // Anchored response curves (see MAX_BASS_DB): in the
+        // preset range these match the old linear mapping closely
+        // (bass 0.35 -> +2.9 dB vs +2.8 before; loudness 0.10 ->
+        // +0.45 dB vs +0.6 before), while manual values beyond the
+        // preset range grow much stronger (bass 0.75 -> +8.4 dB,
+        // 1.0 -> +12.5 dB; loudness 0.5 -> +3.9 dB, 1.0 -> +10 dB)
+        // so every part of a manual drag is clearly audible.
+        val bass = s.bassStrength.coerceIn(0f, 1f)
+        val loudness = s.loudnessGain.coerceIn(0f, 1f)
         snapshot = DspSnapshot(
             gainsDb = gains,
-            bassDb = s.bassStrength.coerceIn(0f, 1f) * MAX_BASS_DB,
-            loudnessDb = s.loudnessGain.coerceIn(0f, 1f) * MAX_LOUDNESS_DB,
+            bassDb = MAX_BASS_DB * bass.pow(1.4f),
+            loudnessDb = MAX_LOUDNESS_DB * loudness.pow(1.35f),
             preAmpDb = s.preAmpDb.coerceIn(-12f, 6f),
+            virtualizerStrength = s.virtualizerStrength.coerceIn(0f, 1f),
             version = versionCounter.incrementAndGet()
         )
     }
 
-    private fun applyVirtualizer() {
-        try {
-            virtualizer?.setStrength(
-                (_state.value.virtualizerStrength * 1000).roundToInt().toShort()
-            )
-        } catch (e: Exception) {
-            // Ignore: effect may have been released by the system.
-        }
-    }
-
-    private fun releaseVirtualizer() {
-        try { virtualizer?.release() } catch (e: Exception) { }
-        virtualizer = null
-    }
 }

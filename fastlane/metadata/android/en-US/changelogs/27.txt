@@ -1,0 +1,1 @@
+Widgets now use circular artwork and faces, every widget has previous/play/next, and two-line auto-sizing titles stay visible at small sizes.

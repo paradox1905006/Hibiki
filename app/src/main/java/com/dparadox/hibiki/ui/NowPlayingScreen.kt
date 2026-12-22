@@ -13,6 +13,7 @@ import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -24,6 +25,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
@@ -38,6 +41,9 @@ import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Lyrics
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Repeat
@@ -45,8 +51,9 @@ import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.ModalBottomSheet
@@ -54,26 +61,43 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.media3.common.Player
+import com.dparadox.hibiki.data.LyricsRepository
+import com.dparadox.hibiki.data.LyricsResult
+import com.dparadox.hibiki.data.LyricsSource
 import com.dparadox.hibiki.data.Song
 import com.dparadox.hibiki.data.formatDuration
 import com.dparadox.hibiki.player.PlayerUiState
+import kotlinx.coroutines.launch
+
+/** SharedPreferences key (file "hibiki_prefs", same as HibikiPrefs). */
+private const val KEY_SHOW_ART_CARD = "now_playing_show_art_card"
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -96,12 +120,25 @@ fun NowPlayingScreen(
     onJumpToQueue: (Int) -> Unit = {},
     onRemoveFromQueue: (Int) -> Unit = {},
     onSetSleepTimer: (Int?) -> Unit = {},
+    /** Arm (true) / cancel (false) pause-at-end-of-current-song. */
+    onSetSleepTimerEndOfSong: (Boolean) -> Unit = {},
     onAddCurrentToPlaylist: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     var showDetails by remember { mutableStateOf(false) }
     var showQueue by remember { mutableStateOf(false) }
+    var showLyrics by remember { mutableStateOf(false) }
+    var showCustomSleepTimer by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val prefs = remember(context) {
+        context.getSharedPreferences(
+            "hibiki_prefs", android.content.Context.MODE_PRIVATE
+        )
+    }
+    var showArtCard by remember {
+        mutableStateOf(prefs.getBoolean(KEY_SHOW_ART_CARD, true))
+    }
     if (showDetails && song != null) {
         SongDetailsDialog(song = song, onDismiss = { showDetails = false })
     }
@@ -197,6 +234,22 @@ fun NowPlayingScreen(
             }
         }
     }
+    if (showLyrics && song != null) {
+        LyricsSheet(
+            song = song,
+            positionMs = playerState.positionMs,
+            onDismiss = { showLyrics = false }
+        )
+    }
+    if (showCustomSleepTimer) {
+        CustomSleepTimerDialog(
+            onDismiss = { showCustomSleepTimer = false },
+            onConfirm = { totalMinutes ->
+                showCustomSleepTimer = false
+                onSetSleepTimer(totalMinutes)
+            }
+        )
+    }
     Box(modifier = modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
@@ -225,106 +278,135 @@ fun NowPlayingScreen(
                     IconButton(onClick = { menuOpen = true }) {
                         Icon(Icons.Filled.MoreVert, contentDescription = "More options")
                     }
-                    DropdownMenu(
+                    HibikiPopupMenu(
                         expanded = menuOpen,
-                        onDismissRequest = { menuOpen = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Play next") },
-                            leadingIcon = {
-                                Icon(Icons.Filled.PlaylistPlay, contentDescription = null)
-                            },
-                            enabled = song != null,
-                            onClick = { menuOpen = false; onPlayNextCurrent() }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Add to queue") },
-                            leadingIcon = {
-                                Icon(Icons.Filled.PlaylistAdd, contentDescription = null)
-                            },
-                            enabled = song != null,
-                            onClick = { menuOpen = false; onAddCurrentToQueue() }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Up Next queue") },
-                            leadingIcon = {
-                                Icon(Icons.Filled.QueueMusic, contentDescription = null)
-                            },
-                            onClick = { menuOpen = false; showQueue = true }
-                        )
-                        DropdownMenuItem(
-                            text = {
-                                Text(if (isFavorite) "Remove from favorites"
-                                else "Add to favorites")
-                            },
-                            leadingIcon = {
-                                Icon(Icons.Filled.Favorite, contentDescription = null)
-                            },
-                            enabled = song != null,
-                            onClick = { menuOpen = false; onToggleFavorite() }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Add to playlist") },
-                            leadingIcon = {
-                                Icon(Icons.Filled.QueueMusic, contentDescription = null)
-                            },
-                            enabled = song != null,
-                            onClick = {
-                                menuOpen = false
-                                onAddCurrentToPlaylist()
+                        onDismiss = { menuOpen = false },
+                        header = {
+                            val currentSong = song
+                            if (currentSong != null) {
+                                SongPopupHeader(song = currentSong)
+                            } else {
+                                Column(modifier = Modifier.padding(8.dp)) {
+                                    Text(
+                                        text = "Nothing playing",
+                                        style = MaterialTheme.typography
+                                            .titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = "",
+                                        style = MaterialTheme.typography
+                                            .bodyMedium,
+                                        color = MaterialTheme.colorScheme
+                                            .onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
                             }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Song info") },
-                            leadingIcon = {
-                                Icon(Icons.Filled.Info, contentDescription = null)
-                            },
-                            enabled = song != null,
-                            onClick = { menuOpen = false; showDetails = true }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Equalizer") },
-                            leadingIcon = {
-                                Icon(Icons.Filled.GraphicEq, contentDescription = null)
-                            },
-                            onClick = { menuOpen = false; onOpenEqualizer() }
-                        )
-                        // Sleep timer options
-                        listOf(15, 30, 45, 60).forEach { minutes ->
-                            DropdownMenuItem(
-                                text = { Text("Sleep timer · $minutes min") },
-                                leadingIcon = {
-                                    Icon(Icons.Filled.Bedtime, contentDescription = null)
-                                },
-                                onClick = {
-                                    menuOpen = false
+                        },
+                        items = buildList {
+                            add(HibikiMenuItem("Play next",
+                                Icons.Filled.PlaylistPlay, song != null) {
+                                onPlayNextCurrent()
+                            })
+                            add(HibikiMenuItem("Add to queue",
+                                Icons.Filled.PlaylistAdd, song != null) {
+                                onAddCurrentToQueue()
+                            })
+                            add(HibikiMenuItem("Up Next queue",
+                                Icons.Filled.QueueMusic) { showQueue = true })
+                            add(HibikiMenuItem(
+                                if (isFavorite) "Remove from favorites"
+                                else "Add to favorites",
+                                Icons.Filled.Favorite, song != null) {
+                                onToggleFavorite()
+                            })
+                            add(HibikiMenuItem("Add to playlist",
+                                Icons.Filled.QueueMusic, song != null) {
+                                onAddCurrentToPlaylist()
+                            })
+                            add(HibikiMenuItem("Song info",
+                                Icons.Filled.Info, song != null) {
+                                showDetails = true
+                            })
+                            add(HibikiMenuItem("Equalizer",
+                                Icons.Filled.GraphicEq) { onOpenEqualizer() })
+                            add(HibikiMenuItem(
+                                if (showArtCard) "Hide album art"
+                                else "Show album art",
+                                if (showArtCard) Icons.Filled.VisibilityOff
+                                else Icons.Filled.Visibility) {
+                                showArtCard = !showArtCard
+                                prefs.edit()
+                                    .putBoolean(KEY_SHOW_ART_CARD, showArtCard)
+                                    .apply()
+                            })
+                            add(HibikiMenuItem("Lyrics",
+                                Icons.Filled.Lyrics, song != null) {
+                                showLyrics = true
+                            })
+                            listOf(5, 10, 15).forEach { minutes ->
+                                add(HibikiMenuItem(
+                                    "Sleep timer \u00b7 $minutes min",
+                                    Icons.Filled.Bedtime) {
                                     onSetSleepTimer(minutes)
-                                }
-                            )
+                                })
+                            }
+                            add(HibikiMenuItem("Sleep timer \u00b7 Custom...",
+                                Icons.Filled.Bedtime) {
+                                showCustomSleepTimer = true
+                            })
+                            add(HibikiMenuItem("Sleep at end of this song",
+                                Icons.Filled.Bedtime, song != null) {
+                                onSetSleepTimerEndOfSong(true)
+                            })
+                            if (playerState.sleepTimerEndsAtMs != null ||
+                                playerState.sleepAtEndOfSong
+                            ) {
+                                add(HibikiMenuItem("Cancel sleep timer",
+                                    Icons.Filled.Close) {
+                                    // The two modes are exclusive, so
+                                    // cancel only the armed one: calling
+                                    // both showed two toasts.
+                                    if (playerState.sleepAtEndOfSong) {
+                                        onSetSleepTimerEndOfSong(false)
+                                    } else {
+                                        onSetSleepTimer(null)
+                                    }
+                                })
+                            }
                         }
-                        if (playerState.sleepTimerEndsAtMs != null) {
-                            DropdownMenuItem(
-                                text = { Text("Cancel sleep timer") },
-                                leadingIcon = {
-                                    Icon(Icons.Filled.Close, contentDescription = null)
-                                },
-                                onClick = {
-                                    menuOpen = false
-                                    onSetSleepTimer(null)
-                                }
-                            )
-                        }
-                    }
+                    )
                 }
             }
-            if (playerState.sleepTimerEndsAtMs != null) {
-                val remainingMin = ((playerState.sleepTimerEndsAtMs -
-                    System.currentTimeMillis()) / 60000L).coerceAtLeast(0L)
-                Text(
-                    text = "Sleep timer: pauses in about $remainingMin min",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
+            // Fixed-height status slot: the art and controls below
+            // never shift when a sleep timer is set or cancelled.
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(20.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                if (playerState.sleepAtEndOfSong) {
+                    Text(
+                        text = "Sleep timer: pauses at end of this song",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1
+                    )
+                } else if (playerState.sleepTimerEndsAtMs != null) {
+                    val remainingMs = (playerState.sleepTimerEndsAtMs -
+                        System.currentTimeMillis()).coerceAtLeast(0L)
+                    val remainingMin = ((remainingMs + 59_999L) / 60_000L)
+                        .coerceAtLeast(1L)
+                    Text(
+                        text = "Sleep timer: pauses in about $remainingMin min",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1
+                    )
+                }
             }
 
             Spacer(Modifier.height(18.dp))
@@ -337,23 +419,42 @@ fun NowPlayingScreen(
                 ),
                 label = "artScale"
             )
-            AnimatedContent(
-                targetState = song?.id,
-                transitionSpec = {
-                    (fadeIn() + scaleIn(initialScale = 0.94f)) togetherWith fadeOut()
-                },
-                label = "nowPlayingArt"
+            // Responsive art area: min(300 dp, available width).
+            // The column already pads 24 dp each side, so maxWidth
+            // here is screen width - 48 dp; narrow screens shrink
+            // the card instead of clipping it. Hiding the card
+            // leaves the same empty space (background character
+            // stays visible) and the controls below do not move up.
+            BoxWithConstraints(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.Center
             ) {
-                AlbumArt(
-                    song = song,
-                    size = 300.dp,
-                    cornerRadius = 32.dp,
-                    modifier = Modifier.scale(artScale),
-                    // No thumbnail: companion face instead of the
-                    // plain note; tap cycles her expression.
-                    companionFallback = true,
-                    companionInteractive = true
-                )
+                val artSize = minOf(300.dp, maxWidth)
+                Box(
+                    modifier = Modifier.size(artSize),
+                    contentAlignment = Alignment.Center
+                ) {
+                  if (showArtCard) {
+                    AnimatedContent(
+                        targetState = song?.id,
+                        transitionSpec = {
+                            (fadeIn() + scaleIn(initialScale = 0.94f)) togetherWith fadeOut()
+                        },
+                        label = "nowPlayingArt"
+                    ) {
+                        AlbumArt(
+                            song = song,
+                            size = artSize,
+                            cornerRadius = 32.dp,
+                            modifier = Modifier.scale(artScale),
+                            // No thumbnail: companion face instead of
+                            // the plain note; tap cycles her expression.
+                            companionFallback = true,
+                            companionInteractive = true
+                        )
+                    }
+                  }
+                }
             }
 
             Spacer(Modifier.height(24.dp))
@@ -376,6 +477,17 @@ fun NowPlayingScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         modifier = Modifier.basicMarquee()
+                    )
+                }
+                IconButton(
+                    onClick = { showLyrics = true },
+                    enabled = song != null
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Lyrics,
+                        contentDescription = "Lyrics",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(28.dp)
                     )
                 }
                 IconButton(onClick = onToggleFavorite, enabled = song != null) {
@@ -522,4 +634,488 @@ fun NowPlayingScreen(
         }
 
     }
+}
+
+/**
+ * Lyrics bottom sheet. Local lyrics load first (.lrc sidecar, saved
+ * fetch, embedded); LRCLIB is only contacted when the user taps
+ * Fetch, and the result is saved on-device for offline use. A
+ * picked .lrc file is copied into the same saved-lyrics store.
+ * Synced lines highlight and auto-scroll with playback position.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LyricsSheet(
+    song: Song,
+    positionMs: Long,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var result by remember(song.id, song.uri) {
+        mutableStateOf<LyricsResult?>(null)
+    }
+    var loadingLocal by remember(song.id, song.uri) { mutableStateOf(true) }
+    var fetching by remember(song.id, song.uri) { mutableStateOf(false) }
+    var hasSaved by remember(song.id, song.uri) { mutableStateOf(false) }
+    var removingSaved by remember(song.id, song.uri) {
+        mutableStateOf(false)
+    }
+    var pickingFile by remember(song.id, song.uri) { mutableStateOf(false) }
+    var error by remember(song.id, song.uri) { mutableStateOf<String?>(null) }
+
+    // Race guard: fetch/remove/pick run in the sheet scope and can
+    // finish after the song changed (sheet stays open across a
+    // track change). Every completion checks id+uri against the
+    // CURRENT song before touching result/error/hasSaved/toasts,
+    // so a late result for the previous song never lands on the
+    // new one. (The repository work itself is keyed to the song
+    // it started for, so saved files stay attached correctly.)
+    val currentSong by rememberUpdatedState(song)
+    fun isCurrent(targetId: Long, targetUri: Uri): Boolean =
+        currentSong.id == targetId && currentSong.uri == targetUri
+
+    LaunchedEffect(song.id, song.uri) {
+        val targetId = song.id
+        val targetUri = song.uri
+        loadingLocal = true
+        error = null
+        val local = LyricsRepository.loadLocal(context, song)
+        val saved = LyricsRepository.hasSaved(context, song)
+        if (isCurrent(targetId, targetUri)) {
+            result = local
+            hasSaved = saved
+            loadingLocal = false
+        }
+    }
+
+    fun fetchLyrics() {
+        if (fetching || removingSaved || pickingFile) return
+        val target = song
+        fetching = true
+        error = null
+        scope.launch {
+            val fetched = LyricsRepository.fetchFromLrclib(context, target)
+            if (!isCurrent(target.id, target.uri)) return@launch
+            fetching = false
+            fetched
+                .onSuccess {
+                    result = it
+                    if (it.saveFailed) {
+                        Toast.makeText(
+                            context,
+                            "Lyrics fetched, but they could not be " +
+                                "saved on this device.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+                .onFailure {
+                    error = it.message
+                        ?: "Could not fetch lyrics. Try again."
+                }
+            val saved = LyricsRepository.hasSaved(context, target)
+            if (isCurrent(target.id, target.uri)) hasSaved = saved
+        }
+    }
+
+    fun removeSavedLyrics() {
+        if (removingSaved || fetching || pickingFile) return
+        val target = song
+        removingSaved = true
+        error = null
+        scope.launch {
+            val removed = LyricsRepository.removeSaved(context, target)
+            if (!isCurrent(target.id, target.uri)) return@launch
+            hasSaved = LyricsRepository.hasSaved(context, target)
+            if (!isCurrent(target.id, target.uri)) return@launch
+            if (!removed) {
+                Toast.makeText(
+                    context,
+                    "Saved lyrics could not be removed.",
+                    Toast.LENGTH_LONG
+                ).show()
+            } else if (result?.source == LyricsSource.SAVED) {
+                // The lyrics on screen were the saved ones; reload so
+                // the next best local source (or none) takes over.
+                // Freshly fetched lyrics stay on screen instead.
+                loadingLocal = true
+                val local = LyricsRepository.loadLocal(context, target)
+                val saved = LyricsRepository.hasSaved(context, target)
+                if (!isCurrent(target.id, target.uri)) return@launch
+                result = local
+                hasSaved = saved
+                loadingLocal = false
+            }
+            removingSaved = false
+        }
+    }
+
+    fun pickLyricsFile(uri: Uri) {
+        if (pickingFile || fetching || removingSaved) return
+        val target = song
+        pickingFile = true
+        error = null
+        scope.launch {
+            val picked = LyricsRepository.importPickedLyrics(
+                context, target, uri
+            )
+            if (!isCurrent(target.id, target.uri)) return@launch
+            pickingFile = false
+            if (picked == null) {
+                error = "That file does not contain readable lyrics."
+            } else {
+                result = picked
+                if (picked.saveFailed) {
+                    Toast.makeText(
+                        context,
+                        "Lyrics loaded, but they could not be " +
+                            "saved on this device.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    Toast.makeText(
+                        context,
+                        "Lyrics saved for this song",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            val saved = LyricsRepository.hasSaved(context, target)
+            if (isCurrent(target.id, target.uri)) hasSaved = saved
+        }
+    }
+
+    // .lrc files often report as application/octet-stream, so the
+    // picker accepts any type and the content is validated on read.
+    val pickLyricsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) pickLyricsFile(uri)
+    }
+
+    val lyrics = result
+    val currentIndex = if (lyrics != null && lyrics.isSynced) {
+        lyrics.lines.indexOfLast { (it.timeMs ?: Long.MAX_VALUE) <= positionMs }
+    } else {
+        -1
+    }
+    val listState = remember(song.id, song.uri) { LazyListState() }
+    LaunchedEffect(currentIndex) {
+        if (lyrics == null || lyrics.lines.isEmpty()) return@LaunchedEffect
+        if (currentIndex > 0) {
+            listState.animateScrollToItem(
+                (currentIndex - 2).coerceAtLeast(0)
+            )
+        } else if (lyrics.isSynced) {
+            // Seeking back to the start (index 0, or -1 before the
+            // first line) returns the list to the top instead of
+            // leaving it scrolled where playback had reached.
+            listState.animateScrollToItem(0)
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Lyrics",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = when {
+                            loadingLocal -> "Looking for lyrics..."
+                            lyrics == null -> "${song.title} · ${song.artist}"
+                            lyrics.isSynced ->
+                                "Synced lyrics · ${lyrics.source.label}"
+                            else -> "Lyrics · ${lyrics.source.label}"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
+            // Picking a .lrc file is always reachable; whenever
+            // saved lyrics exist, re-fetching and removing them
+            // stay reachable too, synced or plain, without
+            // scrolling past the lyrics first.
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                TextButton(
+                    onClick = {
+                        pickLyricsLauncher.launch(arrayOf("*/*"))
+                    },
+                    enabled = !pickingFile && !fetching && !removingSaved
+                ) {
+                    Text(
+                        if (pickingFile) "Loading file..."
+                        else "Pick .lrc file"
+                    )
+                }
+            }
+            if (hasSaved) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.End,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    TextButton(
+                        onClick = { fetchLyrics() },
+                        enabled = !fetching && !removingSaved && !pickingFile
+                    ) {
+                        Text(
+                            if (fetching) "Fetching..."
+                            else "Re-fetch from LRCLIB"
+                        )
+                    }
+                    TextButton(
+                        onClick = { removeSavedLyrics() },
+                        enabled = !fetching && !removingSaved && !pickingFile
+                    ) {
+                        Text(
+                            if (removingSaved) "Removing..."
+                            else "Remove saved"
+                        )
+                    }
+                }
+            }
+            if (error != null) {
+                Text(
+                    text = error ?: "",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+
+            when {
+                loadingLocal -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 40.dp)
+                    ) {
+                        CircularProgressIndicator()
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            text = "Checking .lrc file, saved and " +
+                                "embedded lyrics...",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                lyrics == null -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.Lyrics,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(40.dp)
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            text = "No lyrics found for this song yet.",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Fetch them free from LRCLIB. They are " +
+                                "saved on this device, so they work " +
+                                "offline after that.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(Modifier.height(16.dp))
+                        // With saved lyrics present, the Re-fetch
+                        // action above already covers this.
+                        if (!hasSaved) Button(
+                            onClick = { fetchLyrics() },
+                            enabled = !fetching && !pickingFile
+                        ) {
+                            if (fetching) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Fetching...")
+                            } else {
+                                Text("Fetch lyrics")
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.height(420.dp)
+                    ) {
+                        itemsIndexed(lyrics.lines) { index, line ->
+                            if (line.text.isBlank()) {
+                                Spacer(Modifier.height(14.dp))
+                            } else {
+                                val isCurrent = index == currentIndex
+                                Text(
+                                    text = line.text,
+                                    style = if (isCurrent) {
+                                        MaterialTheme.typography.titleMedium
+                                    } else {
+                                        MaterialTheme.typography.bodyLarge
+                                    },
+                                    fontWeight = if (isCurrent) {
+                                        FontWeight.Bold
+                                    } else {
+                                        FontWeight.Normal
+                                    },
+                                    color = if (isCurrent) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else if (lyrics.isSynced &&
+                                        currentIndex >= 0 &&
+                                        index < currentIndex
+                                    ) {
+                                        MaterialTheme.colorScheme
+                                            .onSurfaceVariant
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                    if (!lyrics.isSynced && !hasSaved) {
+                        TextButton(
+                            onClick = { fetchLyrics() },
+                            enabled = !fetching && !pickingFile
+                        ) {
+                            Text(
+                                if (fetching) "Fetching synced lyrics..."
+                                else "Fetch synced lyrics from LRCLIB"
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+/** Custom sleep timer: hours and/or minutes, up to 24 hours total. */
+@Composable
+private fun CustomSleepTimerDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (Int) -> Unit
+) {
+    var hoursText by remember { mutableStateOf("") }
+    var minutesText by remember { mutableStateOf("") }
+    val hours = hoursText.toIntOrNull() ?: 0
+    val minutes = minutesText.toIntOrNull() ?: 0
+    val totalMinutes = hours * 60 + minutes
+    val isValid = totalMinutes in 1..(24 * 60)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Custom sleep timer") },
+        text = {
+            Column {
+                Text(
+                    text = "Pause playback after:",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedTextField(
+                        value = hoursText,
+                        onValueChange = { value ->
+                            hoursText = value.filter { it.isDigit() }.take(2)
+                        },
+                        label = { Text("Hours") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Number
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    OutlinedTextField(
+                        value = minutesText,
+                        onValueChange = { value ->
+                            minutesText = value.filter { it.isDigit() }.take(4)
+                        },
+                        label = { Text("Minutes") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Number
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = when {
+                        totalMinutes <= 0 ->
+                            "Enter hours and/or minutes."
+                        !isValid -> "Maximum is 24 hours."
+                        totalMinutes < 60 ->
+                            "Pauses in $totalMinutes min."
+                        else -> {
+                            val h = totalMinutes / 60
+                            val m = totalMinutes % 60
+                            if (m == 0) "Pauses in $h h."
+                            else "Pauses in $h h $m min."
+                        }
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (!isValid && totalMinutes > 0) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(totalMinutes) },
+                enabled = isValid
+            ) { Text("Set timer") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }

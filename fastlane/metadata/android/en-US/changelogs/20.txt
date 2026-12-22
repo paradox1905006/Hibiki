@@ -1,0 +1,1 @@
+Lyrics (embedded, .lrc, LRCLIB fetch saved per song), hide art card, 30 rotating greetings per character, EQ curve graph with Custom save/discard/reset and stronger manual effects, waifu lock screen, transparent bars, drawer edge swipe, redesigned song popup with metadata, sleep timer custom + end of song, 4 widgets, Shinobu face fix.

@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.MediaItem
@@ -27,6 +29,7 @@ import com.dparadox.hibiki.R
 import com.dparadox.hibiki.audio.DspEqAudioProcessor
 import com.dparadox.hibiki.audio.EqualizerManager
 import com.dparadox.hibiki.data.HibikiPrefs
+import com.dparadox.hibiki.data.PersistedQueueItem
 import com.dparadox.hibiki.data.VisualizerSettingsStore
 
 /**
@@ -34,20 +37,85 @@ import com.dparadox.hibiki.data.VisualizerSettingsStore
  * lock-screen controls and foreground-service lifecycle.
  *
  * Lock-screen visualizer: when the screen turns off while music is
- * playing (and the setting is on), we try to bring up
- * [LockScreenActivity] over the keyguard. Direct background activity
- * starts are restricted on modern Android, so we also post a
- * full-screen-intent notification, which is the sanctioned mechanism.
- * On Android 14+ the full-screen intent permission is only auto-granted
- * to calling/alarm apps; other users can grant it in system settings
- * (Apps > Hibiki > Full-screen notifications). The activity itself uses
- * showWhenLocked, so it displays over a secure PIN/pattern lock without
- * unlocking the phone. No overlay permission is needed.
+ * playing (and the setting is on), we bring up [LockScreenActivity]
+ * over the keyguard through exactly one launch path: the silent
+ * full-screen-intent notification when Android 14+ says we may use it
+ * (canUseFullScreenIntent), otherwise a direct activity start. Never
+ * both, so the activity cannot be launched twice. On Android 14+ the
+ * full-screen intent permission is only auto-granted to calling/alarm
+ * apps; other users can grant it in system settings (Apps > Hibiki >
+ * Full-screen notifications). The activity itself uses showWhenLocked,
+ * so it displays over a secure PIN/pattern lock without unlocking the
+ * phone. No overlay permission is needed.
+ *
+ * Sleep timer: owned here, persisted in HibikiPrefs by the UI. A 2s
+ * poll pauses when the timed deadline passes and arms
+ * pause-at-end-of-media-items for the end-of-song mode, so the timer
+ * survives the UI being released and is restored on service create.
+ * The same poll pushes a partial widget progress update while playing.
+ *
+ * Queue persistence: owned here too, because the service sees every
+ * queue change whoever made it (UI, widget, notification). The queue
+ * (ids, URIs, titles, artists, albums, durations, artwork) plus index,
+ * position, shuffle and repeat are persisted in HibikiPrefs, so after
+ * process death a widget play / next / previous press can rebuild the
+ * queue into a fresh service and resume where playback left off (see
+ * HibikiWidgets). Nothing is auto-restored on service create: opening
+ * the app must not suddenly resurrect a queue / notification.
  */
 @UnstableApi
 class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
+    private var exoPlayer: ExoPlayer? = null
+    /** True while pause-at-end-of-media-items is armed on the player. */
+    private var pauseAtEndArmed = false
+    private val handler = Handler(Looper.getMainLooper())
+
+    // Persisted-queue bookkeeping (see persistQueueState).
+    /** True once this service instance has held a non-empty queue. */
+    private var hadQueue = false
+    /** Signature of the queue items last written to prefs. */
+    private var persistedQueueSignature: Long? = null
+    /**
+     * Window of the live queue that is persisted: items
+     * [persistedWindowStart, persistedWindowStart + persistedWindowSize).
+     * The whole queue normally; a slice around the current song when
+     * the queue is larger than MAX_PERSISTED_QUEUE_ITEMS.
+     */
+    private var persistedWindowStart = 0
+    private var persistedWindowSize = 0
+    /** Service ticks so far; position is persisted every few ticks. */
+    private var tickCount = 0
+
+    /**
+     * 2s service tick: sleep timer poll (timed deadline + end-of-song
+     * arming) and partial widget progress while playing. Runs for the
+     * whole service lifetime; the sleep timer must fire even when the
+     * UI is gone and playback is paused (to clear an expired timer).
+     */
+    private val serviceTick = object : Runnable {
+        override fun run() {
+            pollSleepTimer()
+            val player = exoPlayer
+            if (player != null && player.isPlaying) {
+                HibikiWidgets.updateProgress(
+                    this@PlaybackService,
+                    player.currentPosition.coerceAtLeast(0L),
+                    player.duration.takeIf { it > 0 } ?: 0L
+                )
+                // Keep the persisted position fresh enough that a
+                // hard kill loses at most a few seconds, without
+                // rewriting prefs on every 2s tick.
+                tickCount++
+                if (tickCount % POSITION_PERSIST_EVERY_TICKS == 0) {
+                    persistQueueState(itemsMayHaveChanged = false)
+                }
+            }
+            handler.postDelayed(this, TICK_MS)
+        }
+    }
+
     private val dspEqProcessor = DspEqAudioProcessor()
     private val fftProcessor = FftAudioProcessor()
 
@@ -114,21 +182,278 @@ class PlaybackService : MediaSessionService() {
                 if (isPlaying) EqualizerManager.attach(player.audioSessionId)
                 FloatingVisualizer.setPlaying(isPlaying)
                 HibikiTileService.requestUpdate(this@PlaybackService)
+                HibikiWidgets.refreshAll(this@PlaybackService)
+                // Pause captures the exact resume position; play
+                // refreshes index/shuffle/repeat alongside it.
+                persistQueueState(itemsMayHaveChanged = false)
+            }
+
+            override fun onTimelineChanged(
+                timeline: androidx.media3.common.Timeline,
+                reason: Int
+            ) {
+                // Queue set / added to / removed from / moved, whoever
+                // did it (UI playQueue, play-next, widget restore).
+                persistQueueState(itemsMayHaveChanged = true)
+            }
+
+            override fun onShuffleModeEnabledChanged(
+                shuffleModeEnabled: Boolean
+            ) {
+                persistQueueState(itemsMayHaveChanged = false)
+            }
+
+            override fun onRepeatModeChanged(repeatMode: Int) {
+                persistQueueState(itemsMayHaveChanged = false)
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
                     EqualizerManager.attach(player.audioSessionId)
                 }
+                if (playbackState == Player.STATE_ENDED &&
+                    HibikiPrefs(this@PlaybackService).sleepAtEndOfSong()
+                ) {
+                    // End-of-song timer on the last queue item: the
+                    // queue ended, so the timer has done its job.
+                    clearSleepEndOfSong()
+                }
+            }
+
+            override fun onPlayWhenReadyChanged(
+                playWhenReady: Boolean,
+                reason: Int
+            ) {
+                if (!playWhenReady &&
+                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM &&
+                    HibikiPrefs(this@PlaybackService).sleepAtEndOfSong()
+                ) {
+                    // Pause-at-end fired: clear the persisted flag so
+                    // resuming plays the next song normally. The UI
+                    // state re-syncs from prefs on its ticker.
+                    clearSleepEndOfSong()
+                    HibikiWidgets.refreshAll(this@PlaybackService)
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                // A seek jumps the progress bar; re-render widgets now
+                // instead of waiting for the next 2s progress tick.
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    HibikiWidgets.refreshAll(this@PlaybackService)
+                    persistQueueState(itemsMayHaveChanged = false)
+                }
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                onSleepTimerTransition(mediaItem, reason)
                 HibikiTileService.requestUpdate(this@PlaybackService)
+                HibikiWidgets.refreshAll(this@PlaybackService)
+                // New current index; itemsMayHaveChanged also covers
+                // a playlist replacement whose timeline callback has
+                // not run yet (the signature check keeps it cheap).
+                persistQueueState(itemsMayHaveChanged = true)
             }
         })
 
+        exoPlayer = player
         mediaSession = MediaSession.Builder(this, player).build()
         registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        restoreSleepTimer()
+        handler.postDelayed(serviceTick, TICK_MS)
+    }
+
+    /**
+     * Restore a persisted sleep timer on service create: an already
+     * expired timed deadline is cleared (nothing to pause yet), a
+     * future one is left for the poll, and an armed end-of-song timer
+     * re-arms pause-at-end-of-media-items.
+     */
+    private fun restoreSleepTimer() {
+        val prefs = HibikiPrefs(this)
+        val endsAt = prefs.sleepEndsAtMs()
+        if (endsAt in 1..System.currentTimeMillis()) {
+            prefs.setSleepEndsAtMs(0L)
+        }
+        pollSleepTimer()
+    }
+
+    /**
+     * Persist the live queue + playback state for widget restore
+     * after process death. The item list (JSON) is rewritten only
+     * when the queue signature changes or the current song moved
+     * outside the persisted window; index / position / shuffle /
+     * repeat / current-favorite are cheap primitives saved on every
+     * call. Calls before any queue was loaded in this service
+     * instance are no-ops, so a fresh service (e.g. a widget refresh
+     * connecting after process death) never wipes the saved queue
+     * before the widget gets to restore it. A queue that becomes
+     * empty while the service is alive does clear the saved copy.
+     *
+     * Very large queues (whole-library play) are windowed to
+     * [MAX_PERSISTED_QUEUE_ITEMS] songs around the current one so
+     * the prefs JSON stays bounded; next/previous around the resume
+     * point still work, songs far outside the window are dropped
+     * from the restored queue. The saved index is relative to the
+     * window, matching HibikiPrefs.loadPersistedQueue().
+     */
+    private fun persistQueueState(itemsMayHaveChanged: Boolean) {
+        val player = exoPlayer ?: return
+        val prefs = HibikiPrefs(this)
+        if (player.mediaItemCount == 0) {
+            if (hadQueue) {
+                hadQueue = false
+                persistedQueueSignature = null
+                persistedWindowStart = 0
+                persistedWindowSize = 0
+                prefs.clearPersistedQueue()
+            }
+            return
+        }
+        hadQueue = true
+        val count = player.mediaItemCount
+        val index = player.currentMediaItemIndex.coerceIn(0, count - 1)
+        val inWindow = persistedWindowSize > 0 &&
+            index >= persistedWindowStart &&
+            index < persistedWindowStart + persistedWindowSize
+        if (itemsMayHaveChanged || !inWindow) {
+            // Rolling signature over id + URI: cheap change check so
+            // timeline noise (prepare, buffering) does not rewrite
+            // the JSON. Metadata-only changes keep the old copy,
+            // which is fine for restore purposes.
+            var signature = count.toLong()
+            var restorable = true
+            for (i in 0 until count) {
+                val item = player.getMediaItemAt(i)
+                val uri = item.localConfiguration?.uri?.toString()
+                if (uri.isNullOrBlank()) {
+                    // No playable URI (never happens for queues built
+                    // by PlayerController / widget restore): persisting
+                    // a partial list would shift every index, so keep
+                    // the previous saved queue untouched instead.
+                    restorable = false
+                    break
+                }
+                signature = signature * 31 + item.mediaId.hashCode()
+                signature = signature * 31 + uri.hashCode()
+            }
+            if (!restorable) return
+            if (signature != persistedQueueSignature || !inWindow) {
+                val windowSize = minOf(count, MAX_PERSISTED_QUEUE_ITEMS)
+                val windowStart = (index - windowSize / 2)
+                    .coerceIn(0, count - windowSize)
+                val items = (windowStart until windowStart + windowSize)
+                    .map { i ->
+                        val item = player.getMediaItemAt(i)
+                        val metadata = item.mediaMetadata
+                        PersistedQueueItem(
+                            mediaId = item.mediaId,
+                            // Checked non-blank in the signature pass.
+                            uri = item.localConfiguration?.uri
+                                ?.toString() ?: "",
+                            title = metadata.title?.toString()
+                                ?.takeIf { it.isNotBlank() }
+                                ?: "Unknown title",
+                            artist = metadata.artist?.toString() ?: "",
+                            album = metadata.albumTitle?.toString() ?: "",
+                            durationMs = if (i == index) {
+                                player.duration.takeIf { it > 0 }
+                                    ?: metadata.durationMs ?: 0L
+                            } else {
+                                metadata.durationMs ?: 0L
+                            },
+                            artworkUri = metadata.artworkUri?.toString()
+                        )
+                    }
+                prefs.savePersistedQueueItems(items)
+                persistedQueueSignature = signature
+                persistedWindowStart = windowStart
+                persistedWindowSize = windowSize
+            }
+        }
+        val currentSongId =
+            player.currentMediaItem?.mediaId?.toLongOrNull()
+        prefs.savePersistedQueueState(
+            currentIndex = index - persistedWindowStart,
+            positionMs = player.currentPosition.coerceAtLeast(0L),
+            shuffleEnabled = player.shuffleModeEnabled,
+            repeatMode = player.repeatMode,
+            currentIsFavorite = currentSongId != null &&
+                currentSongId in prefs.favorites()
+        )
+    }
+
+    /**
+     * Sleep timer poll (every [TICK_MS]): fire an expired timed
+     * timer, and keep pause-at-end-of-media-items in sync with the
+     * persisted end-of-song flag (arm on set, disarm on cancel).
+     */
+    private fun pollSleepTimer() {
+        val player = exoPlayer ?: return
+        val prefs = HibikiPrefs(this)
+        val endsAt = prefs.sleepEndsAtMs()
+        if (endsAt > 0L && System.currentTimeMillis() >= endsAt) {
+            prefs.setSleepEndsAtMs(0L)
+            player.pause()
+            HibikiWidgets.refreshAll(this@PlaybackService)
+        }
+        val armed = prefs.sleepAtEndOfSong()
+        if (armed && prefs.sleepEndSongId() == -1L) {
+            // Armed before a song was known: adopt the current one.
+            player.currentMediaItem?.mediaId?.toLongOrNull()?.let {
+                prefs.setSleepEndSongId(it)
+            }
+        }
+        if (armed != pauseAtEndArmed) {
+            pauseAtEndArmed = armed
+            player.setPauseAtEndOfMediaItems(armed)
+        }
+    }
+
+    /** Clear the end-of-song flag and disarm pause-at-end. */
+    private fun clearSleepEndOfSong() {
+        HibikiPrefs(this).clearSleepTimer()
+        if (pauseAtEndArmed) {
+            pauseAtEndArmed = false
+            exoPlayer?.setPauseAtEndOfMediaItems(false)
+        }
+    }
+
+    /**
+     * End-of-song sleep timer vs media item transitions. Normally
+     * pause-at-end stops playback before any transition; these cases
+     * cover the gaps (armed less than one poll before the song ended,
+     * manual skips, a new queue replacing the armed song).
+     */
+    private fun onSleepTimerTransition(mediaItem: MediaItem?, reason: Int) {
+        val prefs = HibikiPrefs(this)
+        if (!prefs.sleepAtEndOfSong()) return
+        when (reason) {
+            // Song finished on its own (or repeat-one looped) before
+            // pause-at-end was armed: pause here instead.
+            Player.MEDIA_ITEM_TRANSITION_REASON_AUTO,
+            Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT -> {
+                clearSleepEndOfSong()
+                exoPlayer?.pause()
+            }
+            // Manual skip to another song: the user chose to keep
+            // listening, so disarm. Seeking within / back to the
+            // armed song keeps the timer.
+            Player.MEDIA_ITEM_TRANSITION_REASON_SEEK -> {
+                val id = mediaItem?.mediaId?.toLongOrNull()
+                if (id == null || id != prefs.sleepEndSongId()) {
+                    clearSleepEndOfSong()
+                }
+            }
+            // A new playlist replaced the armed song: disarm.
+            Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED ->
+                clearSleepEndOfSong()
+            else -> Unit
+        }
     }
 
     private fun showLockScreenVisualizer() {
@@ -139,25 +464,40 @@ class PlaybackService : MediaSessionService() {
                     Intent.FLAG_ACTIVITY_CLEAR_TOP
             )
         }
-        // Best-effort direct start (works on some OEMs / when BAL exempt).
-        try {
-            startActivity(intent)
-        } catch (e: Exception) {
-            // Blocked by background-activity-launch rules; the
-            // full-screen notification below is the fallback.
-        }
-        // Sanctioned path: full-screen intent notification.
-        try {
-            val manager = getSystemService(NotificationManager::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                manager.createNotificationChannel(
-                    NotificationChannel(
-                        LOCK_CHANNEL_ID,
-                        "Lock screen visualizer",
-                        NotificationManager.IMPORTANCE_HIGH
-                    )
-                )
+        val manager = getSystemService(NotificationManager::class.java)
+        val canFullScreen = Build.VERSION.SDK_INT >=
+            Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            manager.canUseFullScreenIntent()
+        if (!canFullScreen) {
+            // Single launch path: direct start only. Works on some
+            // OEMs / when background-launch exempt; if blocked, the
+            // visualizer simply does not appear and music plays on.
+            try {
+                startActivity(intent)
+            } catch (e: Exception) {
+                // Blocked by background-activity-launch rules.
             }
+            return
+        }
+        // Single launch path: silent full-screen intent only (no
+        // direct start, so the activity cannot launch twice). The
+        // channel is high importance because Android only honours a
+        // full-screen intent from a high-importance notification, but
+        // it makes no sound and does not vibrate. A fresh channel id
+        // is used because channel sound/vibration cannot be changed
+        // after creation on devices that already have the old one.
+        try {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    LOCK_CHANNEL_ID,
+                    "Lock screen visualizer",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    setSound(null, null)
+                    enableVibration(false)
+                    setShowBadge(false)
+                }
+            )
             val pendingIntent = PendingIntent.getActivity(
                 this,
                 2001,
@@ -171,6 +511,8 @@ class PlaybackService : MediaSessionService() {
                 .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setFullScreenIntent(pendingIntent, true)
+                .setSound(null)
+                .setVibrate(null)
                 .setAutoCancel(true)
                 .setTimeoutAfter(10_000)
                 .build()
@@ -185,6 +527,9 @@ class PlaybackService : MediaSessionService() {
         mediaSession
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        // Swipe-away may be the last chance before process death:
+        // save the exact resume point first.
+        persistQueueState(itemsMayHaveChanged = false)
         val player = mediaSession?.player
         if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
             stopSelf()
@@ -192,6 +537,15 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        // Final resume point while the player is still readable.
+        // The persisted queue itself is deliberately kept: widget
+        // play/next/previous restores it into the next service.
+        persistQueueState(itemsMayHaveChanged = false)
+        handler.removeCallbacks(serviceTick)
+        // The persisted sleep timer is deliberately left in prefs:
+        // restoreSleepTimer() picks it up on the next service create.
+        exoPlayer = null
+        pauseAtEndArmed = false
         try {
             unregisterReceiver(screenOffReceiver)
         } catch (e: Exception) {
@@ -210,8 +564,20 @@ class PlaybackService : MediaSessionService() {
     }
 
     companion object {
-        private const val LOCK_CHANNEL_ID = "hibiki_lock_visualizer"
+        // New id vs the old audible channel: channel sound/vibration
+        // settings are immutable after creation.
+        private const val LOCK_CHANNEL_ID = "hibiki_lock_visualizer_silent"
         private const val LOCK_NOTIFICATION_ID = 2001
+        private const val TICK_MS = 2_000L
+
+        /** Persist position every Nth 2s tick while playing (~10s). */
+        private const val POSITION_PERSIST_EVERY_TICKS = 5
+
+        /**
+         * Cap on persisted queue items; larger queues persist a
+         * window around the current song (see persistQueueState).
+         */
+        private const val MAX_PERSISTED_QUEUE_ITEMS = 1000
 
         fun sessionToken(context: Context): SessionToken {
             return SessionToken(

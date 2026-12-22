@@ -75,7 +75,15 @@ data class CompanionCharacter(
     @DrawableRes val shyRes: Int,
     @DrawableRes val angryRes: Int,
     @DrawableRes val poseRes: Int,
-    val voiceGreeting: String
+    val voiceGreeting: String,
+    /**
+     * Face centre in the pose artwork as a fraction of its height
+     * (0 = top). The wide Waifu widget crops the tall pose to its
+     * own aspect around this point, so the face stays in frame
+     * instead of a blind top/centre crop. Estimated per character
+     * from the pose images (faces sit in the upper third).
+     */
+    val poseFocalY: Float = 0.32f
 ) {
     @DrawableRes
     fun faceResFor(expression: CompanionExpression): Int = when (expression) {
@@ -94,7 +102,8 @@ val COMPANION_CHARACTERS: List<CompanionCharacter> = listOf(
         R.drawable.companion_nezuko_shy,
         R.drawable.companion_nezuko_angry,
         R.drawable.companion_nezuko_pose,
-        "Mmph, Master~"
+        "Mmph, Master~",
+        poseFocalY = 0.37f
     ),
     CompanionCharacter(
         CompanionChoice.MITSURI, "Mitsuri Kanroji", "Mitsuri",
@@ -103,7 +112,8 @@ val COMPANION_CHARACTERS: List<CompanionCharacter> = listOf(
         R.drawable.companion_mitsuri_shy,
         R.drawable.companion_mitsuri_angry,
         R.drawable.companion_mitsuri_pose,
-        "Master, Master!"
+        "Master, Master!",
+        poseFocalY = 0.36f
     ),
     CompanionCharacter(
         CompanionChoice.SHINOBU, "Shinobu Kocho", "Shinobu",
@@ -112,7 +122,8 @@ val COMPANION_CHARACTERS: List<CompanionCharacter> = listOf(
         R.drawable.companion_shinobu_shy,
         R.drawable.companion_shinobu_angry,
         R.drawable.companion_shinobu_pose,
-        "Ara ara, Master~"
+        "Ara ara, Master~",
+        poseFocalY = 0.31f
     ),
     CompanionCharacter(
         CompanionChoice.HINATA, "Hinata Hyuga", "Hinata",
@@ -121,7 +132,8 @@ val COMPANION_CHARACTERS: List<CompanionCharacter> = listOf(
         R.drawable.companion_hinata_shy,
         R.drawable.companion_hinata_angry,
         R.drawable.companion_hinata_pose,
-        "Welcome back, Master"
+        "Welcome back, Master",
+        poseFocalY = 0.32f
     ),
     CompanionCharacter(
         CompanionChoice.MARIN, "Marin Kitagawa", "Marin",
@@ -130,7 +142,8 @@ val COMPANION_CHARACTERS: List<CompanionCharacter> = listOf(
         R.drawable.companion_marin_shy,
         R.drawable.companion_marin_angry,
         R.drawable.companion_marin_pose,
-        "Yo, Master!"
+        "Yo, Master!",
+        poseFocalY = 0.29f
     ),
     CompanionCharacter(
         CompanionChoice.ROXY, "Roxy Migurdia", "Roxy",
@@ -139,7 +152,8 @@ val COMPANION_CHARACTERS: List<CompanionCharacter> = listOf(
         R.drawable.companion_roxy_shy,
         R.drawable.companion_roxy_angry,
         R.drawable.companion_roxy_pose,
-        "Welcome home, Master"
+        "Welcome home, Master",
+        poseFocalY = 0.32f
     ),
     CompanionCharacter(
         CompanionChoice.REM, "Rem", "Rem",
@@ -148,7 +162,8 @@ val COMPANION_CHARACTERS: List<CompanionCharacter> = listOf(
         R.drawable.companion_rem_shy,
         R.drawable.companion_rem_angry,
         R.drawable.companion_rem_pose,
-        "Welcome home, Master"
+        "Welcome home, Master",
+        poseFocalY = 0.27f
     ),
     CompanionCharacter(
         CompanionChoice.RAM, "Ram", "Ram",
@@ -157,9 +172,24 @@ val COMPANION_CHARACTERS: List<CompanionCharacter> = listOf(
         R.drawable.companion_ram_shy,
         R.drawable.companion_ram_angry,
         R.drawable.companion_ram_pose,
-        "Hmph. Welcome, Master"
+        "Hmph. Welcome, Master",
+        poseFocalY = 0.26f
     )
 )
+
+/** Per-character headphone logo artwork (in-app + launcher alias). */
+@DrawableRes
+fun logoResFor(character: CompanionCharacter): Int = when (character.choice) {
+    CompanionChoice.NEZUKO -> R.drawable.logo_nezuko
+    CompanionChoice.MITSURI -> R.drawable.logo_mitsuri
+    CompanionChoice.SHINOBU -> R.drawable.logo_shinobu
+    CompanionChoice.HINATA -> R.drawable.logo_hinata
+    CompanionChoice.MARIN -> R.drawable.logo_marin
+    CompanionChoice.ROXY -> R.drawable.logo_roxy
+    CompanionChoice.REM -> R.drawable.logo_rem
+    CompanionChoice.RAM -> R.drawable.logo_ram
+    CompanionChoice.AUTO -> R.drawable.hibiki_logo
+}
 
 /** How long each character stays in Auto mode before rotating. */
 private const val AUTO_ROTATE_MINUTES = 5L

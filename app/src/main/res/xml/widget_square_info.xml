@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- updatePeriodMillis 1800000 = 30 min, the platform minimum.
+     Button presses and the Settings opacity slider refresh sooner. -->
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="120dp"
+    android:minHeight="165dp"
+    android:targetCellWidth="2"
+    android:targetCellHeight="2"
+    android:minResizeWidth="120dp"
+    android:minResizeHeight="165dp"
+    android:maxResizeWidth="400dp"
+    android:maxResizeHeight="300dp"
+    android:updatePeriodMillis="1800000"
+    android:initialLayout="@layout/widget_square"
+    android:previewLayout="@layout/widget_square"
+    android:previewImage="@drawable/hibiki_logo"
+    android:resizeMode="horizontal|vertical"
+    android:widgetCategory="home_screen"
+    />

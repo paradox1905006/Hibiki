@@ -12,7 +12,9 @@
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <!-- Floating visualizer over other apps (opt-in, Settings). -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-    <!-- No INTERNET permission: Hibiki is fully offline. -->
+    <!-- INTERNET is used only to fetch lyrics when the user asks for
+         them; playback and the library stay fully offline. -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:allowBackup="true"
@@ -27,16 +29,132 @@
             android:exported="true"
             android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
             <!-- Long-press on the Quick Settings tile opens Hibiki. -->
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
+
+        <!-- Launcher icon aliases: exactly one enabled at a time,
+             switched from Settings (with a shortcut warning). -->
+        <activity-alias
+            android:name=".LauncherDefault"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherNezuko"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_nezuko"
+            android:roundIcon="@mipmap/ic_launcher_nezuko_round"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherMitsuri"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_mitsuri"
+            android:roundIcon="@mipmap/ic_launcher_mitsuri_round"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherShinobu"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_shinobu"
+            android:roundIcon="@mipmap/ic_launcher_shinobu_round"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherHinata"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_hinata"
+            android:roundIcon="@mipmap/ic_launcher_hinata_round"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherMarin"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_marin"
+            android:roundIcon="@mipmap/ic_launcher_marin_round"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherRoxy"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_roxy"
+            android:roundIcon="@mipmap/ic_launcher_roxy_round"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherRem"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_rem"
+            android:roundIcon="@mipmap/ic_launcher_rem_round"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherRam"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_ram"
+            android:roundIcon="@mipmap/ic_launcher_ram_round"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
 
         <activity
             android:name=".LockScreenActivity"
@@ -70,5 +188,53 @@
                 android:name="android.service.quicksettings.ACTIVE_TILE"
                 android:value="true" />
         </service>
+
+        <!-- Home-screen widgets (RemoteViews, see player/HibikiWidgets.kt).
+             Exported false: the system and our own PendingIntents can
+             still reach them, other apps cannot spoof control actions. -->
+        <receiver
+            android:name=".player.HibikiMainWidgetProvider"
+            android:exported="false"
+            android:label="Hibiki Player">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_main_info" />
+        </receiver>
+        <receiver
+            android:name=".player.HibikiCompactWidgetProvider"
+            android:exported="false"
+            android:label="Hibiki Compact">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_compact_info" />
+        </receiver>
+        <receiver
+            android:name=".player.HibikiSquareWidgetProvider"
+            android:exported="false"
+            android:label="Hibiki Mini">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_square_info" />
+        </receiver>
+        <receiver
+            android:name=".player.HibikiWaifuWidgetProvider"
+            android:exported="false"
+            android:label="Hibiki Waifu">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_waifu_info" />
+        </receiver>
     </application>
 </manifest>

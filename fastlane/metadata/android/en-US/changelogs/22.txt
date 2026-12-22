@@ -1,0 +1,1 @@
+Shinobu faces regenerated sharp and circle-safe. Hiding album art keeps controls in place on player and lock screen. Lock screen shows companion face without thumbnail. Popup menus redesigned with theme-tinted translucent curved panels.

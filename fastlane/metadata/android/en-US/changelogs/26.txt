@@ -1,0 +1,1 @@
+Real popup backdrop blur on Android 12+, per-character headphone logos with optional launcher icon, sharper Shinobu faces, and widget queue restore after process death.

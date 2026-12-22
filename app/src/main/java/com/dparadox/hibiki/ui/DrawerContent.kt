@@ -39,8 +39,6 @@ import androidx.compose.material.icons.filled.SdCard
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -518,37 +516,76 @@ fun HibikiDrawerContent(
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
-                            DropdownMenu(
+                            HibikiPopupMenu(
                                 expanded = menuOpen,
-                                onDismissRequest = { menuOpen = false }
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("Rename") },
-                                    leadingIcon = {
-                                        Icon(
-                                            Icons.Filled.Edit,
-                                            contentDescription = null
+                                onDismiss = { menuOpen = false },
+                                header = {
+                                    // Playlist name + song count, so
+                                    // Rename / Delete clearly belong
+                                    // to this playlist.
+                                    Column(
+                                        modifier = Modifier.padding(
+                                            horizontal = 18.dp,
+                                            vertical = 14.dp
                                         )
-                                    },
-                                    onClick = {
-                                        menuOpen = false
-                                        playlistToRename = playlist
+                                    ) {
+                                        Row(
+                                            verticalAlignment =
+                                                Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.QueueMusic,
+                                                contentDescription = null,
+                                                tint = MaterialTheme
+                                                    .colorScheme.primary,
+                                                modifier = Modifier
+                                                    .size(22.dp)
+                                            )
+                                            Spacer(Modifier.width(10.dp))
+                                            Text(
+                                                text = playlist.name,
+                                                style = MaterialTheme
+                                                    .typography.titleMedium,
+                                                fontWeight =
+                                                    FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow =
+                                                    TextOverflow.Ellipsis,
+                                                modifier =
+                                                    Modifier.weight(1f)
+                                            )
+                                        }
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            text = if (
+                                                playlist.entries.size == 1
+                                            ) {
+                                                "1 song"
+                                            } else {
+                                                "${playlist.entries.size} songs"
+                                            },
+                                            style = MaterialTheme
+                                                .typography.bodySmall,
+                                            color = MaterialTheme
+                                                .colorScheme
+                                                .onSurfaceVariant
+                                        )
                                     }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Delete") },
-                                    leadingIcon = {
-                                        Icon(
-                                            Icons.Filled.Delete,
-                                            contentDescription = null
-                                        )
+                                },
+                                items = listOf(
+                                    HibikiMenuItem("Rename",
+                                        Icons.Filled.Edit) {
+                                        playlistToRename = playlist
                                     },
-                                    onClick = {
-                                        menuOpen = false
+                                    HibikiMenuItem(
+                                        "Delete",
+                                        Icons.Filled.Delete,
+                                        destructive = true
+                                    ) {
                                         playlistToDelete = playlist
                                     }
                                 )
-                            }
+                            )
                         }
                     }
                 },

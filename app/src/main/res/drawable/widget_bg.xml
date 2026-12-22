@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Initial widget panel before the first update; at runtime the
+     provider swaps in a bitmap with the Settings opacity baked in. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <corners android:radius="20dp" />
+    <solid android:color="#D91C1729" />
+</shape>

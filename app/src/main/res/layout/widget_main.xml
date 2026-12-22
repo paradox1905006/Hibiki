@@ -1,0 +1,176 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- RemoteViews layout: only widget-supported views/attributes. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+    <ImageView
+        android:id="@+id/widget_bg"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:scaleType="fitXY"
+        android:src="@drawable/widget_bg"
+        android:contentDescription="@null" />
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:paddingStart="10dp"
+        android:paddingEnd="10dp"
+        android:paddingTop="8dp"
+        android:paddingBottom="8dp">
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+            <ImageView
+                android:id="@+id/widget_face"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/widget_face_circle"
+                android:contentDescription="Album art" />
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="9dp"
+                android:layout_weight="1"
+                android:orientation="vertical">
+                <TextView
+                    android:id="@+id/widget_title"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:autoSizeMaxTextSize="15sp"
+                    android:autoSizeMinTextSize="8sp"
+                    android:autoSizeStepGranularity="1sp"
+                    android:autoSizeTextType="uniform"
+                    android:ellipsize="end"
+                    android:lineSpacingMultiplier="0.94"
+                    android:maxLines="2"
+                    android:text="Hibiki"
+                    android:textColor="#FFFFFF"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+                <TextView
+                    android:id="@+id/widget_artist"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:autoSizeMaxTextSize="11sp"
+                    android:autoSizeMinTextSize="8sp"
+                    android:autoSizeStepGranularity="1sp"
+                    android:autoSizeTextType="uniform"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:text="Tap to open and play"
+                    android:textColor="#D8CFE8"
+                    android:textSize="11sp" />
+            </LinearLayout>
+            <ImageView
+                android:id="@+id/widget_favorite"
+                android:layout_width="36dp"
+                android:layout_height="40dp"
+                android:padding="6dp"
+                android:src="@drawable/widget_ic_favorite_border"
+                android:contentDescription="Add to favorites" />
+        </LinearLayout>
+        <ProgressBar
+            android:id="@+id/widget_progress"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="8dp"
+            android:layout_marginTop="3dp"
+            android:max="1000"
+            android:progress="0" />
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="38dp"
+            android:gravity="center"
+            android:orientation="horizontal">
+            <ImageView
+                android:id="@+id/widget_prev"
+                android:layout_width="40dp"
+                android:layout_height="38dp"
+                android:padding="7dp"
+                android:src="@drawable/widget_ic_prev"
+                android:contentDescription="Previous" />
+            <ImageView
+                android:id="@+id/widget_play"
+                android:layout_width="44dp"
+                android:layout_height="38dp"
+                android:padding="4dp"
+                android:src="@drawable/widget_ic_play"
+                android:contentDescription="Play" />
+            <ImageView
+                android:id="@+id/widget_next"
+                android:layout_width="40dp"
+                android:layout_height="38dp"
+                android:padding="7dp"
+                android:src="@drawable/widget_ic_next"
+                android:contentDescription="Next" />
+        </LinearLayout>
+        <LinearLayout
+            android:id="@+id/widget_up_next_row_1"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+            <ImageView
+                android:id="@+id/widget_up_next_thumb_1"
+                android:layout_width="25dp"
+                android:layout_height="25dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/widget_face_circle"
+                android:contentDescription="Up next artwork" />
+            <TextView
+                android:id="@+id/widget_up_next_1"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="7dp"
+                android:layout_weight="1"
+                android:autoSizeMaxTextSize="11sp"
+                android:autoSizeMinTextSize="8sp"
+                android:autoSizeStepGranularity="1sp"
+                android:autoSizeTextType="uniform"
+                android:ellipsize="end"
+                android:lineSpacingMultiplier="0.94"
+                android:maxLines="2"
+                android:text="Up next: nothing queued"
+                android:textColor="#D8CFE8"
+                android:textSize="11sp" />
+        </LinearLayout>
+        <LinearLayout
+            android:id="@+id/widget_up_next_row_2"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="3dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:visibility="gone">
+            <ImageView
+                android:id="@+id/widget_up_next_thumb_2"
+                android:layout_width="25dp"
+                android:layout_height="25dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/widget_face_circle"
+                android:contentDescription="Then artwork" />
+            <TextView
+                android:id="@+id/widget_up_next_2"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="7dp"
+                android:layout_weight="1"
+                android:autoSizeMaxTextSize="11sp"
+                android:autoSizeMinTextSize="8sp"
+                android:autoSizeStepGranularity="1sp"
+                android:autoSizeTextType="uniform"
+                android:ellipsize="end"
+                android:lineSpacingMultiplier="0.94"
+                android:maxLines="2"
+                android:text=""
+                android:textColor="#B8ADD0"
+                android:textSize="11sp" />
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>

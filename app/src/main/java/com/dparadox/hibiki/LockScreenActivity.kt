@@ -1,19 +1,24 @@
 package com.dparadox.hibiki
 
+import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,6 +50,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -52,29 +58,52 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.dparadox.hibiki.data.CompanionStore
 import com.dparadox.hibiki.data.ThemeMode
+import com.dparadox.hibiki.data.WaifuThemeStore
 import com.dparadox.hibiki.data.ThemeSettingsStore
 import com.dparadox.hibiki.data.VisualizerSettingsStore
 import com.dparadox.hibiki.data.formatDuration
 import com.dparadox.hibiki.player.PlayerController
 import com.dparadox.hibiki.ui.AlbumArtUri
+import com.dparadox.hibiki.ui.CompanionCharacter
+import com.dparadox.hibiki.ui.rememberCurrentCompanion
 import com.dparadox.hibiki.ui.BottomWaveVisualizer
 import com.dparadox.hibiki.ui.HibikiTheme
+import kotlinx.coroutines.delay
 
 /**
  * Ambient lock-screen visualizer. Shown over the keyguard while music
  * plays: album art, title/artist, transport controls and the same slow
  * bottom-wave FFT visualizer as the now-playing screen (not a circle).
  *
+ * When Waifu Theme UI is on, the companion pose shows behind the
+ * controls at the stored background opacity with the character theme
+ * colors, and her face replaces missing album art. Otherwise the
+ * classic dark gradient look is unchanged.
+ *
  * Uses setShowWhenLocked (API 27+) so it displays over a secure
  * PIN/pattern lock without unlocking the phone; no overlay permission
- * is involved. It finishes itself when the user unlocks the phone.
+ * is involved. It finishes itself when the user unlocks the phone,
+ * when it resumes over an unlocked keyguard, after 60s without user
+ * interaction, or after playback has been paused for 15s. It does
+ * not keep the screen on: the display timeout still applies.
  */
 class LockScreenActivity : ComponentActivity() {
+
+    /**
+     * Last user interaction (epoch ms), updated from
+     * [onUserInteraction]; the content finishes the activity after
+     * 60s without a change here.
+     */
+    private val lastInteractionMs =
+        mutableLongStateOf(System.currentTimeMillis())
 
     private val unlockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -94,22 +123,52 @@ class LockScreenActivity : ComponentActivity() {
                     WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
             )
         }
-        // Keep the ambient screen awake while it is showing.
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // No FLAG_KEEP_SCREEN_ON: this is an ambient screen, the
+        // normal display timeout (and the 60s inactivity finish)
+        // decide when it goes away.
         registerReceiver(unlockReceiver, IntentFilter(Intent.ACTION_USER_PRESENT))
 
         ThemeSettingsStore.init(this)
         VisualizerSettingsStore.init(this)
+        CompanionStore.init(this)
+        WaifuThemeStore.init(this)
         setContent {
             val theme by ThemeSettingsStore.settings.collectAsState()
+            val waifu by WaifuThemeStore.state.collectAsState()
+            // Auto companion: waifu lock screen follows the rotation.
+            val companion = rememberCurrentCompanion()
             // Lock screen stays dark/AMOLED even if the app theme is Light.
             HibikiTheme(
                 mode = if (theme.mode == ThemeMode.LIGHT) ThemeMode.DARK
                 else theme.mode,
-                liquidGlass = theme.liquidGlass
+                liquidGlass = theme.liquidGlass,
+                waifuChoice = if (waifu.enabled) companion.choice else null
             ) {
-                LockScreenContent()
+                LockScreenContent(
+                    waifuEnabled = waifu.enabled,
+                    waifuBackgroundOpacity = waifu.backgroundOpacity,
+                    companion = companion,
+                    amoled = theme.mode == ThemeMode.AMOLED,
+                    lastInteractionMs = lastInteractionMs.longValue,
+                    onFinish = { finish() }
+                )
             }
+        }
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        lastInteractionMs.longValue = System.currentTimeMillis()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Only meaningful over a locked keyguard. If the phone is
+        // already unlocked (unlock raced the launch, or the user
+        // unlocked and came back), leave immediately.
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        if (keyguard != null && !keyguard.isKeyguardLocked) {
+            finish()
         }
     }
 
@@ -125,7 +184,14 @@ class LockScreenActivity : ComponentActivity() {
 }
 
 @Composable
-private fun LockScreenContent() {
+private fun LockScreenContent(
+    waifuEnabled: Boolean,
+    waifuBackgroundOpacity: Float,
+    companion: CompanionCharacter,
+    amoled: Boolean,
+    lastInteractionMs: Long,
+    onFinish: () -> Unit
+) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val controller = remember { PlayerController(context) }
     LaunchedEffect(Unit) { controller.connect() }
@@ -134,16 +200,130 @@ private fun LockScreenContent() {
     }
     val state by controller.state.collectAsState()
     val visSettings by VisualizerSettingsStore.settings.collectAsState()
+    // Finish after 60s without user interaction. Every touch/key
+    // updates lastInteractionMs in the activity, relaunching this
+    // effect and restarting the countdown.
+    LaunchedEffect(lastInteractionMs) {
+        delay(60_000L)
+        onFinish()
+    }
+    // Finish if playback stays paused for 15s: nothing ambient to
+    // show, and the lock screen should not sit over the keyguard.
+    LaunchedEffect(state.connected, state.isPlaying) {
+        if (state.connected && !state.isPlaying) {
+            delay(15_000L)
+            onFinish()
+        }
+    }
+    // Mirror the player's Hide album art setting: hidden in the
+    // player means hidden here too, controls stay in place. This
+    // is re-read on every resume and on preference changes, not
+    // remembered once: toggling Hide album art in the player and
+    // coming back to this (still-alive) activity must not show
+    // the stale value from when it was first composed.
+    val prefs = remember {
+        context.getSharedPreferences(
+            "hibiki_prefs", android.content.Context.MODE_PRIVATE
+        )
+    }
+    val showArtCardState = remember {
+        mutableStateOf(
+            prefs.getBoolean("now_playing_show_art_card", true)
+        )
+    }
+    val showArtCard by showArtCardState
+    DisposableEffect(context, prefs) {
+        fun refreshShowArtCard() {
+            showArtCardState.value =
+                prefs.getBoolean("now_playing_show_art_card", true)
+        }
+        refreshShowArtCard()
+        val prefListener =
+            SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                if (key == "now_playing_show_art_card") {
+                    refreshShowArtCard()
+                }
+            }
+        prefs.registerOnSharedPreferenceChangeListener(prefListener)
+        val activity = context as? ComponentActivity
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshShowArtCard()
+            }
+        }
+        activity?.lifecycle?.addObserver(lifecycleObserver)
+        onDispose {
+            prefs.unregisterOnSharedPreferenceChangeListener(
+                prefListener
+            )
+            activity?.lifecycle?.removeObserver(lifecycleObserver)
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(
-                Brush.verticalGradient(
-                    listOf(Color(0xFF14101F), Color(0xFF241A38), Color(0xFF14101F))
-                )
+                when {
+                    amoled -> {
+                        // AMOLED: true black from the color scheme,
+                        // no purple gradient wash over it.
+                        Brush.verticalGradient(
+                            listOf(
+                                MaterialTheme.colorScheme.background,
+                                MaterialTheme.colorScheme.background
+                            )
+                        )
+                    }
+                    waifuEnabled -> {
+                        // Character theme colors (waifu palette via
+                        // HibikiTheme).
+                        Brush.verticalGradient(
+                            listOf(
+                                MaterialTheme.colorScheme.background,
+                                MaterialTheme.colorScheme.primaryContainer
+                                    .copy(alpha = 0.65f),
+                                MaterialTheme.colorScheme.background
+                            )
+                        )
+                    }
+                    else -> {
+                        Brush.verticalGradient(
+                            listOf(
+                                Color(0xFF14101F), Color(0xFF241A38),
+                                Color(0xFF14101F)
+                            )
+                        )
+                    }
+                }
             )
     ) {
+        if (waifuEnabled && waifuBackgroundOpacity > 0f) {
+            // Companion pose behind everything, at the stored opacity,
+            // aligned to the top so her face is not center-cropped
+            // away, with a light scrim so white text stays readable
+            // without washing the pose out.
+            Image(
+                painter = painterResource(companion.poseRes),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                alignment = Alignment.TopCenter,
+                alpha = waifuBackgroundOpacity,
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.Black.copy(alpha = 0.15f),
+                                Color.Black.copy(alpha = 0.35f)
+                            )
+                        )
+                    )
+            )
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -156,11 +336,28 @@ private fun LockScreenContent() {
                 color = Color.White.copy(alpha = 0.75f)
             )
             Spacer(Modifier.height(36.dp))
-            AlbumArtUri(
-                artworkUri = state.artworkUri,
-                size = 260.dp,
-                cornerRadius = 32.dp
-            )
+            // Fixed-size art area, same as the player: hiding the
+            // art leaves empty space and controls do not move.
+            Box(
+                modifier = Modifier.size(260.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                if (showArtCard) {
+                    // No thumbnail (or undecodable artwork): companion
+                    // face like the player, never the music note,
+                    // whether Waifu Theme is on or off.
+                    AlbumArtUri(
+                        artworkUri = state.artworkUri,
+                        size = 260.dp,
+                        cornerRadius = 32.dp,
+                        companionFallback = true,
+                        // albumId <= 0 songs report hasArtwork =
+                        // false: companion face immediately, same
+                        // as the player, no bogus artwork decode.
+                        hasArtwork = state.hasArtwork
+                    )
+                }
+            }
             Spacer(Modifier.height(28.dp))
             Text(
                 text = state.title ?: "Nothing playing",

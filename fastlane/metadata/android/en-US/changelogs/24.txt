@@ -1,0 +1,1 @@
+Visualizer Auto RGB now only cycles in the main theme. With Waifu Theme UI on, the visualizer stays fixed to the character theme color everywhere.

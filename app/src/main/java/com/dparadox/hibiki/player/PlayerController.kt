@@ -23,7 +23,9 @@ data class QueueItem(
     val songId: Long?,
     val title: String,
     val artist: String,
-    val artworkUri: android.net.Uri?
+    val artworkUri: android.net.Uri?,
+    /** False = no album art; UI shows the companion face fallback. */
+    val hasArtwork: Boolean = artworkUri != null
 )
 
 data class PlayerUiState(
@@ -37,10 +39,19 @@ data class PlayerUiState(
     val title: String? = null,
     val artist: String? = null,
     val artworkUri: android.net.Uri? = null,
+    /**
+     * False = current song has no album art (albumId <= 0, e.g.
+     * folder / playlist songs). Lock screen and queue pass this
+     * through so the companion face fallback is used consistently
+     * instead of decoding a bogus ".../albumart/0" URI.
+     */
+    val hasArtwork: Boolean = false,
     val queue: List<QueueItem> = emptyList(),
     val currentIndex: Int = -1,
     /** Epoch ms when the sleep timer pauses playback, null = off. */
-    val sleepTimerEndsAtMs: Long? = null
+    val sleepTimerEndsAtMs: Long? = null,
+    /** Sleep timer mode: pause when the current song ends. */
+    val sleepAtEndOfSong: Boolean = false
 )
 
 /**
@@ -55,14 +66,24 @@ class PlayerController(private val context: Context) {
     private var controller: MediaController? = null
     private var tickerJob: Job? = null
     private var pendingQueue: Pair<List<Song>, Int>? = null
-    private var sleepJob: Job? = null
 
-    private val _state = MutableStateFlow(PlayerUiState())
+    // Sleep timer state mirrors HibikiPrefs from the start: the timer
+    // is owned and persisted by PlaybackService, never by this UI
+    // controller, so it survives release() and process death.
+    private val _state = MutableStateFlow(
+        PlayerUiState(
+            sleepTimerEndsAtMs = prefs.sleepEndsAtMs()
+                .takeIf { it > System.currentTimeMillis() },
+            sleepAtEndOfSong = prefs.sleepAtEndOfSong()
+        )
+    )
     val state: StateFlow<PlayerUiState> = _state
 
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) = refresh()
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            // Sleep timer transitions are handled in PlaybackService;
+            // here we only record recents and re-sync state from prefs.
             val id = mediaItem?.mediaId?.toLongOrNull()
             if (id != null) prefs.pushRecent(id)
             refresh()
@@ -103,10 +124,8 @@ class PlayerController(private val context: Context) {
 
     fun release() {
         tickerJob?.cancel()
-        // Sleep timer intentionally survives UI release only while the
-        // controller lives; cancelling here avoids a leaked coroutine.
-        // (Timer is set from Now Playing while the app is open.)
-        sleepJob?.cancel()
+        // The sleep timer is service-owned and persisted in prefs:
+        // releasing the UI must NOT cancel it.
         controller?.removeListener(listener)
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controller = null
@@ -173,6 +192,16 @@ class PlayerController(private val context: Context) {
                 .setTitle(song.title)
                 .setArtist(song.artist)
                 .setAlbumTitle(song.album)
+                // Informational only for the player, but PlaybackService
+                // persists it with the queue so a widget restore after
+                // process death knows each song's duration (progress /
+                // end-of-song position clamp) before prepare finishes.
+                // Null when unknown: setDurationMs rejects negatives.
+                .setDurationMs(song.durationMs.takeIf { it > 0L })
+                // Null when albumId <= 0 (no real album art): the
+                // metadata then honestly reports no artwork, so the
+                // lock screen / notification / widgets fall back to
+                // the companion face instead of a bogus albumart/0.
                 .setArtworkUri(song.albumArtUri)
                 .build()
         )
@@ -219,22 +248,60 @@ class PlayerController(private val context: Context) {
         refresh()
     }
 
-    /** Sleep timer: pause after [minutes]; null or <=0 cancels. */
+    /**
+     * Sleep timer: pause after [minutes] (any value, e.g. a custom
+     * 5 / 90 / 150); null or <=0 cancels every sleep timer mode.
+     * Only writes prefs: PlaybackService polls them and pauses, so
+     * the timer keeps working after the UI is released.
+     */
     fun setSleepTimer(minutes: Int?) {
-        sleepJob?.cancel()
-        sleepJob = null
         if (minutes == null || minutes <= 0) {
-            _state.value = _state.value.copy(sleepTimerEndsAtMs = null)
-            return
+            prefs.clearSleepTimer()
+        } else {
+            prefs.setSleepAtEndOfSong(false)
+            prefs.setSleepEndSongId(-1L)
+            prefs.setSleepEndsAtMs(
+                System.currentTimeMillis() + minutes * 60_000L
+            )
         }
-        val endsAt = System.currentTimeMillis() + minutes * 60_000L
-        _state.value = _state.value.copy(sleepTimerEndsAtMs = endsAt)
-        sleepJob = scope.launch {
-            delay(minutes * 60_000L)
-            controller?.pause()
-            _state.value = _state.value.copy(sleepTimerEndsAtMs = null)
-            refresh()
+        syncSleepState()
+    }
+
+    /** Custom sleep timer from separate hours + minutes fields. */
+    fun setSleepTimerCustom(hours: Int, minutes: Int) {
+        val total = hours.coerceAtLeast(0) * 60 + minutes.coerceAtLeast(0)
+        setSleepTimer(total.takeIf { it > 0 })
+    }
+
+    /**
+     * Sleep timer: pause at the end of the current song instead of
+     * after a fixed time. Cancels any minute-based timer. Only writes
+     * prefs; PlaybackService arms pause-at-end-of-media-items, and a
+     * manual skip / playlist change disarms it there. With repeat-one
+     * on, playback pauses when the song would loop.
+     */
+    fun setSleepTimerEndOfSong(enabled: Boolean = true) {
+        if (!enabled) {
+            prefs.clearSleepTimer()
+        } else {
+            prefs.setSleepEndsAtMs(0L)
+            prefs.setSleepEndSongId(
+                controller?.currentMediaItem?.mediaId?.toLongOrNull()
+                    ?: _state.value.currentSongId
+                    ?: -1L
+            )
+            prefs.setSleepAtEndOfSong(true)
         }
+        syncSleepState()
+    }
+
+    /** Reflect the persisted sleep timer in UI state. */
+    private fun syncSleepState() {
+        _state.value = _state.value.copy(
+            sleepTimerEndsAtMs = prefs.sleepEndsAtMs()
+                .takeIf { it > System.currentTimeMillis() },
+            sleepAtEndOfSong = prefs.sleepAtEndOfSong()
+        )
     }
 
     fun toggleShuffle() {
@@ -268,7 +335,12 @@ class PlayerController(private val context: Context) {
         _state.value = _state.value.copy(
             positionMs = c.currentPosition.coerceAtLeast(0L),
             durationMs = c.duration.takeIf { it > 0 } ?: _state.value.durationMs,
-            isPlaying = c.isPlaying
+            isPlaying = c.isPlaying,
+            // The service may have fired / disarmed the sleep timer
+            // in prefs; the ticker keeps UI state in sync with it.
+            sleepTimerEndsAtMs = prefs.sleepEndsAtMs()
+                .takeIf { it > System.currentTimeMillis() },
+            sleepAtEndOfSong = prefs.sleepAtEndOfSong()
         )
     }
 
@@ -284,17 +356,43 @@ class PlayerController(private val context: Context) {
             repeatMode = c.repeatMode,
             title = c.mediaMetadata.title?.toString(),
             artist = c.mediaMetadata.artist?.toString(),
-            artworkUri = c.mediaMetadata.artworkUri,
+            artworkUri = sanitizeArtworkUri(c.mediaMetadata.artworkUri),
+            hasArtwork = sanitizeArtworkUri(
+                c.mediaMetadata.artworkUri
+            ) != null,
+            sleepTimerEndsAtMs = prefs.sleepEndsAtMs()
+                .takeIf { it > System.currentTimeMillis() },
+            sleepAtEndOfSong = prefs.sleepAtEndOfSong(),
             queue = (0 until c.mediaItemCount).map { i ->
                 val item = c.getMediaItemAt(i)
+                val itemArtwork =
+                    sanitizeArtworkUri(item.mediaMetadata.artworkUri)
                 QueueItem(
                     songId = item.mediaId.toLongOrNull(),
                     title = item.mediaMetadata.title?.toString() ?: "Unknown title",
                     artist = item.mediaMetadata.artist?.toString() ?: "",
-                    artworkUri = item.mediaMetadata.artworkUri
+                    artworkUri = itemArtwork,
+                    hasArtwork = itemArtwork != null
                 )
             },
             currentIndex = c.currentMediaItemIndex
         )
+    }
+
+    /**
+     * Drop bogus MediaStore album-art URIs (".../albumart/0" or a
+     * negative id) that older queues / restored media items may
+     * still carry for songs with no real album. Such a URI is
+     * treated as no artwork, so every surface uses the companion
+     * face fallback the same way.
+     */
+    private fun sanitizeArtworkUri(uri: android.net.Uri?): android.net.Uri? {
+        if (uri == null) return null
+        val path = uri.path ?: return uri
+        if (path.contains("/albumart")) {
+            val albumId = uri.lastPathSegment?.toLongOrNull()
+            if (albumId != null && albumId <= 0L) return null
+        }
+        return uri
     }
 }

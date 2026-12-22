@@ -11,6 +11,7 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -26,16 +27,20 @@ import kotlin.math.tanh
  * audiofx Equalizer/BassBoost attached to the session produced no
  * audible change at all (some OEM audio HALs silently ignore session
  * effects). Processing the PCM ourselves is guaranteed audible on
- * every device. Only the Virtualizer remains an audiofx effect (see
- * EqualizerManager.attach) because spatialization is hard to do well
- * in a simple PCM processor; if the HAL ignores it, nothing else
- * breaks.
+ * every device. The Virtualizer is DSP too (stereo mid/side
+ * widening below): the audiofx Virtualizer was equally inaudible
+ * on that phone, which is why manual virtualizer changes seemed
+ * to do nothing while presets (bands + bass + loudness changing
+ * together) were clearly audible.
  *
  * Chain per channel:
  *   10 peaking biquads (RBJ cookbook, Q = sqrt(2) ~= one octave)
  *   at 31/62/125/250/500/1k/2k/4k/8k/16k Hz, -15..+15 dB each
- *   + 1 low-shelf biquad at 100 Hz for bass boost (0..+8 dB)
- *   -> preset preamp + headroom (-0.35 * max positive boost)
+ *   + 1 low-shelf biquad at 100 Hz for bass boost (0..+12.5 dB)
+ *   -> stereo mid/side widening for the virtualizer (side gain
+ *      1.0..1.9, mid/center untouched; stereo only)
+ *   -> preset preamp + headroom (-0.25 * max positive boost,
+ *      capped at -3 dB so manual bass is not compensated away)
  *      + loudness gain
  *   -> soft clipper (linear up to 0.7, tanh knee, asymptote 0.95)
  *
@@ -63,6 +68,7 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
     private var targetBassDb = 0f
     private var targetLoudnessDb = 0f
     private var targetPreAmpDb = 0f
+    private var targetVirtualizer = 0f
     private var seenVersion = -1L
 
     // Smoothed (currently audible) values, ramped toward targets.
@@ -70,6 +76,11 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
     private var currentBassDb = 0f
     private var currentLoudnessDb = 0f
     private var currentPreAmpDb = 0f
+    private var currentVirtualizer = 0f
+
+    // One frame of samples, reused; mid/side widening needs both
+    // stereo channels of a frame before either is written out.
+    private val frameSamples = DoubleArray(MAX_CHANNELS)
 
     // Biquad coefficients, FILTER_COUNT * 5 doubles: b0,b1,b2,a1,a2
     // (a0 normalized to 1). Shared by all channels.
@@ -121,7 +132,7 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
         val settled = rampTowardTargets(frames)
 
         if (settled && isFlat(targetGainsDb, targetBassDb, targetLoudnessDb) &&
-            abs(targetPreAmpDb) < SNAP_DB
+            abs(targetPreAmpDb) < SNAP_DB && targetVirtualizer < 0.001f
         ) {
             // Bit-exact passthrough: flat EQ must not touch the audio.
             // Clear state once so a later boost starts from silence.
@@ -141,11 +152,23 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
         // Preamp headroom from the smoothed boosts (so it ramps with
         // them), plus the user's loudness gain on top. Loudness is
         // deliberately not compensated away; the soft clipper below
-        // is its limiter.
+        // is its limiter. The compensation factor/cap are gentler
+        // than the old -0.35 * maxBoost: that ate a third of every
+        // manual bass increase as broadband turn-down, which made
+        // manual sliders feel weak next to presets. The soft
+        // clipper remains the
+        // anti-clipping limiter for the extra level.
         var maxBoostDb = max(0f, currentBassDb)
         for (g in currentGainsDb) if (g > maxBoostDb) maxBoostDb = g
-        val totalGainDb = currentPreAmpDb - 0.35f * maxBoostDb + currentLoudnessDb
+        val headroomDb = min(0.25f * maxBoostDb, 3f)
+        val totalGainDb = currentPreAmpDb - headroomDb + currentLoudnessDb
         val gain = 10.0.pow(totalGainDb / 20.0)
+        // Virtualizer side gain: preset strengths (0.1..0.4) give a
+        // gentle 1.06..1.30 widening; manual full strength reaches
+        // 1.9, which is unmistakably wider. Center (mid) is never
+        // touched, so vocals stay put and only the stereo edges
+        // move outward.
+        val sideGain = 1.0 + 0.9 * currentVirtualizer.toDouble().pow(1.2)
 
         inputBuffer.order(ByteOrder.LITTLE_ENDIAN)
         val output = replaceOutputBuffer(remaining)
@@ -156,7 +179,13 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
                 for (ch in 0 until channelCount) {
                     var sample = inputBuffer.float.toDouble()
                     if (filtersActive) sample = runFilters(ch, sample)
-                    output.putFloat(softClip(sample * gain).toFloat())
+                    frameSamples[ch] = sample
+                }
+                applyWidening(sideGain)
+                for (ch in 0 until channelCount) {
+                    output.putFloat(
+                        softClip(frameSamples[ch] * gain).toFloat()
+                    )
                 }
             }
         } else {
@@ -164,7 +193,11 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
                 for (ch in 0 until channelCount) {
                     var sample = inputBuffer.short / 32768.0
                     if (filtersActive) sample = runFilters(ch, sample)
-                    val clipped = softClip(sample * gain)
+                    frameSamples[ch] = sample
+                }
+                applyWidening(sideGain)
+                for (ch in 0 until channelCount) {
+                    val clipped = softClip(frameSamples[ch] * gain)
                     output.putShort(
                         (clipped * 32768.0).roundToInt()
                             .coerceIn(-32768, 32767).toShort()
@@ -189,6 +222,15 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
         seenVersion = -1L
     }
 
+    /** Mid/side stereo widening in place on [frameSamples]. */
+    private fun applyWidening(sideGain: Double) {
+        if (channelCount != 2 || sideGain <= 1.0) return
+        val mid = (frameSamples[0] + frameSamples[1]) * 0.5
+        val side = (frameSamples[0] - frameSamples[1]) * 0.5 * sideGain
+        frameSamples[0] = mid + side
+        frameSamples[1] = mid - side
+    }
+
     /** Pull new targets if EqualizerManager published a new snapshot. */
     private fun refreshTargets() {
         val snapshot = EqualizerManager.dspSnapshot()
@@ -198,6 +240,7 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
         targetBassDb = snapshot.bassDb
         targetLoudnessDb = snapshot.loudnessDb
         targetPreAmpDb = snapshot.preAmpDb
+        targetVirtualizer = snapshot.virtualizerStrength
     }
 
     /**
@@ -221,14 +264,19 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
         val preDelta = targetPreAmpDb - currentPreAmpDb
         if (abs(preDelta) > maxDelta) maxDelta = abs(preDelta)
         currentPreAmpDb += (preDelta * alpha).toFloat()
+        // Virtualizer strength is unitless, ramped separately from
+        // the dB values; it needs no coefficient recompute.
+        val virtDelta = targetVirtualizer - currentVirtualizer
+        currentVirtualizer += (virtDelta * alpha).toFloat()
 
         // Coefficients only need recomputing while gains actually move.
         if (maxDelta * alpha > 0.001) coefficientsDirty = true
-        if (maxDelta < SNAP_DB) {
+        if (maxDelta < SNAP_DB && abs(virtDelta) < 0.001f) {
             targetGainsDb.copyInto(currentGainsDb)
             currentBassDb = targetBassDb
             currentLoudnessDb = targetLoudnessDb
             currentPreAmpDb = targetPreAmpDb
+            currentVirtualizer = targetVirtualizer
             return true
         }
         return false

@@ -164,10 +164,15 @@ fun TermsScreen(onAccept: () -> Unit) {
                     .clip(RoundedCornerShape(24.dp))
             )
             Spacer(Modifier.width(16.dp))
-            CompanionFace(
-                character = rememberCurrentCompanion(),
-                size = 88.dp,
-                animated = true
+            // Per-character headphone logo next to the default logo.
+            Image(
+                painter = painterResource(
+                    logoResFor(rememberCurrentCompanion())
+                ),
+                contentDescription = "Companion logo",
+                modifier = Modifier
+                    .size(88.dp)
+                    .clip(RoundedCornerShape(24.dp))
             )
         }
         Spacer(Modifier.height(16.dp))

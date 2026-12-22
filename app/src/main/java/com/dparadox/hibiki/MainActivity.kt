@@ -44,7 +44,9 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -70,6 +72,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
@@ -80,6 +83,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.dparadox.hibiki.audio.EqualizerManager
 import com.dparadox.hibiki.data.HibikiPrefs
 import com.dparadox.hibiki.data.MusicRepository
@@ -103,7 +108,11 @@ import com.dparadox.hibiki.ui.NowPlayingScreen
 import com.dparadox.hibiki.ui.HIBIKI_TERMS_VERSION
 import com.dparadox.hibiki.ui.SettingsScreen
 import com.dparadox.hibiki.ui.TermsScreen
+import com.dparadox.hibiki.ui.CompanionCharacter
+import com.dparadox.hibiki.ui.CompanionExpression
+import com.dparadox.hibiki.ui.CompanionFace
 import com.dparadox.hibiki.ui.LocalWaifuTheme
+import com.dparadox.hibiki.ui.logoResFor
 import com.dparadox.hibiki.ui.rememberCurrentCompanion
 import com.dparadox.hibiki.ui.liquidGlass
 import kotlinx.coroutines.launch
@@ -167,7 +176,7 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         }
-                        HibikiApp()
+                        HibikiApp(companion)
                     }
                 }
             }
@@ -201,7 +210,7 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HibikiApp() {
+private fun HibikiApp(companion: CompanionCharacter) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs = remember { HibikiPrefs(context) }
@@ -213,6 +222,13 @@ private fun HibikiApp() {
     var tab by remember { mutableStateOf(HibikiTab.LIBRARY) }
     var showNowPlaying by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var showEqUnsavedDialog by remember { mutableStateOf(false) }
+    // Where the user was heading when the unsaved-EQ dialog
+    // intercepted them (Library tab, Settings, or Now Playing via
+    // the mini-player); run after Save/Discard, dropped on dismiss.
+    var pendingEqExit by remember {
+        mutableStateOf<(() -> Unit)?>(null)
+    }
     // Library scroll + filter context live here, above navigation:
     // AnimatedContent disposes HomeScreen while Now Playing /
     // Settings / Equalizer show, so hoisting keeps the exact list
@@ -302,10 +318,40 @@ private fun HibikiApp() {
     fun toast(message: String) {
         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
     }
+    // Leaving the Equalizer with unsaved Custom edits asks
+    // Save/Discard first, whichever door the user takes: bottom
+    // nav, the Settings gear, or the mini-player. The pending
+    // destination runs only after they choose.
+    fun guardEqExit(destination: () -> Unit) {
+        if (tab == HibikiTab.EQUALIZER && !showNowPlaying &&
+            !showSettings &&
+            EqualizerManager.state.value.hasUnsavedCustom
+        ) {
+            pendingEqExit = destination
+            showEqUnsavedDialog = true
+        } else {
+            destination()
+        }
+    }
     fun toggleFavorite(song: Song) {
         val next = song.id !in favorites
         prefs.setFavorite(song.id, next)
         favorites = prefs.favorites()
+    }
+
+    // Favorites can change outside this screen while Hibiki is in
+    // the background (the Main widget heart button writes the same
+    // prefs), so reload them every time the app resumes instead of
+    // showing the stale in-memory set until the next library load.
+    DisposableEffect(Unit) {
+        val lifecycle = (context as? ComponentActivity)?.lifecycle
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                favorites = prefs.favorites()
+            }
+        }
+        lifecycle?.addObserver(observer)
+        onDispose { lifecycle?.removeObserver(observer) }
     }
 
     LaunchedEffect(librarySettings) {
@@ -372,9 +418,49 @@ private fun HibikiApp() {
             if (!showNowPlaying && !showSettings) {
                 TopAppBar(
                     colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+                        containerColor = androidx.compose.ui.graphics.Color.Transparent
                     ),
                     title = {
+                        Row(
+                            verticalAlignment =
+                                androidx.compose.ui.Alignment.CenterVertically
+                        ) {
+                            // In-app logo follows the selected
+                            // character (waifu theme); default logo
+                            // otherwise. Launcher icon stays default
+                            // (activity-alias icon swaps can break
+                            // home-screen shortcuts).
+                            if (LocalWaifuTheme.current) {
+                                // Per-character headphone logo for the
+                                // companion already resolved for the
+                                // theme/background above.
+                                Image(
+                                    painter = painterResource(
+                                        logoResFor(companion)
+                                    ),
+                                    contentDescription = "Hibiki logo",
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(
+                                            androidx.compose.foundation
+                                                .shape.RoundedCornerShape(12.dp)
+                                        )
+                                )
+                            } else {
+                                Image(
+                                    painter = painterResource(
+                                        R.drawable.hibiki_logo
+                                    ),
+                                    contentDescription = "Hibiki logo",
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(
+                                            androidx.compose.foundation
+                                                .shape.CircleShape
+                                        )
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
                         Column {
                             Text(
                                 text = "Hibiki",
@@ -387,9 +473,12 @@ private fun HibikiApp() {
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                        }
                     },
                     actions = {
-                        IconButton(onClick = { showSettings = true }) {
+                        IconButton(onClick = {
+                            guardEqExit { showSettings = true }
+                        }) {
                             Icon(
                                 Icons.Filled.Settings,
                                 contentDescription = "Settings"
@@ -419,18 +508,22 @@ private fun HibikiApp() {
                                 isPlaying = playerState.isPlaying,
                                 positionMs = playerState.positionMs,
                                 durationMs = playerState.durationMs,
-                                onOpen = { showNowPlaying = true },
+                                onOpen = {
+                                    guardEqExit { showNowPlaying = true }
+                                },
                                 onTogglePlayPause = { controller.togglePlayPause() },
                                 onNext = { controller.next() }
                             )
                         }
                     }
                     NavigationBar(
-                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                        containerColor = androidx.compose.ui.graphics.Color.Transparent
                     ) {
                         NavigationBarItem(
                             selected = tab == HibikiTab.LIBRARY,
-                            onClick = { tab = HibikiTab.LIBRARY },
+                            onClick = {
+                                guardEqExit { tab = HibikiTab.LIBRARY }
+                            },
                             icon = {
                                 Icon(Icons.Filled.LibraryMusic, contentDescription = "Library")
                             },
@@ -449,6 +542,44 @@ private fun HibikiApp() {
             }
         }
     ) { padding ->
+        if (showEqUnsavedDialog) {
+            AlertDialog(
+                // Dismissing keeps editing and drops the destination.
+                onDismissRequest = {
+                    showEqUnsavedDialog = false
+                    pendingEqExit = null
+                },
+                title = { Text("Save Custom preset?") },
+                text = {
+                    Text(
+                        "You changed the equalizer. Save these bands " +
+                            "and effects as your Custom preset, or " +
+                            "discard them and go back to the previous " +
+                            "preset?"
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        EqualizerManager.saveUnsavedCustom()
+                        showEqUnsavedDialog = false
+                        val destination = pendingEqExit
+                        pendingEqExit = null
+                        if (destination != null) destination()
+                        else tab = HibikiTab.LIBRARY
+                    }) { Text("Save") }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        EqualizerManager.discardUnsavedCustom()
+                        showEqUnsavedDialog = false
+                        val destination = pendingEqExit
+                        pendingEqExit = null
+                        if (destination != null) destination()
+                        else tab = HibikiTab.LIBRARY
+                    }) { Text("Discard") }
+                }
+            )
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -525,6 +656,16 @@ private fun HibikiApp() {
                             toast(
                                 if (minutes == null) "Sleep timer cancelled"
                                 else "Sleep timer: $minutes min"
+                            )
+                        },
+                        onSetSleepTimerEndOfSong = { enabled ->
+                            controller.setSleepTimerEndOfSong(enabled)
+                            toast(
+                                if (enabled) {
+                                    "Sleep timer: end of this song"
+                                } else {
+                                    "Sleep timer cancelled"
+                                }
                             )
                         }
                     )
@@ -621,15 +762,13 @@ private fun MiniPlayer(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
             ) {
-                if (LocalWaifuTheme.current) {
-                    com.dparadox.hibiki.ui.CompanionFace(
-                        character = rememberCurrentCompanion(),
-                        size = 48.dp,
-                        ringWidth = 1.dp
-                    )
-                } else {
-                    AlbumArt(song = song, size = 48.dp, cornerRadius = 12.dp, companionFallback = true)
-                }
+                // Real album art when the song has it (waifu mode
+                // included); the companion face is only the
+                // fallback for songs without a thumbnail.
+                AlbumArt(
+                    song = song, size = 48.dp, cornerRadius = 12.dp,
+                    companionFallback = true
+                )
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(

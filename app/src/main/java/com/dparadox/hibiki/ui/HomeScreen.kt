@@ -61,8 +61,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
@@ -79,6 +77,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableLongStateOf
+import kotlinx.coroutines.delay
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -96,6 +100,7 @@ import com.dparadox.hibiki.data.Song
 import com.dparadox.hibiki.data.formatDuration
 import com.dparadox.hibiki.player.PlayerUiState
 import java.util.Calendar
+import java.util.Locale
 import kotlinx.coroutines.launch
 
 enum class LibraryFilter { ALL, FAVORITES, RECENT }
@@ -181,14 +186,23 @@ fun HomeScreen(
         }
     }
 
+    // Back closes the drawer first when it is open (the playlist /
+    // album / folder handlers below only run while it is closed).
+    BackHandler(enabled = drawerState.isOpen) {
+        closeDrawer()
+    }
+
     // Playlists / albums / library sources live in the side drawer
-    // (swipe from the left edge, or the menu button above the hero),
-    // keeping the library screen itself clean.
+    // (ModalNavigationDrawer's own edge swipe, or the menu button
+    // above the hero), keeping the library screen itself clean.
     ModalNavigationDrawer(
         drawerState = drawerState,
         gesturesEnabled = true,
         drawerContent = {
-            ModalDrawerSheet {
+            ModalDrawerSheet(
+                drawerContainerColor = MaterialTheme.colorScheme
+                    .surfaceContainerLow
+            ) {
                 HibikiDrawerContent(
                     listState = drawerListState,
                     songs = songs,
@@ -261,6 +275,7 @@ fun HomeScreen(
         },
         modifier = modifier
     ) {
+    Box(modifier = Modifier.fillMaxSize()) {
     // Playlist detail replaces the library until back/close; the
     // drawer stays reachable by swipe from here too.
     val selectedPlaylist = playlists.firstOrNull { it.id == selectedPlaylistId }
@@ -289,36 +304,39 @@ fun HomeScreen(
             resetListScroll()
         }
     }
+    // Pinned header above the list: the drawer hamburger stays
+    // reachable however far the song list is scrolled (the edge
+    // swipe on ModalNavigationDrawer keeps working too). No
+    // "Hibiki" title here: MainActivity's TopAppBar already shows
+    // it pinned above this screen, so repeating it was a duplicate.
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 4.dp, end = 16.dp, top = 2.dp, bottom = 2.dp)
+        ) {
+            IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                Icon(
+                    Icons.Filled.Menu,
+                    contentDescription = "Open playlists, albums, folders and library menu"
+                )
+            }
+            Text(
+                text = "Playlists, albums, folders and sources are in the side menu",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        }
     LazyColumn(
         state = listState,
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 110.dp),
+        modifier = Modifier.weight(1f).fillMaxWidth(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 110.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        item(key = "topBar") {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                    Icon(
-                        Icons.Filled.Menu,
-                        contentDescription = "Open playlists, albums, folders and library menu"
-                    )
-                }
-                Column {
-                    Text(
-                        text = "Hibiki",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "Playlists, albums, folders and sources are in the side menu",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-        }
         item(key = "hero") {
             HeroCard(
                 songCount = songs.size,
@@ -608,6 +626,8 @@ fun HomeScreen(
     }
     }
     }
+    }
+    }
 }
 
 @Composable
@@ -623,6 +643,15 @@ private fun HeroCard(
     // picked stably for the day so it doesn't flicker between
     // recompositions, but changes from day to day.
     val greeting = remember { kawaiiGreeting() }
+    // Rotating cute greeting: a new line every minute (30 per character).
+    var minuteTick by remember { mutableLongStateOf(System.currentTimeMillis() / 60_000L) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val now = System.currentTimeMillis()
+            minuteTick = now / 60_000L
+            delay(60_000L - (now % 60_000L) + 250L)
+        }
+    }
     // Companion face beside the greeting (instead of any emoji):
     // pinned character, or Auto rotation every few minutes.
     val companion = rememberCurrentCompanion()
@@ -688,12 +717,13 @@ private fun HeroCard(
             Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
+                        // Rotating companion greeting every minute,
+                        // whether Waifu Theme UI is on or off; the
+                        // time-of-day subline below is kept either way.
                         Text(
-                            text = if (LocalWaifuTheme.current) {
-                                companion.voiceGreeting
-                            } else {
-                                greeting.title
-                            },
+                            text = rotatingGreeting(
+                                companion, minuteTick * 60_000L
+                            ),
                             style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
@@ -904,60 +934,37 @@ private fun SongRow(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                DropdownMenu(
+                // Redesigned song popup (approved prototype):
+                // custom theme-tinted translucent panel, large
+                // curved corners, header with metadata chips.
+                HibikiPopupMenu(
                     expanded = menuOpen,
-                    onDismissRequest = { menuOpen = false }
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Play") },
-                        leadingIcon = {
-                            Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                    onDismiss = { menuOpen = false },
+                    header = { SongPopupHeader(song = song) },
+                    items = listOf(
+                        HibikiMenuItem("Play", Icons.Filled.PlayArrow) {
+                            onClick()
                         },
-                        onClick = { menuOpen = false; onClick() }
+                        HibikiMenuItem("Play next",
+                            Icons.Filled.PlaylistPlay) { onPlayNext() },
+                        HibikiMenuItem("Add to queue",
+                            Icons.Filled.PlaylistAdd) { onAddToQueue() },
+                        HibikiMenuItem(
+                            if (isFavorite) "Remove from favorites"
+                            else "Add to favorites",
+                            if (isFavorite) Icons.Filled.Favorite
+                            else Icons.Filled.FavoriteBorder) {
+                            onToggleFavorite()
+                        },
+                        HibikiMenuItem("Add to playlist",
+                            Icons.Filled.QueueMusic) {
+                            showAddToPlaylist = true
+                        },
+                        HibikiMenuItem("Song info", Icons.Filled.Info) {
+                            showDetails = true
+                        }
                     )
-                    DropdownMenuItem(
-                        text = { Text("Play next") },
-                        leadingIcon = {
-                            Icon(Icons.Filled.PlaylistPlay, contentDescription = null)
-                        },
-                        onClick = { menuOpen = false; onPlayNext() }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Add to queue") },
-                        leadingIcon = {
-                            Icon(Icons.Filled.PlaylistAdd, contentDescription = null)
-                        },
-                        onClick = { menuOpen = false; onAddToQueue() }
-                    )
-                    DropdownMenuItem(
-                        text = {
-                            Text(if (isFavorite) "Remove from favorites"
-                            else "Add to favorites")
-                        },
-                        leadingIcon = {
-                            Icon(
-                                if (isFavorite) Icons.Filled.Favorite
-                                else Icons.Filled.FavoriteBorder,
-                                contentDescription = null
-                            )
-                        },
-                        onClick = { menuOpen = false; onToggleFavorite() }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Add to playlist") },
-                        leadingIcon = {
-                            Icon(Icons.Filled.QueueMusic, contentDescription = null)
-                        },
-                        onClick = { menuOpen = false; showAddToPlaylist = true }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Song info") },
-                        leadingIcon = {
-                            Icon(Icons.Filled.Info, contentDescription = null)
-                        },
-                        onClick = { menuOpen = false; showDetails = true }
-                    )
-                }
+                )
             }
         }
     }
@@ -1269,4 +1276,262 @@ private fun kawaiiGreeting(): KawaiiGreeting {
     }
     val seed = now.get(Calendar.DAY_OF_YEAR) * 7 + slot
     return variants[seed % variants.size]
+}
+
+// Metadata chips per song, kept for the process lifetime so
+// reopening a song's popup does not re-query the provider or
+// re-open a MediaMetadataRetriever for the same file. Keyed by
+// id + URI, not id alone: the same id can reappear with a
+// different URI (playlist entry vs library row, folder song),
+// and an id-only key would show the other file's size / bitrate.
+private val songMetaCache = mutableMapOf<String, List<String>>()
+
+/**
+ * Short format label (MP3, FLAC, ...) for the popup chip, from
+ * the provider MIME type first and the file extension second.
+ * Null when neither identifies the format.
+ */
+private fun songFormatLabel(
+    mimeType: String?,
+    displayName: String?,
+    uri: android.net.Uri
+): String? {
+    val mime = mimeType?.lowercase(Locale.US)?.substringBefore(';')
+        ?.trim()
+    when (mime) {
+        "audio/mpeg", "audio/mp3", "audio/x-mpeg" -> return "MP3"
+        "audio/flac", "audio/x-flac" -> return "FLAC"
+        "audio/mp4", "audio/x-m4a", "audio/m4a" -> return "M4A"
+        "audio/aac", "audio/x-aac", "audio/aacp" -> return "AAC"
+        "audio/ogg", "application/ogg" -> return "OGG"
+        "audio/opus" -> return "OPUS"
+        "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave" ->
+            return "WAV"
+        "audio/x-ms-wma" -> return "WMA"
+        "audio/amr", "audio/amr-wb" -> return "AMR"
+        "audio/3gpp", "audio/3gpp2" -> return "3GP"
+        "audio/midi", "audio/x-midi" -> return "MIDI"
+        "audio/x-ape" -> return "APE"
+        "audio/x-alac", "audio/alac" -> return "ALAC"
+        "audio/aiff", "audio/x-aiff" -> return "AIFF"
+    }
+    val name = displayName?.takeIf { it.isNotBlank() }
+        ?: uri.lastPathSegment
+    val extension = name
+        ?.let { android.net.Uri.decode(it) }
+        ?.substringAfterLast('.', "")
+        ?.lowercase(Locale.US)
+        ?.takeIf { it.isNotBlank() && it.length <= 5 }
+        ?: return null
+    return when (extension) {
+        "mp3" -> "MP3"
+        "flac" -> "FLAC"
+        "m4a", "mp4" -> "M4A"
+        "aac" -> "AAC"
+        "ogg", "oga" -> "OGG"
+        "opus" -> "OPUS"
+        "wav" -> "WAV"
+        "wma" -> "WMA"
+        "amr" -> "AMR"
+        "3gp", "3gpp" -> "3GP"
+        "mid", "midi" -> "MIDI"
+        "ape" -> "APE"
+        "alac" -> "ALAC"
+        "aif", "aiff" -> "AIFF"
+        "dsf" -> "DSF"
+        "dff" -> "DFF"
+        else -> null
+    }
+}
+
+/**
+ * Sample rate via MediaExtractor, for Android versions below 31
+ * where MediaMetadataRetriever has no METADATA_KEY_SAMPLERATE
+ * (and as a fallback when the retriever returns nothing).
+ * Returns null on any failure; the chip is then simply omitted.
+ */
+private fun sampleRateHzViaExtractor(
+    context: android.content.Context,
+    uri: android.net.Uri
+): Int? {
+    val extractor = android.media.MediaExtractor()
+    try {
+        extractor.setDataSource(context, uri, null)
+        for (i in 0 until extractor.trackCount) {
+            val format = extractor.getTrackFormat(i)
+            val mime = format.getString(
+                android.media.MediaFormat.KEY_MIME
+            ) ?: continue
+            if (!mime.startsWith("audio/")) continue
+            if (format.containsKey(
+                    android.media.MediaFormat.KEY_SAMPLE_RATE
+                )
+            ) {
+                val rate = format.getInteger(
+                    android.media.MediaFormat.KEY_SAMPLE_RATE
+                )
+                if (rate > 0) return rate
+            }
+        }
+    } catch (e: Exception) {
+        // Unreadable / unsupported file: no sample-rate chip.
+    } finally {
+        try {
+            extractor.release()
+        } catch (e: Exception) { }
+    }
+    return null
+}
+
+/** Popup header: face/art, title, artist and metadata chips. */
+@Composable
+internal fun SongPopupHeader(song: Song) {
+    val context = LocalContext.current
+    val cacheKey = "${song.id}|${song.uri}"
+    var meta by remember(cacheKey) {
+        mutableStateOf(songMetaCache[cacheKey] ?: emptyList())
+    }
+    LaunchedEffect(cacheKey) {
+        if (songMetaCache.containsKey(cacheKey)) {
+            meta = songMetaCache.getValue(cacheKey)
+            return@LaunchedEffect
+        }
+        val loaded = kotlinx.coroutines.withContext(
+            kotlinx.coroutines.Dispatchers.IO
+        ) {
+            val chips = mutableListOf<String>()
+            var displayName: String? = null
+            var sizeChip: String? = null
+            try {
+                context.contentResolver.query(
+                    song.uri,
+                    arrayOf(
+                        android.provider.OpenableColumns.SIZE,
+                        android.provider.OpenableColumns.DISPLAY_NAME
+                    ),
+                    null, null, null
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        val sizeIndex = c.getColumnIndex(
+                            android.provider.OpenableColumns.SIZE
+                        )
+                        val nameIndex = c.getColumnIndex(
+                            android.provider.OpenableColumns.DISPLAY_NAME
+                        )
+                        if (nameIndex >= 0) {
+                            displayName = c.getString(nameIndex)
+                        }
+                        val bytes = if (sizeIndex >= 0) {
+                            c.getLong(sizeIndex)
+                        } else {
+                            0L
+                        }
+                        if (bytes > 0) {
+                            sizeChip = if (bytes >= 1024 * 1024) {
+                                String.format(
+                                    Locale.US, "%.1f MB",
+                                    bytes / 1048576.0
+                                )
+                            } else {
+                                "${bytes / 1024} KB"
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) { }
+            // Format chip first (MP3 / FLAC / ...), from the
+            // provider MIME type or the file extension.
+            val mimeType = try {
+                context.contentResolver.getType(song.uri)
+            } catch (e: Exception) {
+                null
+            }
+            songFormatLabel(mimeType, displayName, song.uri)
+                ?.let { chips += it }
+            sizeChip?.let { chips += it }
+            val retriever = android.media.MediaMetadataRetriever()
+            var sampleRateHz: Int? = null
+            try {
+                retriever.setDataSource(context, song.uri)
+                retriever.extractMetadata(
+                    android.media.MediaMetadataRetriever.METADATA_KEY_BITRATE
+                )?.toIntOrNull()?.let { chips += "${it / 1000} kbps" }
+                if (android.os.Build.VERSION.SDK_INT >= 31) {
+                    sampleRateHz = retriever.extractMetadata(
+                        android.media.MediaMetadataRetriever
+                            .METADATA_KEY_SAMPLERATE
+                    )?.toIntOrNull()
+                }
+            } catch (e: Exception) {
+                // Unreadable file: chips just stay shorter.
+            } finally {
+                // Always release, even when setDataSource throws.
+                try {
+                    retriever.release()
+                } catch (e: Exception) { }
+            }
+            // Pre-API 31 (or retriever gave nothing): read the
+            // sample rate from the audio track via MediaExtractor.
+            if (sampleRateHz == null) {
+                sampleRateHz = sampleRateHzViaExtractor(context, song.uri)
+            }
+            sampleRateHz?.takeIf { it > 0 }?.let {
+                chips += String.format(Locale.US, "%.1f kHz", it / 1000.0)
+            }
+            if (song.album.isNotBlank() &&
+                !song.album.equals("Unknown album", true)
+            ) {
+                chips += song.album
+            }
+            chips
+        }
+        songMetaCache[cacheKey] = loaded
+        meta = loaded
+    }
+    Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            AlbumArt(
+                song = song, size = 48.dp, cornerRadius = 24.dp,
+                companionFallback = true
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = song.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = song.artist,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        if (meta.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                meta.forEach { chip ->
+                    Text(
+                        text = chip,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                MaterialTheme.colorScheme.primaryContainer
+                                    .copy(alpha = 0.75f)
+                            )
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+    }
 }

@@ -2,10 +2,10 @@
 
 <p align="center"><img src="docs/icon.png" width="128" alt="Hibiki icon"></p>
 
-A fully offline Android music player with a built-in equalizer and a calm
+An offline-first Android music player with a built-in equalizer and a calm
 bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
 
-**Version 0.4.3** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
+**Version 0.5.9** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
 
 ## Screenshots
 
@@ -19,10 +19,16 @@ bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
 
 ## Features
 
+- **Lyrics**: embedded lyrics, synced .lrc files, and optional
+  in-app fetch from LRCLIB saved with each song for offline use.
+- **Widgets**: four compact home-screen widgets (main, compact bar,
+  square mini, waifu theme) with circular artwork/faces, previous,
+  play/pause and next controls on every widget, two-line auto-sizing
+  song titles, and background opacity in Settings.
 - **Waifu Theme UI** (Settings > Companion): toggle to retheme the whole app after the selected companion - character palette, pose-art hero card, character-voice greeting, and a faint character background with adjustable opacity (0-40%). Auto mode follows the rotating companion.
 
 - **First-launch Terms & Conditions**: a simple, cute terms screen
-  on first open (fully offline, no data collection, no internet,
+  on first open (offline-first, no data collection,
   your music stays on your phone, permissions explained, use at
   your own responsibility, GPL-3.0 open source). Accepting is
   remembered; the terms can be re-read anytime in
@@ -158,8 +164,9 @@ bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
 - **Permissions, plainly**: music access (library), notifications
   (playback controls), full-screen intent (lock visualizer), and -
   only if you turn it on - display over other apps (floating
-  visualizer). **No INTERNET permission.** No accounts, no tracking,
-  nothing leaves the phone.
+  visualizer). INTERNET permission is used only when you tap
+  Fetch lyrics (LRCLIB); otherwise nothing leaves the phone.
+  No accounts, no tracking.
 
 ## Build
 
