@@ -175,7 +175,7 @@ still installs for testing. Never commit your keystore or passwords.
 
 ## Credits
 
-Hibiki is fresh code written for D.Paradox, inspired by two open-source
+Hibiki is fresh code written By D.Paradox, inspired by two open-source
 projects (inspiration only, no code copied):
 
 - **Lune** — Compose music player: structure, animation feel and
