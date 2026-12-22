@@ -1,0 +1,20 @@
+Hibiki is a fully offline Android music player. No internet
+permission, no accounts, no tracking - your music stays on your phone.
+
+Features:
+- Offline library from your device storage, with search, favorites,
+  recent songs, albums, folders and offline playlists
+- Background playback with media notification and lock-screen controls
+- Built-in 10-band equalizer (31 Hz - 16 kHz) with tuned presets such
+  as Anime OST, Waifu X, Bankai X and Hoco HC2 Bass, custom presets,
+  and preset import/export including allEQ (.alleq) files
+- Calm bottom-wave visualizer driven by the real audio stream, in
+  Beam or Box style, with static colors or Auto RGB
+- Optional floating visualizer over other apps and an ambient
+  lock-screen player with seek bar
+- Cute companion characters with time-based greetings and happy, shy
+  and angry expressions
+- Light, Dark, AMOLED and Liquid Glass themes
+- Quick Settings tile and sleep timer
+
+Hibiki means "resonance" - let it resonate.

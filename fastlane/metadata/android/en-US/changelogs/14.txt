@@ -1,0 +1,1 @@
+Companion faces now fit the circular tiles properly, and the side drawer is reordered with Folders first, then Albums and Playlists. Waifu X, Bankai X and Hoco HC2 Bass use exact allEQ values with moderate bass, Anime OST is retuned, .alleq preset import is supported, and release builds use R8.

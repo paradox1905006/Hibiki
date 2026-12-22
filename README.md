@@ -1,5 +1,7 @@
 # Hibiki 響き
 
+<p align="center"><img src="docs/icon.png" width="128" alt="Hibiki icon"></p>
+
 A fully offline Android music player with a built-in equalizer and a calm
 bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
 
@@ -37,6 +39,10 @@ bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
   Marin Kitagawa (My Dress-Up Darling), Roxy Migurdia
   (Mushoku Tensei), Rem or Ram (Re:Zero). The profile card shows
   the current face, name and series; the choice is remembered.
+  Each companion has **happy, shy and angry expressions** that
+  follow the time of day (happy in the day, shy in the evening,
+  angry pout late at night); tapping the greeting face cycles
+  expressions for fun.
 
 - **Offline library** from MediaStore: song list with album art, search,
   All / Favorites / Recent filters, balanced hero card with now-playing.
@@ -59,14 +65,19 @@ bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
   audiofx session effects. Band sliders **always show** with Hz and
   dB. Preloaded presets - Flat, **Anime OST** (openings/OST),
   **Waifu X** (kawaii/Japanese cute songs, sweet vocals),
-  **Bankai X** (extreme bass), Bass, Vocal, Pop, Rock, Hip Hop,
+  **Bankai X** (strong bass),
+  **Hoco HC2 Bass**, Bass, Vocal, Pop, Rock, Hip Hop,
   EDM, Jazz, Lo-fi, Night - each shows a short description of what
   it is for, and selecting one also auto-tunes bass boost,
   virtualizer and loudness to match. Moving any band or effect
   switches to Custom (saved automatically); you can also **save
   your own named presets** and delete them. **Preset export/import
   as JSON** (bands + effects + description) through the system file
-  picker. The Equalizer tab is EQ-only.
+  picker, and **allEQ `.alleq` preset packs can be imported**
+  directly. Waifu X, Bankai X and Hoco HC2 Bass use the exact
+  values from the author's allEQ export with moderate bass, so
+  they stay clean on earphones and Bluetooth speakers.
+  The Equalizer tab is EQ-only.
 - **Settings screen** (gear icon, top corner): everything else lives
   there, in sections - **Companion** (character selector, above),
   **Appearance** (Light / Dark / **AMOLED**
@@ -112,8 +123,10 @@ bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
   over other apps" (`SYSTEM_ALERT_WINDOW`) permission - Hibiki
   explains first, then opens the system permission screen; nothing
   is drawn without it.
-- **Side drawer** (swipe from the left edge or the menu button):
-  playlists (create/rename/delete), albums, **folders** grouped
+- **Side drawer** (swipe from the left edge or the menu button),
+  in order: **folders** first, then albums, then playlists
+  (create/rename/delete), with library source at the bottom.
+  Folders are grouped
   file-manager style under **Internal storage** and **SD card**
   (folder name, path and song count - tapping a folder shows only
   that folder's songs; it never browses non-music files), and
@@ -175,7 +188,7 @@ still installs for testing. Never commit your keystore or passwords.
 
 ## Credits
 
-Hibiki is fresh code written By D.Paradox, inspired by two open-source
+Hibiki is fresh code written for D.Paradox, inspired by two open-source
 projects (inspiration only, no code copied):
 
 - **Lune** — Compose music player: structure, animation feel and

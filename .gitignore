@@ -1,0 +1,26 @@
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE
+.idea/
+*.iml
+.project
+.classpath
+.settings/
+
+# Signing - never commit
+keystore.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
