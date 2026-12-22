@@ -1,0 +1,1153 @@
+package com.dparadox.hibiki.ui
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Album
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.QueueMusic
+import androidx.compose.material.icons.filled.PlaylistAdd
+import androidx.compose.material.icons.filled.PlaylistPlay
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.dparadox.hibiki.data.LibraryMode
+import com.dparadox.hibiki.data.PlaylistStore
+import com.dparadox.hibiki.data.Song
+import com.dparadox.hibiki.data.formatDuration
+import com.dparadox.hibiki.player.PlayerUiState
+import java.util.Calendar
+import kotlinx.coroutines.launch
+
+enum class LibraryFilter { ALL, FAVORITES, RECENT }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HomeScreen(
+    songs: List<Song>,
+    favorites: Set<Long>,
+    recents: List<Long>,
+    playerState: PlayerUiState,
+    currentSong: Song?,
+    onSongClick: (List<Song>, Int) -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onOpenNowPlaying: () -> Unit,
+    onOpenEqualizer: () -> Unit,
+    onPlayNext: (Song) -> Unit = {},
+    onAddToQueue: (Song) -> Unit = {},
+    onToggleFavorite: (Song) -> Unit = {},
+    libraryMode: LibraryMode = LibraryMode.ALL,
+    modifier: Modifier = Modifier
+) {
+    var query by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf(LibraryFilter.ALL) }
+    var sourceFilter by remember { mutableStateOf<String?>(null) }
+    var selectedPlaylistId by remember { mutableStateOf<Long?>(null) }
+    var selectedAlbum by remember { mutableStateOf<String?>(null) }
+    var selectedFolderKey by remember { mutableStateOf<String?>(null) }
+    val playlists by PlaylistStore.playlists.collectAsState()
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    fun closeDrawer() {
+        scope.launch { drawerState.close() }
+    }
+
+    val visibleSongs = remember(
+        songs, favorites, recents, query, filter, sourceFilter,
+        selectedAlbum, selectedFolderKey, libraryMode
+    ) {
+        val base = when (filter) {
+            LibraryFilter.ALL -> songs
+            LibraryFilter.FAVORITES -> songs.filter { it.id in favorites }
+            LibraryFilter.RECENT -> recents.mapNotNull { id -> songs.firstOrNull { it.id == id } }
+        }
+        val bySource = if (libraryMode == LibraryMode.ALL && sourceFilter != null) {
+            base.filter { it.source == sourceFilter }
+        } else base
+        val byAlbum = if (selectedAlbum != null) {
+            bySource.filter { it.album == selectedAlbum }
+        } else bySource
+        val byFolder = if (selectedFolderKey != null) {
+            byAlbum.filter { it.folderKey == selectedFolderKey }
+        } else byAlbum
+        if (query.isBlank()) byFolder else byFolder.filter {
+            it.title.contains(query, ignoreCase = true) ||
+                it.artist.contains(query, ignoreCase = true) ||
+                it.album.contains(query, ignoreCase = true)
+        }
+    }
+
+    // Playlists / albums / library sources live in the side drawer
+    // (swipe from the left edge, or the menu button above the hero),
+    // keeping the library screen itself clean.
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = true,
+        drawerContent = {
+            ModalDrawerSheet {
+                HibikiDrawerContent(
+                    songs = songs,
+                    favoritesCount = favorites.size,
+                    recentsCount = recents.size,
+                    filter = filter,
+                    selectedPlaylistId = selectedPlaylistId,
+                    selectedAlbum = selectedAlbum,
+                    selectedFolderKey = selectedFolderKey,
+                    onShowAll = {
+                        filter = LibraryFilter.ALL
+                        selectedPlaylistId = null
+                        selectedAlbum = null
+                        selectedFolderKey = null
+                        closeDrawer()
+                    },
+                    onShowFavorites = {
+                        filter = LibraryFilter.FAVORITES
+                        selectedPlaylistId = null
+                        selectedAlbum = null
+                        selectedFolderKey = null
+                        closeDrawer()
+                    },
+                    onShowRecent = {
+                        filter = LibraryFilter.RECENT
+                        selectedPlaylistId = null
+                        selectedAlbum = null
+                        selectedFolderKey = null
+                        closeDrawer()
+                    },
+                    onSelectPlaylist = { playlistId ->
+                        selectedPlaylistId = playlistId
+                        selectedAlbum = null
+                        selectedFolderKey = null
+                        closeDrawer()
+                    },
+                    onSelectAlbum = { album ->
+                        selectedAlbum = album
+                        selectedFolderKey = null
+                        selectedPlaylistId = null
+                        filter = LibraryFilter.ALL
+                        sourceFilter = null
+                        closeDrawer()
+                    },
+                    onSelectFolder = { folderKey ->
+                        selectedFolderKey = folderKey
+                        selectedAlbum = null
+                        selectedPlaylistId = null
+                        filter = LibraryFilter.ALL
+                        sourceFilter = null
+                        closeDrawer()
+                    },
+                    onPlaylistDeleted = { playlistId ->
+                        if (selectedPlaylistId == playlistId) {
+                            selectedPlaylistId = null
+                        }
+                    }
+                )
+            }
+        },
+        modifier = modifier
+    ) {
+    // Playlist detail replaces the library until back/close; the
+    // drawer stays reachable by swipe from here too.
+    val selectedPlaylist = playlists.firstOrNull { it.id == selectedPlaylistId }
+    if (selectedPlaylist != null) {
+        BackHandler(enabled = drawerState.isClosed) {
+            selectedPlaylistId = null
+        }
+        PlaylistDetail(
+            playlist = selectedPlaylist,
+            playerState = playerState,
+            onClose = { selectedPlaylistId = null },
+            onPlaySongs = onSongClick,
+            modifier = Modifier
+        )
+    } else {
+    if (selectedAlbum != null) {
+        BackHandler(enabled = drawerState.isClosed) { selectedAlbum = null }
+    }
+    if (selectedFolderKey != null) {
+        BackHandler(enabled = drawerState.isClosed) { selectedFolderKey = null }
+    }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 110.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item(key = "topBar") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                    Icon(
+                        Icons.Filled.Menu,
+                        contentDescription = "Open playlists, albums, folders and library menu"
+                    )
+                }
+                Column {
+                    Text(
+                        text = "Hibiki",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Playlists, albums, folders and sources are in the side menu",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        item(key = "hero") {
+            HeroCard(
+                songCount = songs.size,
+                currentSong = currentSong,
+                isPlaying = playerState.isPlaying,
+                onTogglePlayPause = onTogglePlayPause,
+                onOpenNowPlaying = onOpenNowPlaying,
+                onOpenEqualizer = onOpenEqualizer
+            )
+        }
+        item(key = "search") {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search") },
+                placeholder = { Text("Search songs, artists, albums") },
+                singleLine = true,
+                shape = RoundedCornerShape(28.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+        item(key = "filters") {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                FilterChip(
+                    selected = filter == LibraryFilter.ALL,
+                    onClick = {
+                        filter = LibraryFilter.ALL
+                        selectedAlbum = null
+                        selectedFolderKey = null
+                    },
+                    label = { Text("All songs", maxLines = 1, softWrap = false) },
+                    leadingIcon = {
+                        Icon(Icons.Filled.LibraryMusic, contentDescription = null,
+                            modifier = Modifier.size(18.dp))
+                    }
+                )
+                FilterChip(
+                    selected = filter == LibraryFilter.FAVORITES,
+                    onClick = {
+                        filter = LibraryFilter.FAVORITES
+                        selectedAlbum = null
+                        selectedFolderKey = null
+                    },
+                    label = { Text("Favorites", maxLines = 1, softWrap = false) },
+                    leadingIcon = {
+                        Icon(Icons.Filled.Favorite, contentDescription = null,
+                            modifier = Modifier.size(18.dp))
+                    }
+                )
+                FilterChip(
+                    selected = filter == LibraryFilter.RECENT,
+                    onClick = {
+                        filter = LibraryFilter.RECENT
+                        selectedAlbum = null
+                        selectedFolderKey = null
+                    },
+                    label = { Text("Recent", maxLines = 1, softWrap = false) },
+                    leadingIcon = {
+                        Icon(Icons.Filled.History, contentDescription = null,
+                            modifier = Modifier.size(18.dp))
+                    }
+                )
+            }
+        }
+        if (libraryMode == LibraryMode.ALL) {
+            val sources = songs.map { it.source }.distinct()
+            if (sources.size > 1) {
+                item(key = "sources") {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
+                        FilterChip(
+                            selected = sourceFilter == null,
+                            onClick = { sourceFilter = null },
+                            label = { Text("All sources", maxLines = 1, softWrap = false) }
+                        )
+                        sources.forEach { source ->
+                            FilterChip(
+                                selected = sourceFilter == source,
+                                onClick = { sourceFilter = source },
+                                label = {
+                                    Text(
+                                        "$source (" +
+                                            "${songs.count { it.source == source }})",
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (selectedAlbum != null) {
+            item(key = "albumBanner") {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = glassCardColor(
+                            MaterialTheme.colorScheme.secondaryContainer
+                        )
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                        .liquidGlass(RoundedCornerShape(20.dp))
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(
+                            horizontal = 14.dp, vertical = 10.dp
+                        )
+                    ) {
+                        Icon(
+                            Icons.Filled.Album,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme
+                                .onSecondaryContainer
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = selectedAlbum?.ifBlank { "Unknown album" }
+                                    ?: "Unknown album",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme
+                                    .onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${visibleSongs.size} songs in this album",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSecondaryContainer.copy(alpha = 0.8f)
+                            )
+                        }
+                        TextButton(onClick = { selectedAlbum = null }) {
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Clear", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
+        }
+        if (selectedFolderKey != null) {
+            val folderSong = songs.firstOrNull {
+                it.folderKey == selectedFolderKey
+            }
+            item(key = "folderBanner") {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = glassCardColor(
+                            MaterialTheme.colorScheme.secondaryContainer
+                        )
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                        .liquidGlass(RoundedCornerShape(20.dp))
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(
+                            horizontal = 14.dp, vertical = 10.dp
+                        )
+                    ) {
+                        Icon(
+                            Icons.Filled.Folder,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme
+                                .onSecondaryContainer
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = folderSong?.folderName
+                                    ?.ifBlank { "Folder" } ?: "Folder",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme
+                                    .onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${folderSong?.storage ?: ""} · " +
+                                    "${folderSong?.folderPath ?: ""} · " +
+                                    "${visibleSongs.size} songs",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSecondaryContainer.copy(alpha = 0.8f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        TextButton(onClick = { selectedFolderKey = null }) {
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Clear", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
+        }
+        if (visibleSongs.isEmpty()) {
+            item(key = "empty") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 40.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    CompanionFace(
+                        character = rememberCurrentCompanion(),
+                        size = 72.dp
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        text = when {
+                            songs.isEmpty() -> "No songs found on this device yet."
+                            query.isNotBlank() -> "Nothing matches \"$query\"."
+                            selectedAlbum != null -> "No songs from this album in the current library source."
+                            selectedFolderKey != null -> "No songs from this folder in the current library source."
+                            filter == LibraryFilter.FAVORITES -> "No favorites yet. Tap the heart while a song plays."
+                            else -> "Nothing here yet."
+                        },
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+        items(visibleSongs, key = { it.id }) { song ->
+            SongRow(
+                song = song,
+                isCurrent = song.id == playerState.currentSongId,
+                isPlaying = playerState.isPlaying && song.id == playerState.currentSongId,
+                isFavorite = song.id in favorites,
+                onClick = {
+                    onSongClick(visibleSongs, visibleSongs.indexOf(song))
+                },
+                onPlayNext = { onPlayNext(song) },
+                onAddToQueue = { onAddToQueue(song) },
+                onToggleFavorite = { onToggleFavorite(song) },
+                modifier = Modifier.animateItem(
+                    fadeInSpec = spring(stiffness = Spring.StiffnessLow),
+                    placementSpec = spring(
+                        dampingRatio = Spring.DampingRatioLowBouncy,
+                        stiffness = Spring.StiffnessLow
+                    )
+                )
+            )
+        }
+    }
+    }
+    }
+}
+
+@Composable
+private fun HeroCard(
+    songCount: Int,
+    currentSong: Song?,
+    isPlaying: Boolean,
+    onTogglePlayPause: () -> Unit,
+    onOpenNowPlaying: () -> Unit,
+    onOpenEqualizer: () -> Unit
+) {
+    // Kawaii time-of-day greeting: a few cute variants per slot,
+    // picked stably for the day so it doesn't flicker between
+    // recompositions, but changes from day to day.
+    val greeting = remember { kawaiiGreeting() }
+    // Companion face beside the greeting (instead of any emoji):
+    // pinned character, or Auto rotation every few minutes.
+    val companion = rememberCurrentCompanion()
+    // Expression follows the time of day (happy day, shy evening,
+    // angry pout deep at night). Tapping the face cycles it for fun;
+    // the override resets when the time slot changes / app reopens.
+    val timeExpression = rememberTimeExpression()
+    var tapExpression by remember(timeExpression) {
+        mutableStateOf<CompanionExpression?>(null)
+    }
+    val expression = tapExpression ?: timeExpression
+    Card(
+        shape = RoundedCornerShape(28.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = glassCardColor(MaterialTheme.colorScheme.primaryContainer)
+        ),
+        modifier = Modifier.fillMaxWidth().liquidGlass(RoundedCornerShape(28.dp))
+    ) {
+        Box(
+            modifier = Modifier.background(
+                Brush.linearGradient(
+                    listOf(
+                        MaterialTheme.colorScheme.primaryContainer,
+                        MaterialTheme.colorScheme.secondaryContainer
+                    )
+                )
+            )
+        ) {
+            Column(modifier = Modifier.padding(20.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = greeting.title,
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Text(
+                            text = greeting.subline,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.9f)
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = if (songCount == 1) "1 song in your library"
+                                else "$songCount songs in your library",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    .copy(alpha = 0.8f),
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = onOpenEqualizer) {
+                                Icon(
+                                    Icons.Filled.GraphicEq,
+                                    contentDescription = "Equalizer",
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CompanionFace(
+                            character = companion,
+                            size = 72.dp,
+                            animated = true,
+                            expression = expression,
+                            onTap = { tapExpression = expression.next() }
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = companion.shortName,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                .copy(alpha = 0.85f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                AnimatedContent(
+                    targetState = currentSong,
+                    transitionSpec = { fadeIn() togetherWith fadeOut() },
+                    label = "heroNowPlaying"
+                ) { song ->
+                    if (song == null) {
+                        Text(
+                            text = "Pick a song and let Hibiki resonate.",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(20.dp))
+                                .clickable { onOpenNowPlaying() }
+                                .padding(4.dp)
+                        ) {
+                            AlbumArt(song = song, size = 56.dp, cornerRadius = 14.dp)
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isPlaying) "Now playing" else "Paused",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f)
+                                )
+                                Text(
+                                    text = song.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Text(
+                                    text = song.artist,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                )
+                            }
+                            IconButton(onClick = onTogglePlayPause) {
+                                Icon(
+                                    imageVector = if (isPlaying) Icons.Filled.Pause
+                                    else Icons.Filled.PlayArrow,
+                                    contentDescription = if (isPlaying) "Pause" else "Play",
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SongRow(
+    song: Song,
+    isCurrent: Boolean,
+    isPlaying: Boolean,
+    isFavorite: Boolean,
+    onClick: () -> Unit,
+    onPlayNext: () -> Unit = {},
+    onAddToQueue: () -> Unit = {},
+    onToggleFavorite: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    var showDetails by remember { mutableStateOf(false) }
+    var showAddToPlaylist by remember { mutableStateOf(false) }
+    val rowContext = LocalContext.current
+    if (showDetails) {
+        SongDetailsDialog(song = song, onDismiss = { showDetails = false })
+    }
+    if (showAddToPlaylist) {
+        AddToPlaylistDialog(
+            song = song,
+            onDismiss = { showAddToPlaylist = false },
+            onPicked = { message ->
+                Toast.makeText(rowContext, message, Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = glassCardColor(
+                if (isCurrent) MaterialTheme.colorScheme.secondaryContainer
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+            )
+        ),
+        modifier = modifier
+            .fillMaxWidth()
+            .liquidGlass(RoundedCornerShape(20.dp))
+            .clickable { onClick() }
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            AlbumArt(song = song, size = 52.dp, cornerRadius = 14.dp)
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = song.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = song.artist,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (isFavorite) {
+                Icon(
+                    Icons.Filled.Favorite,
+                    contentDescription = "Favorite",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            if (isCurrent) {
+                Icon(
+                    imageVector = if (isPlaying) Icons.Filled.GraphicEq
+                    else Icons.Filled.Pause,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                text = formatDuration(song.durationMs),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Box {
+                IconButton(onClick = { menuOpen = true }) {
+                    Icon(
+                        Icons.Filled.MoreVert,
+                        contentDescription = "Song options",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuOpen,
+                    onDismissRequest = { menuOpen = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Play") },
+                        leadingIcon = {
+                            Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                        },
+                        onClick = { menuOpen = false; onClick() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Play next") },
+                        leadingIcon = {
+                            Icon(Icons.Filled.PlaylistPlay, contentDescription = null)
+                        },
+                        onClick = { menuOpen = false; onPlayNext() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Add to queue") },
+                        leadingIcon = {
+                            Icon(Icons.Filled.PlaylistAdd, contentDescription = null)
+                        },
+                        onClick = { menuOpen = false; onAddToQueue() }
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(if (isFavorite) "Remove from favorites"
+                            else "Add to favorites")
+                        },
+                        leadingIcon = {
+                            Icon(
+                                if (isFavorite) Icons.Filled.Favorite
+                                else Icons.Filled.FavoriteBorder,
+                                contentDescription = null
+                            )
+                        },
+                        onClick = { menuOpen = false; onToggleFavorite() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Add to playlist") },
+                        leadingIcon = {
+                            Icon(Icons.Filled.QueueMusic, contentDescription = null)
+                        },
+                        onClick = { menuOpen = false; showAddToPlaylist = true }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Song info") },
+                        leadingIcon = {
+                            Icon(Icons.Filled.Info, contentDescription = null)
+                        },
+                        onClick = { menuOpen = false; showDetails = true }
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Playlist songs: play all / tap to play, rename, delete, remove songs. */
+@Composable
+private fun PlaylistDetail(
+    playlist: com.dparadox.hibiki.data.Playlist,
+    playerState: PlayerUiState,
+    onClose: () -> Unit,
+    onPlaySongs: (List<Song>, Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    var showRename by remember { mutableStateOf(false) }
+    var showDelete by remember { mutableStateOf(false) }
+    val playlistSongs = remember(playlist.entries) {
+        playlist.entries.map { it.toSong() }
+    }
+
+    if (showRename) {
+        var name by remember { mutableStateOf(playlist.name) }
+        AlertDialog(
+            onDismissRequest = { showRename = false },
+            title = { Text("Rename playlist") },
+            text = {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Playlist name") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        PlaylistStore.rename(playlist.id, name)
+                        showRename = false
+                    },
+                    enabled = name.isNotBlank()
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRename = false }) { Text("Cancel") }
+            }
+        )
+    }
+    if (showDelete) {
+        AlertDialog(
+            onDismissRequest = { showDelete = false },
+            title = { Text("Delete playlist?") },
+            text = {
+                Text("\"${playlist.name}\" will be deleted. Songs stay in your library.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    PlaylistStore.delete(playlist.id)
+                    showDelete = false
+                    onClose()
+                }) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDelete = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = 16.dp, end = 16.dp, top = 12.dp, bottom = 110.dp
+        ),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item(key = "playlistHeader") {
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onClose) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = playlist.name,
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${playlist.entries.size} songs",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(onClick = { showRename = true }) {
+                        Icon(Icons.Filled.Edit, contentDescription = "Rename")
+                    }
+                    IconButton(onClick = { showDelete = true }) {
+                        Icon(Icons.Filled.Delete, contentDescription = "Delete")
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = {
+                        if (playlistSongs.isNotEmpty()) {
+                            onPlaySongs(playlistSongs, 0)
+                        }
+                    },
+                    enabled = playlistSongs.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Play playlist")
+                }
+            }
+        }
+        if (playlistSongs.isEmpty()) {
+            item(key = "playlistEmpty") {
+                Text(
+                    text = "This playlist is empty. Add songs from a " +
+                        "song's three-dot menu.",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 32.dp)
+                )
+            }
+        }
+        items(playlistSongs, key = { it.uri.toString() }) { song ->
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = glassCardColor(
+                        if (song.id == playerState.currentSongId) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                                .copy(alpha = 0.55f)
+                        }
+                    )
+                ),
+                modifier = Modifier.fillMaxWidth()
+                    .liquidGlass(RoundedCornerShape(20.dp))
+                    .clickable {
+                        onPlaySongs(
+                            playlistSongs, playlistSongs.indexOf(song)
+                        )
+                    }
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    AlbumArt(song = song, size = 52.dp, cornerRadius = 14.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = song.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = song.artist,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        text = formatDuration(song.durationMs),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    IconButton(onClick = {
+                        PlaylistStore.removeEntry(
+                            playlist.id, song.uri.toString()
+                        )
+                        Toast.makeText(
+                            context, "Removed from playlist", Toast.LENGTH_SHORT
+                        ).show()
+                    }) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "Remove from playlist",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+private data class KawaiiGreeting(val title: String, val subline: String)
+
+/**
+ * Cute greeting by time of day. Several variants per slot; the pick
+ * is seeded by day-of-year + slot, so it stays stable while the app
+ * is open but feels fresh on another day.
+ */
+private fun kawaiiGreeting(): KawaiiGreeting {
+    val now = Calendar.getInstance()
+    val hour = now.get(Calendar.HOUR_OF_DAY)
+    val (slot, variants) = when (hour) {
+        in 0..3 -> 0 to listOf(
+            KawaiiGreeting(
+                "Still awake, Master?",
+                "The night is quiet... one soft song before sleep?"
+            ),
+            KawaiiGreeting(
+                "Midnight melody, Master~",
+                "Hibiki will keep the volume gentle for you."
+            ),
+            KawaiiGreeting(
+                "Can't sleep, Master?",
+                "Let a calm tune hug you to dreamland."
+            )
+        )
+        in 4..6 -> 1 to listOf(
+            KawaiiGreeting(
+                "Early bird, Master~",
+                "The sun is still sleepy, but your music is ready."
+            ),
+            KawaiiGreeting(
+                "Dawn chorus, Master",
+                "A fresh day deserves a fresh song."
+            ),
+            KawaiiGreeting(
+                "Up so early, Master?",
+                "Hibiki brewed you some morning melodies."
+            )
+        )
+        in 7..11 -> 2 to listOf(
+            KawaiiGreeting(
+                "Good morning, Master",
+                "Rise and shine~ what shall we play first?"
+            ),
+            KawaiiGreeting(
+                "Morning, Master~",
+                "Your library missed you. Pick a happy tune!"
+            ),
+            KawaiiGreeting(
+                "Ohayou, Master!",
+                "A brand-new day, a brand-new playlist."
+            )
+        )
+        in 12..15 -> 3 to listOf(
+            KawaiiGreeting(
+                "Good afternoon, Master~",
+                "A little music break makes everything softer."
+            ),
+            KawaiiGreeting(
+                "Afternoon vibes, Master",
+                "Sun is high, spirits higher with a song."
+            ),
+            KawaiiGreeting(
+                "Hello again, Master~",
+                "Lunch done? Then it is music time."
+            )
+        )
+        in 16..18 -> 4 to listOf(
+            KawaiiGreeting(
+                "Good evening, Master",
+                "Golden hour, golden melodies."
+            ),
+            KawaiiGreeting(
+                "Evening glow, Master~",
+                "The day is winding down, the music is warming up."
+            ),
+            KawaiiGreeting(
+                "Welcome back, Master!",
+                "Sunset songs are waiting for you."
+            )
+        )
+        in 19..22 -> 5 to listOf(
+            KawaiiGreeting(
+                "Good night vibes, Master",
+                "Stars are out. Time for your favorite tunes."
+            ),
+            KawaiiGreeting(
+                "Night mode, Master~",
+                "Cozy songs for a cozy night."
+            ),
+            KawaiiGreeting(
+                "Evening, Master~",
+                "Hibiki saved the best melodies for tonight."
+            )
+        )
+        else -> 6 to listOf(
+            KawaiiGreeting(
+                "Almost midnight, Master~",
+                "One last song, then sweet dreams?"
+            ),
+            KawaiiGreeting(
+                "Late-night tune, Master",
+                "The stars are listening with you."
+            ),
+            KawaiiGreeting(
+                "Still here, Master?",
+                "Hibiki will sing you to sleep softly."
+            )
+        )
+    }
+    val seed = now.get(Calendar.DAY_OF_YEAR) * 7 + slot
+    return variants[seed % variants.size]
+}

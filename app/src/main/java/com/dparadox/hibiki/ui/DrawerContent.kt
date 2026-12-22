@@ -1,0 +1,739 @@
+package com.dparadox.hibiki.ui
+
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.QueueMusic
+import androidx.compose.material.icons.filled.SdCard
+import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.NavigationDrawerItemDefaults
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.documentfile.provider.DocumentFile
+import com.dparadox.hibiki.data.LibraryMode
+import com.dparadox.hibiki.data.LibrarySettingsStore
+import com.dparadox.hibiki.data.Playlist
+import com.dparadox.hibiki.data.PlaylistStore
+import com.dparadox.hibiki.data.Song
+
+/**
+ * Content of the library side drawer (swipe from the left edge or the
+ * menu button on HomeScreen). Folders, albums, playlists and library sources
+ * live here (in that order) so the library screen itself stays clean.
+ *
+ * Selection callbacks are owned by HomeScreen; this file only reads /
+ * writes the same process-wide stores Settings uses
+ * ([PlaylistStore], [LibrarySettingsStore]), so persistence keys and
+ * existing playlists are untouched.
+ */
+@Composable
+fun HibikiDrawerContent(
+    songs: List<Song>,
+    favoritesCount: Int,
+    recentsCount: Int,
+    filter: LibraryFilter,
+    selectedPlaylistId: Long?,
+    selectedAlbum: String?,
+    selectedFolderKey: String? = null,
+    onShowAll: () -> Unit,
+    onShowFavorites: () -> Unit,
+    onShowRecent: () -> Unit,
+    onSelectPlaylist: (Long) -> Unit,
+    onSelectAlbum: (String) -> Unit,
+    onSelectFolder: (String) -> Unit = {},
+    onPlaylistDeleted: (Long) -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    LaunchedEffect(Unit) {
+        PlaylistStore.init(context)
+        LibrarySettingsStore.init(context)
+    }
+    val companion = rememberCurrentCompanion()
+    val playlists by PlaylistStore.playlists.collectAsState()
+    val library by LibrarySettingsStore.settings.collectAsState()
+
+    var showCreatePlaylist by remember { mutableStateOf(false) }
+    var playlistToRename by remember { mutableStateOf<Playlist?>(null) }
+    var playlistToDelete by remember { mutableStateOf<Playlist?>(null) }
+
+    // Same SAF folder-picker pattern as SettingsScreen's library section.
+    val folderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (e: Exception) {
+                // Some providers do not offer persistable grants; the
+                // folder still works for this session.
+            }
+            val updated = (library.folderUris + uri.toString()).distinct()
+            LibrarySettingsStore.update(
+                context,
+                library.copy(mode = LibraryMode.FOLDERS, folderUris = updated)
+            )
+            Toast.makeText(context, "Folder added to library", Toast.LENGTH_SHORT)
+                .show()
+        }
+    }
+
+    if (showCreatePlaylist) {
+        CreatePlaylistDialog(
+            onDismiss = { showCreatePlaylist = false },
+            onCreate = { name ->
+                PlaylistStore.create(name)
+                showCreatePlaylist = false
+                Toast.makeText(context, "Playlist created", Toast.LENGTH_SHORT)
+                    .show()
+            }
+        )
+    }
+    playlistToRename?.let { playlist ->
+        var name by remember(playlist.id) { mutableStateOf(playlist.name) }
+        AlertDialog(
+            onDismissRequest = { playlistToRename = null },
+            title = { Text("Rename playlist") },
+            text = {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Playlist name") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        PlaylistStore.rename(playlist.id, name)
+                        playlistToRename = null
+                    },
+                    enabled = name.isNotBlank()
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { playlistToRename = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+    playlistToDelete?.let { playlist ->
+        AlertDialog(
+            onDismissRequest = { playlistToDelete = null },
+            title = { Text("Delete playlist?") },
+            text = {
+                Text(
+                    "\"${playlist.name}\" will be deleted. " +
+                        "Songs stay in your library."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    PlaylistStore.delete(playlist.id)
+                    playlistToDelete = null
+                    onPlaylistDeleted(playlist.id)
+                }) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { playlistToDelete = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    // Albums derived from the songs currently in the library. Blank
+    // album tags group under "Unknown album" (key stays "" so the
+    // HomeScreen filter matches those songs exactly).
+    val albums = remember(songs) {
+        songs.groupBy { it.album }
+            .entries
+            .sortedWith(
+                compareBy<Map.Entry<String, List<Song>>> { it.key.isBlank() }
+                    .thenBy { it.key.lowercase() }
+            )
+    }
+
+    // Folders that contain songs, grouped file-manager style by
+    // storage (Internal first, then SD card). Display only: tapping
+    // a folder filters the library to that folder's songs; nothing
+    // here browses or touches non-music files.
+    data class FolderGroup(
+        val key: String,
+        val name: String,
+        val path: String,
+        val storage: String,
+        val count: Int
+    )
+    val folderGroups = remember(songs) {
+        songs.groupBy { it.folderKey }
+            .map { (key, folderSongs) ->
+                val first = folderSongs.first()
+                FolderGroup(
+                    key = key,
+                    name = first.folderName.ifBlank { "Music" },
+                    path = first.folderPath.ifBlank { first.folderName },
+                    storage = first.storage,
+                    count = folderSongs.size
+                )
+            }
+            .sortedWith(
+                compareBy<FolderGroup> { it.storage != Song.SOURCE_INTERNAL }
+                    .thenBy { it.path.lowercase() }
+            )
+    }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = 12.dp, end = 12.dp, top = 16.dp, bottom = 32.dp
+        ),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        item(key = "drawerHeader") {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(
+                        Brush.linearGradient(
+                            listOf(
+                                MaterialTheme.colorScheme.primaryContainer,
+                                MaterialTheme.colorScheme.secondaryContainer
+                            )
+                        )
+                    )
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(18.dp)
+                ) {
+                    CompanionFace(character = companion, size = 60.dp)
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Hibiki",
+                            style = MaterialTheme.typography.headlineMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Text(
+                            text = "${companion.name} · ${companion.series}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                .copy(alpha = 0.85f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = if (songs.size == 1) {
+                                "1 song · fully offline"
+                            } else {
+                                "${songs.size} songs · fully offline"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                .copy(alpha = 0.8f)
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+        }
+
+        // ---- Shortcuts -------------------------------------------------
+        item(key = "shortcutAll") {
+            NavigationDrawerItem(
+                label = { Text("All songs") },
+                icon = {
+                    Icon(Icons.Filled.LibraryMusic, contentDescription = null)
+                },
+                badge = { Text("${songs.size}") },
+                selected = selectedPlaylistId == null && selectedAlbum == null &&
+                    selectedFolderKey == null &&
+                    filter == LibraryFilter.ALL,
+                onClick = onShowAll,
+                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+            )
+        }
+        item(key = "shortcutFavorites") {
+            NavigationDrawerItem(
+                label = { Text("Favorites") },
+                icon = { Icon(Icons.Filled.Favorite, contentDescription = null) },
+                badge = { Text("$favoritesCount") },
+                selected = selectedPlaylistId == null && selectedAlbum == null &&
+                    selectedFolderKey == null &&
+                    filter == LibraryFilter.FAVORITES,
+                onClick = onShowFavorites,
+                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+            )
+        }
+        item(key = "shortcutRecent") {
+            NavigationDrawerItem(
+                label = { Text("Recent") },
+                icon = { Icon(Icons.Filled.History, contentDescription = null) },
+                badge = { Text("$recentsCount") },
+                selected = selectedPlaylistId == null && selectedAlbum == null &&
+                    selectedFolderKey == null &&
+                    filter == LibraryFilter.RECENT,
+                onClick = onShowRecent,
+                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+            )
+        }
+
+        // ---- Folders ---------------------------------------------------
+        item(key = "foldersHeader") {
+            DrawerSectionHeader(title = "Folders")
+        }
+        if (folderGroups.isEmpty()) {
+            item(key = "foldersEmpty") {
+                Text(
+                    text = "No song folders yet.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                )
+            }
+        }
+        for (storage in listOf(Song.SOURCE_INTERNAL, Song.SOURCE_SD)) {
+            val inStorage = folderGroups.filter { it.storage == storage }
+            if (inStorage.isNotEmpty()) {
+                item(key = "folderStorage-$storage") {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(
+                            start = 16.dp, end = 16.dp, top = 8.dp, bottom = 2.dp
+                        )
+                    ) {
+                        Icon(
+                            if (storage == Song.SOURCE_INTERNAL) {
+                                Icons.Filled.Smartphone
+                            } else {
+                                Icons.Filled.SdCard
+                            },
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (storage == Song.SOURCE_INTERNAL) {
+                                "Internal storage"
+                            } else {
+                                "SD card"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "${inStorage.sumOf { it.count }} songs",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                items(inStorage, key = { "songFolder-${it.key}" }) { folder ->
+                    NavigationDrawerItem(
+                        label = {
+                            Column {
+                                Text(
+                                    text = folder.name,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = folder.path,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        },
+                        icon = {
+                            Icon(
+                                Icons.Filled.Folder,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        },
+                        badge = { Text("${folder.count}") },
+                        selected = selectedFolderKey == folder.key &&
+                            selectedPlaylistId == null && selectedAlbum == null,
+                        onClick = { onSelectFolder(folder.key) },
+                        modifier = Modifier.padding(
+                            NavigationDrawerItemDefaults.ItemPadding
+                        )
+                    )
+                }
+            }
+        }
+
+        // ---- Albums ----------------------------------------------------
+        item(key = "albumsHeader") {
+            DrawerSectionHeader(title = "Albums")
+        }
+        if (albums.isEmpty()) {
+            item(key = "albumsEmpty") {
+                Text(
+                    text = "No albums yet.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                )
+            }
+        }
+        items(albums, key = { "album-${it.key}" }) { (album, albumSongs) ->
+            NavigationDrawerItem(
+                label = {
+                    Text(
+                        text = album.ifBlank { "Unknown album" },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                icon = {
+                    AlbumArt(
+                        song = albumSongs.firstOrNull(),
+                        size = 40.dp,
+                        cornerRadius = 10.dp
+                    )
+                },
+                badge = { Text("${albumSongs.size}") },
+                selected = selectedAlbum == album && selectedPlaylistId == null &&
+                    selectedFolderKey == null,
+                onClick = { onSelectAlbum(album) },
+                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+            )
+        }
+
+        // ---- Playlists -------------------------------------------------
+        item(key = "playlistsHeader") {
+            DrawerSectionHeader(
+                title = "Playlists",
+                actionLabel = "New",
+                onAction = { showCreatePlaylist = true }
+            )
+        }
+        if (playlists.isEmpty()) {
+            item(key = "playlistsEmpty") {
+                Text(
+                    text = "No playlists yet. Tap New, or add songs from " +
+                        "a song's three-dot menu.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                )
+            }
+        }
+        items(playlists, key = { "playlist-${it.id}" }) { playlist ->
+            var menuOpen by remember(playlist.id) { mutableStateOf(false) }
+            NavigationDrawerItem(
+                label = {
+                    Text(
+                        text = playlist.name,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                icon = {
+                    Icon(Icons.Filled.QueueMusic, contentDescription = null)
+                },
+                badge = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("${playlist.entries.size}")
+                        Box {
+                            IconButton(
+                                onClick = { menuOpen = true },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    Icons.Filled.MoreVert,
+                                    contentDescription = "Playlist options",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = menuOpen,
+                                onDismissRequest = { menuOpen = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Rename") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Filled.Edit,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    onClick = {
+                                        menuOpen = false
+                                        playlistToRename = playlist
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Delete") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Filled.Delete,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    onClick = {
+                                        menuOpen = false
+                                        playlistToDelete = playlist
+                                    }
+                                )
+                            }
+                        }
+                    }
+                },
+                selected = playlist.id == selectedPlaylistId,
+                onClick = { onSelectPlaylist(playlist.id) },
+                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+            )
+        }
+
+        // ---- Library sources -------------------------------------------
+        item(key = "sourcesHeader") {
+            DrawerSectionHeader(title = "Library source")
+        }
+        item(key = "sourceAll") {
+            NavigationDrawerItem(
+                label = { Text("All") },
+                icon = {
+                    Icon(Icons.Filled.LibraryMusic, contentDescription = null)
+                },
+                selected = library.mode == LibraryMode.ALL,
+                onClick = {
+                    LibrarySettingsStore.update(
+                        context, library.copy(mode = LibraryMode.ALL)
+                    )
+                },
+                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+            )
+        }
+        item(key = "sourceInternal") {
+            NavigationDrawerItem(
+                label = { Text("Internal") },
+                icon = {
+                    Icon(Icons.Filled.Smartphone, contentDescription = null)
+                },
+                selected = library.mode == LibraryMode.INTERNAL,
+                onClick = {
+                    LibrarySettingsStore.update(
+                        context, library.copy(mode = LibraryMode.INTERNAL)
+                    )
+                },
+                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+            )
+        }
+        item(key = "sourceSd") {
+            NavigationDrawerItem(
+                label = { Text("SD card") },
+                icon = { Icon(Icons.Filled.SdCard, contentDescription = null) },
+                selected = library.mode == LibraryMode.SD_CARD,
+                onClick = {
+                    LibrarySettingsStore.update(
+                        context, library.copy(mode = LibraryMode.SD_CARD)
+                    )
+                },
+                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+            )
+        }
+        item(key = "sourceFolders") {
+            NavigationDrawerItem(
+                label = { Text("Folders") },
+                icon = { Icon(Icons.Filled.Folder, contentDescription = null) },
+                badge = {
+                    if (library.folderUris.isNotEmpty()) {
+                        Text("${library.folderUris.size}")
+                    }
+                },
+                selected = library.mode == LibraryMode.FOLDERS,
+                onClick = {
+                    LibrarySettingsStore.update(
+                        context, library.copy(mode = LibraryMode.FOLDERS)
+                    )
+                },
+                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+            )
+        }
+        items(library.folderUris, key = { "folder-$it" }) { uriString ->
+            val name = remember(uriString) {
+                try {
+                    DocumentFile.fromTreeUri(context, Uri.parse(uriString))
+                        ?.name ?: uriString
+                } catch (e: Exception) {
+                    uriString
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 28.dp, end = 4.dp)
+            ) {
+                Icon(
+                    Icons.Filled.Folder,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = {
+                    try {
+                        context.contentResolver.releasePersistableUriPermission(
+                            Uri.parse(uriString),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    } catch (e: Exception) { /* not persisted */ }
+                    LibrarySettingsStore.update(
+                        context,
+                        library.copy(
+                            folderUris = library.folderUris
+                                .filter { it != uriString }
+                        )
+                    )
+                }) {
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = "Remove folder"
+                    )
+                }
+            }
+        }
+        item(key = "addFolder") {
+            Button(
+                onClick = { folderPicker.launch(null) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Icon(
+                    Icons.Filled.CreateNewFolder,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Add folder")
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Only songs from the selected source appear in " +
+                    "your library. \"All\" groups Internal, SD card and " +
+                    "folders with section chips above the song list.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun DrawerSectionHeader(
+    title: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null
+) {
+    Column {
+        Spacer(Modifier.height(14.dp))
+        HorizontalDivider(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 4.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f)
+            )
+            if (actionLabel != null && onAction != null) {
+                TextButton(onClick = onAction) {
+                    Icon(
+                        Icons.Filled.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(actionLabel)
+                }
+            }
+        }
+    }
+}
