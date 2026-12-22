@@ -49,6 +49,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
@@ -256,6 +257,58 @@ fun BottomWaveVisualizer(
     LaunchedEffect(Unit) { VisualizerSettingsStore.init(context) }
     val settings by VisualizerSettingsStore.settings.collectAsState()
     val busLevels by VisualizerBus.levels.collectAsState()
+    // Register as a visible FFT surface only while the host
+    // activity is started (in-app and lock-screen waves). When
+    // the app is backgrounded / screen off, the composition can
+    // outlive visibility, so lifecycle - not composition - gates
+    // the FFT tap. The synthetic Settings preview never registers.
+    DisposableEffect(context, preview) {
+        if (preview) {
+            onDispose { }
+        } else {
+            var acquired = false
+            fun acquire() {
+                if (!acquired) {
+                    acquired = true
+                    VisualizerBus.acquireSurface()
+                }
+            }
+            fun release() {
+                if (acquired) {
+                    acquired = false
+                    VisualizerBus.releaseSurface()
+                }
+            }
+            val lifecycle =
+                (context as? androidx.activity.ComponentActivity)
+                    ?.lifecycle
+            val observer =
+                androidx.lifecycle.LifecycleEventObserver { _, event ->
+                    when (event) {
+                        androidx.lifecycle.Lifecycle.Event.ON_START ->
+                            acquire()
+                        androidx.lifecycle.Lifecycle.Event.ON_STOP ->
+                            release()
+                        else -> Unit
+                    }
+                }
+            if (lifecycle != null) {
+                if (lifecycle.currentState.isAtLeast(
+                        androidx.lifecycle.Lifecycle.State.STARTED
+                    )
+                ) {
+                    acquire()
+                }
+                lifecycle.addObserver(observer)
+            } else {
+                acquire()
+            }
+            onDispose {
+                lifecycle?.removeObserver(observer)
+                release()
+            }
+        }
+    }
 
     // Smooth RGB hue cycling (only animated in RGB mode).
     val rgbTransition = rememberInfiniteTransition(label = "visRgb")
@@ -263,7 +316,7 @@ fun BottomWaveVisualizer(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 9000, easing = LinearEasing),
+            animation = tween(durationMillis = (9000 / settings.speed).toInt().coerceAtLeast(1000), easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "visHue"
@@ -273,7 +326,7 @@ fun BottomWaveVisualizer(
         initialValue = 0f,
         targetValue = (2.0 * kotlin.math.PI).toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2400, easing = LinearEasing),
+            animation = tween(durationMillis = (2400 / settings.speed).toInt().coerceAtLeast(300), easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "visPreviewPhase"
@@ -299,8 +352,9 @@ fun BottomWaveVisualizer(
     }
     val levels: FloatArray = if (preview) {
         FloatArray(36) { i ->
-            val a = kotlin.math.sin(previewPhase + i * 0.55f)
-            val b = kotlin.math.sin(previewPhase * 1.7f - i * 0.32f)
+            val d = kotlin.math.abs(i - 17.5f)
+            val a = kotlin.math.sin(previewPhase + d * 0.55f)
+            val b = kotlin.math.sin(previewPhase * 1.7f - d * 0.32f)
             (0.45f + 0.32f * a + 0.23f * b).coerceIn(0.05f, 1f)
         }
     } else {
@@ -315,10 +369,9 @@ fun BottomWaveVisualizer(
         val maxHeight = size.height
         val minHeight = 4f
         for (i in 0 until bars) {
-            // Gentle center-weighted envelope so edges stay calmer.
-            val envelope = 0.55f + 0.45f *
-                kotlin.math.sin(kotlin.math.PI * (i + 0.5) / bars).toFloat()
-            val level = (levels[i] * playFactor * envelope).coerceIn(0f, 1f)
+            // No centre envelope: treble corners must jump as
+            // freely as the bass centre.
+            val level = (levels[i] * playFactor).coerceIn(0f, 1f)
             val x = gap + i * (barWidth + gap)
             when (settings.style) {
                 VisualizerStyle.BEAM -> {
@@ -344,7 +397,7 @@ fun BottomWaveVisualizer(
                     val boxHeight = (barWidth * 0.92f).coerceAtLeast(5f)
                     val rows = ((maxHeight + boxGap) / (boxHeight + boxGap))
                         .toInt().coerceAtLeast(1)
-                    val filled = (level * rows).toInt()
+                    val filled = (level * rows + 0.5f).toInt()
                         .coerceIn(if (level > 0.02f) 1 else 0, rows)
                     for (row in 0 until filled) {
                         val y = size.height - (row + 1) * boxHeight - row * boxGap
@@ -852,7 +905,7 @@ fun BoxScope.HibikiPopupMenu(
     val blurRadiusPx = with(density) { 28.dp.roundToPx() }
     // Lighter window dim when blur does the separation work;
     // a stronger dim carries the no-blur fallback on its own.
-    val dimAmount = if (blurEnabled) 0.25f else 0.40f
+    val dimAmount = if (blurEnabled) 0.25f else 0.55f
     // Stable tap-detector key below, always calling the latest
     // onDismiss even if the call site recomposes while open.
     val currentOnDismiss by rememberUpdatedState(onDismiss)
@@ -943,7 +996,7 @@ fun BoxScope.HibikiPopupMenu(
                         shape = RoundedCornerShape(28.dp),
                         colors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.surface
-                                .copy(alpha = if (blurEnabled) 0.84f else 0.90f)
+                                .copy(alpha = if (blurEnabled) 0.84f else 0.97f)
                         ),
                         border = BorderStroke(
                             1.dp,

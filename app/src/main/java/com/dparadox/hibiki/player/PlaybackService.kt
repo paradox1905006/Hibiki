@@ -11,9 +11,11 @@ import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
@@ -31,6 +33,8 @@ import com.dparadox.hibiki.audio.EqualizerManager
 import com.dparadox.hibiki.data.HibikiPrefs
 import com.dparadox.hibiki.data.PersistedQueueItem
 import com.dparadox.hibiki.data.VisualizerSettingsStore
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
 
 /**
  * Background playback service. Media3 handles the media notification,
@@ -70,6 +74,15 @@ class PlaybackService : MediaSessionService() {
     private var exoPlayer: ExoPlayer? = null
     /** True while pause-at-end-of-media-items is armed on the player. */
     private var pauseAtEndArmed = false
+    private var consecutivePlayerErrors = 0
+    /**
+     * True between an error-driven skip and its media-item
+     * transition, so that transition is not mistaken for a manual
+     * skip that cancels the end-of-song sleep timer.
+     */
+    private var errorSkipInProgress = false
+    /** Last lock-visualizer launch, to avoid double launches. */
+    private var lastLockLaunchMs = 0L
     private val handler = Handler(Looper.getMainLooper())
 
     // Persisted-queue bookkeeping (see persistQueueState).
@@ -117,16 +130,36 @@ class PlaybackService : MediaSessionService() {
     }
 
     private val dspEqProcessor = DspEqAudioProcessor()
-    private val fftProcessor = FftAudioProcessor()
+    private lateinit var fftProcessor: FftAudioProcessor
 
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action != Intent.ACTION_SCREEN_OFF) return
             val player = mediaSession?.player ?: return
             if (!player.isPlaying) return
-            if (!HibikiPrefs(this@PlaybackService).lockVisualizerEnabled()) return
-            showLockScreenVisualizer()
+            if (lockVisualizerWanted()) showLockScreenVisualizer()
         }
+    }
+
+    /** Lock takeover allowed: its own toggle + master visualizer. */
+    private fun lockVisualizerWanted(): Boolean {
+        if (!HibikiPrefs(this).lockVisualizerEnabled()) return false
+        // Master visualizer switch also gates the lock takeover
+        // (explained in Settings next to both toggles).
+        VisualizerSettingsStore.init(this)
+        return VisualizerSettingsStore.settings.value.enabled
+    }
+
+    /**
+     * Playback starting while the screen is already off (headset /
+     * Bluetooth / widget play) must also bring up the lock
+     * visualizer; previously only the screen-off-while-playing
+     * event did, so starting music on a dark screen never showed it.
+     */
+    private fun maybeShowLockOnPlaybackStart() {
+        val power = getSystemService(PowerManager::class.java)
+        if (power?.isInteractive != false) return
+        if (lockVisualizerWanted()) showLockScreenVisualizer()
     }
 
     override fun onCreate() {
@@ -134,6 +167,7 @@ class PlaybackService : MediaSessionService() {
         EqualizerManager.init(this)
         VisualizerSettingsStore.init(this)
         FloatingVisualizer.init(this)
+        fftProcessor = FftAudioProcessor(this)
 
         val renderersFactory = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(
@@ -178,8 +212,13 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying) {
+                    consecutivePlayerErrors = 0
+                    maybeShowLockOnPlaybackStart()
+                }
                 // Belt and braces: session may already exist by now.
                 if (isPlaying) EqualizerManager.attach(player.audioSessionId)
+                if (!isPlaying) VisualizerBus.clear()
                 FloatingVisualizer.setPlaying(isPlaying)
                 HibikiTileService.requestUpdate(this@PlaybackService)
                 HibikiWidgets.refreshAll(this@PlaybackService)
@@ -209,6 +248,11 @@ class PlaybackService : MediaSessionService() {
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
+                    // A song actually loaded: earlier errors are no
+                    // longer consecutive. (An error skip to another
+                    // broken song never reaches READY, so the cap
+                    // still stops an all-broken queue.)
+                    consecutivePlayerErrors = 0
                     EqualizerManager.attach(player.audioSessionId)
                 }
                 if (playbackState == Player.STATE_ENDED &&
@@ -249,7 +293,42 @@ class PlaybackService : MediaSessionService() {
                 }
             }
 
+            override fun onPlayerError(
+                error: androidx.media3.common.PlaybackException
+            ) {
+                // Deleted/corrupt/permission-lost song: skip it
+                // instead of stalling the queue in error state.
+                // Cap consecutive skips so an all-broken queue
+                // pauses instead of looping forever.
+                consecutivePlayerErrors++
+                val wasPlaying = player.playWhenReady
+                if (player.hasNextMediaItem() &&
+                    consecutivePlayerErrors <= player.mediaItemCount
+                ) {
+                    // Mark before seeking: the resulting transition
+                    // must re-arm (not cancel) end-of-song sleep.
+                    errorSkipInProgress = true
+                    player.seekToNextMediaItem()
+                    player.prepare()
+                    // Only resume if it was playing: a paused
+                    // restore hitting a deleted file must not
+                    // suddenly start audible playback.
+                    if (wasPlaying) player.play() else player.pause()
+                } else {
+                    player.pause()
+                }
+                HibikiWidgets.refreshAll(this@PlaybackService)
+            }
+
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
+                ) {
+                    // Natural advance: previous errors (if any) were
+                    // not consecutive with whatever comes next. An
+                    // error skip arrives as SEEK and does not reset.
+                    consecutivePlayerErrors = 0
+                }
                 onSleepTimerTransition(mediaItem, reason)
                 HibikiTileService.requestUpdate(this@PlaybackService)
                 HibikiWidgets.refreshAll(this@PlaybackService)
@@ -261,7 +340,9 @@ class PlaybackService : MediaSessionService() {
         })
 
         exoPlayer = player
-        mediaSession = MediaSession.Builder(this, player).build()
+        mediaSession = MediaSession.Builder(this, player)
+            .setCallback(sessionCallback)
+            .build()
         registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
         restoreSleepTimer()
         handler.postDelayed(serviceTick, TICK_MS)
@@ -431,6 +512,18 @@ class PlaybackService : MediaSessionService() {
      */
     private fun onSleepTimerTransition(mediaItem: MediaItem?, reason: Int) {
         val prefs = HibikiPrefs(this)
+        if (errorSkipInProgress) {
+            errorSkipInProgress = false
+            // The armed song was broken and got skipped: keep the
+            // timer and re-arm it on the song we landed on, so it
+            // pauses at the end of that one instead of cancelling.
+            if (prefs.sleepAtEndOfSong()) {
+                mediaItem?.mediaId?.toLongOrNull()?.let {
+                    prefs.setSleepEndSongId(it)
+                }
+            }
+            return
+        }
         if (!prefs.sleepAtEndOfSong()) return
         when (reason) {
             // Song finished on its own (or repeat-one looped) before
@@ -450,13 +543,24 @@ class PlaybackService : MediaSessionService() {
                 }
             }
             // A new playlist replaced the armed song: disarm.
-            Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED ->
-                clearSleepEndOfSong()
+            // Widget queue-restore also lands here, but it restores
+            // the same armed song, so keep the timer then.
+            Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED -> {
+                val id = mediaItem?.mediaId?.toLongOrNull()
+                if (id == null || id != prefs.sleepEndSongId()) {
+                    clearSleepEndOfSong()
+                }
+            }
             else -> Unit
         }
     }
 
     private fun showLockScreenVisualizer() {
+        // Screen-off broadcast + playback-start can race; one
+        // launch per few seconds is plenty.
+        val now = System.currentTimeMillis()
+        if (now - lastLockLaunchMs < 3_000L) return
+        lastLockLaunchMs = now
         val intent = Intent(this, LockScreenActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -465,8 +569,11 @@ class PlaybackService : MediaSessionService() {
             )
         }
         val manager = getSystemService(NotificationManager::class.java)
-        val canFullScreen = Build.VERSION.SDK_INT >=
-            Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+        // Before Android 14 the FSI permission is auto-granted;
+        // on 14+ it must be granted by the user (Settings toggle
+        // offers the grant screen). Use FSI in both cases.
+        val canFullScreen = Build.VERSION.SDK_INT <
+            Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
             manager.canUseFullScreenIntent()
         if (!canFullScreen) {
             // Single launch path: direct start only. Works on some
@@ -523,6 +630,82 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    /**
+     * Playback resumption: after process death, a headset /
+     * Bluetooth media-button play (or the system media controls)
+     * reaches a fresh service with an empty queue. Returning the
+     * persisted queue here lets Media3 prepare it and start
+     * playback at the saved song/position instead of doing
+     * nothing. Shuffle/repeat are re-applied to the player first.
+     */
+    private val sessionCallback = object : MediaSession.Callback {
+        override fun onPlaybackResumption(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            val player = mediaSession.player
+            if (player.mediaItemCount > 0) {
+                // Queue already live: resume it as-is.
+                val items = (0 until player.mediaItemCount).map {
+                    player.getMediaItemAt(it)
+                }
+                return Futures.immediateFuture(
+                    MediaSession.MediaItemsWithStartPosition(
+                        items,
+                        player.currentMediaItemIndex
+                            .coerceIn(0, items.lastIndex),
+                        player.currentPosition.coerceAtLeast(0L)
+                    )
+                )
+            }
+            val persisted = HibikiPrefs(this@PlaybackService)
+                .loadPersistedQueue()
+            if (persisted == null || persisted.items.isEmpty()) {
+                return Futures.immediateFailedFuture(
+                    UnsupportedOperationException(
+                        "No persisted queue to resume"
+                    )
+                )
+            }
+            val items = persisted.items.map { item ->
+                MediaItem.Builder()
+                    .setMediaId(item.mediaId)
+                    .setUri(android.net.Uri.parse(item.uri))
+                    .setMediaMetadata(
+                        MediaMetadata.Builder()
+                            .setTitle(item.title)
+                            .setArtist(item.artist)
+                            .setAlbumTitle(item.album)
+                            .setDurationMs(
+                                item.durationMs.takeIf { it > 0L }
+                            )
+                            .setArtworkUri(
+                                item.artworkUri
+                                    ?.takeUnless {
+                                        it.endsWith("/albumart/0")
+                                    }
+                                    ?.let { android.net.Uri.parse(it) }
+                            )
+                            .build()
+                    )
+                    .build()
+            }
+            val index = persisted.currentIndex
+                .coerceIn(0, items.lastIndex)
+            val duration = persisted.items[index].durationMs
+            val position = if (duration > 0L &&
+                persisted.positionMs >= duration - 1000L
+            ) 0L else persisted.positionMs.coerceAtLeast(0L)
+            player.shuffleModeEnabled = persisted.shuffleEnabled
+            player.repeatMode = persisted.repeatMode
+            return Futures.immediateFuture(
+                MediaSession.MediaItemsWithStartPosition(
+                    items, index, position
+                )
+            )
+        }
+    }
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
         mediaSession
 
@@ -531,7 +714,12 @@ class PlaybackService : MediaSessionService() {
         // save the exact resume point first.
         persistQueueState(itemsMayHaveChanged = false)
         val player = mediaSession?.player
-        if (player == null || !player.playWhenReady || player.mediaItemCount == 0) {
+        // Keep the session (and its QS / notification controls)
+        // alive while a queue exists, even paused: stopping here
+        // left a stale QS tile whose play button did nothing
+        // after the app was closed / backgrounded. Only stop
+        // when there is nothing to resume.
+        if (player == null || player.mediaItemCount == 0) {
             stopSelf()
         }
     }

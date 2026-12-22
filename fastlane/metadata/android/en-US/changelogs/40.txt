@@ -1,0 +1,1 @@
+Final audit: SD-eject pruning protection, paused-restore error fix, QS tile API guard.

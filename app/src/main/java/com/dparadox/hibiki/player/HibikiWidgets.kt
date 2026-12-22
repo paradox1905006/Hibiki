@@ -16,7 +16,9 @@ import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
+import android.util.Size
 import android.os.Looper
 import android.view.View
 import android.widget.RemoteViews
@@ -596,9 +598,12 @@ abstract class HibikiWidgetProvider internal constructor(
                         artist.isNullOrBlank() -> title
                         else -> "$title - $artist"
                     },
+                    // No album-art URI (folder/playlist song):
+                    // thumbnail of the audio URI finds the
+                    // embedded cover (see loadArtwork).
                     artworkUri = sanitizeArtworkUri(
                         item.mediaMetadata.artworkUri
-                    )
+                    ) ?: item.localConfiguration?.uri
                 )
             )
             index = try {
@@ -618,7 +623,8 @@ abstract class HibikiWidgetProvider internal constructor(
                 songId in HibikiPrefs(context).favorites(),
             positionMs = c.currentPosition.coerceAtLeast(0L),
             durationMs = c.duration.takeIf { it > 0 } ?: 0L,
-            artworkUri = sanitizeArtworkUri(c.mediaMetadata.artworkUri),
+            artworkUri = sanitizeArtworkUri(c.mediaMetadata.artworkUri)
+                ?: c.currentMediaItem?.localConfiguration?.uri,
             upcoming = upcoming
         )
     }
@@ -657,6 +663,7 @@ abstract class HibikiWidgetProvider internal constructor(
                         "${item.title} - ${item.artist}"
                     },
                     artworkUri = sanitizeArtworkUri(item.artworkUri)
+                        ?: Uri.parse(item.uri)
                 )
             )
             offset++
@@ -672,7 +679,8 @@ abstract class HibikiWidgetProvider internal constructor(
                 persisted, persisted.currentIndex
             ),
             durationMs = current.durationMs,
-            artworkUri = sanitizeArtworkUri(current.artworkUri),
+            artworkUri = sanitizeArtworkUri(current.artworkUri)
+                ?: Uri.parse(current.uri),
             upcoming = upcoming
         )
     }
@@ -972,6 +980,20 @@ abstract class HibikiWidgetProvider internal constructor(
      * thumbnails pass ~96, the main artwork ~256.
      */
     private fun loadArtwork(context: Context, uri: Uri, maxPx: Int): Bitmap? {
+        // Embedded cover first: for folder / playlist songs the
+        // artwork URI is the audio URI itself, and loadThumbnail
+        // extracts its embedded picture (stream-decoding the audio
+        // file never would). Album-art URIs thumbnail fine too.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                return context.contentResolver.loadThumbnail(
+                    uri, Size(maxPx, maxPx), null
+                )
+            } catch (e: Exception) {
+                // No thumbnail (no embedded cover / provider does
+                // not support it): fall through to stream decode.
+            }
+        }
         return try {
             val bounds = BitmapFactory.Options().apply {
                 inJustDecodeBounds = true

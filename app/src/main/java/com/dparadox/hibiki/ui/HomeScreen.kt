@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -53,6 +54,8 @@ import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -80,9 +83,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableLongStateOf
 import kotlinx.coroutines.delay
-import androidx.compose.foundation.border
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -120,6 +120,8 @@ fun HomeScreen(
     onPlayNext: (Song) -> Unit = {},
     onAddToQueue: (Song) -> Unit = {},
     onToggleFavorite: (Song) -> Unit = {},
+    isRefreshing: Boolean = false,
+    onRefresh: () -> Unit = {},
     libraryMode: LibraryMode = LibraryMode.ALL,
     modifier: Modifier = Modifier,
     // Hoisted by MainActivity (above navigation) so leaving for Now
@@ -159,6 +161,26 @@ fun HomeScreen(
     }
     fun closeDrawer() {
         scope.launch { drawerState.close() }
+    }
+
+    // A source chip can outlive its source (folder removed, SD
+    // ejected): clear a stale filter instead of trapping the
+    // library empty with the chip row hidden.
+    LaunchedEffect(songs, libraryMode) {
+        val current = sourceFilter
+        if (current != null && songs.isNotEmpty() &&
+            songs.none { it.source == current }
+        ) {
+            sourceFilter = null
+        }
+        if (songs.isNotEmpty()) {
+            if (selectedAlbum != null &&
+                songs.none { it.album == selectedAlbum }
+            ) selectedAlbum = null
+            if (selectedFolderKey != null &&
+                songs.none { it.folderKey == selectedFolderKey }
+            ) selectedFolderKey = null
+        }
     }
 
     val visibleSongs = remember(
@@ -206,8 +228,12 @@ fun HomeScreen(
                 HibikiDrawerContent(
                     listState = drawerListState,
                     songs = songs,
-                    favoritesCount = favorites.size,
-                    recentsCount = recents.size,
+                    // Counts only songs that still exist, so a
+                    // deleted folder drops them back to zero.
+                    favoritesCount = songs.count { it.id in favorites },
+                    recentsCount = recents.count { id ->
+                        songs.any { it.id == id }
+                    },
                     filter = filter,
                     selectedPlaylistId = selectedPlaylistId,
                     selectedAlbum = selectedAlbum,
@@ -289,6 +315,8 @@ fun HomeScreen(
             playerState = playerState,
             onClose = { selectedPlaylistId = null },
             onPlaySongs = onSongClick,
+            isRefreshing = isRefreshing,
+            onRefresh = onRefresh,
             modifier = Modifier
         )
     } else {
@@ -330,10 +358,23 @@ fun HomeScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+            IconButton(onClick = onRefresh, enabled = !isRefreshing) {
+                Icon(
+                    Icons.Filled.Refresh,
+                    contentDescription = "Refresh library"
+                )
+            }
         }
+    // Pull down on the library (or tap the refresh button above)
+    // to rescan: deleted folders/files disappear, new songs appear.
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        modifier = Modifier.weight(1f).fillMaxWidth()
+    ) {
     LazyColumn(
         state = listState,
-        modifier = Modifier.weight(1f).fillMaxWidth(),
+        modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 110.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
@@ -589,6 +630,10 @@ fun HomeScreen(
                     Spacer(Modifier.height(14.dp))
                     Text(
                         text = when {
+                            songs.isEmpty() && libraryMode == LibraryMode.FOLDERS ->
+                                "No songs in the selected folders. Add a folder " +
+                                    "in Settings or the side menu, or turn off " +
+                                    "selected folders only."
                             songs.isEmpty() -> "No songs found on this device yet."
                             query.isNotBlank() -> "Nothing matches \"$query\"."
                             selectedAlbum != null -> "No songs from this album in the current library source."
@@ -628,6 +673,7 @@ fun HomeScreen(
     }
     }
     }
+    }
 }
 
 @Composable
@@ -642,9 +688,11 @@ private fun HeroCard(
     // Kawaii time-of-day greeting: a few cute variants per slot,
     // picked stably for the day so it doesn't flicker between
     // recompositions, but changes from day to day.
-    val greeting = remember { kawaiiGreeting() }
     // Rotating cute greeting: a new line every minute (30 per character).
     var minuteTick by remember { mutableLongStateOf(System.currentTimeMillis() / 60_000L) }
+    // Time-of-day greeting refreshes when the hour slot changes,
+    // not only when HomeScreen is recreated.
+    val greeting = remember(minuteTick / 60L) { kawaiiGreeting() }
     LaunchedEffect(Unit) {
         while (true) {
             val now = System.currentTimeMillis()
@@ -668,7 +716,7 @@ private fun HeroCard(
         colors = CardDefaults.cardColors(
             containerColor = glassCardColor(MaterialTheme.colorScheme.primaryContainer)
         ),
-        modifier = Modifier.fillMaxWidth().height(196.dp).liquidGlass(RoundedCornerShape(28.dp))
+        modifier = Modifier.fillMaxWidth().heightIn(min = 196.dp).liquidGlass(RoundedCornerShape(28.dp))
     ) {
         Box(
             modifier = Modifier.fillMaxSize().background(
@@ -971,6 +1019,7 @@ private fun SongRow(
 }
 
 /** Playlist songs: play all / tap to play, rename, delete, remove songs. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PlaylistDetail(
     listState: LazyListState,
@@ -978,6 +1027,8 @@ private fun PlaylistDetail(
     playerState: PlayerUiState,
     onClose: () -> Unit,
     onPlaySongs: (List<Song>, Int) -> Unit,
+    isRefreshing: Boolean = false,
+    onRefresh: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -1034,9 +1085,14 @@ private fun PlaylistDetail(
         )
     }
 
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        modifier = modifier.fillMaxSize()
+    ) {
     LazyColumn(
         state = listState,
-        modifier = modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             start = 16.dp, end = 16.dp, top = 12.dp, bottom = 110.dp
         ),
@@ -1160,6 +1216,7 @@ private fun PlaylistDetail(
                 }
             }
         }
+    }
     }
 }
 

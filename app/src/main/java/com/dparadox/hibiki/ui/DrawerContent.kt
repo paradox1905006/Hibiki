@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import com.dparadox.hibiki.data.LibraryMode
 import com.dparadox.hibiki.data.LibrarySettingsStore
+import com.dparadox.hibiki.data.libraryFolderDisplayPath
 import com.dparadox.hibiki.data.Playlist
 import com.dparadox.hibiki.data.PlaylistStore
 import com.dparadox.hibiki.data.Song
@@ -644,7 +645,7 @@ fun HibikiDrawerContent(
         }
         item(key = "sourceFolders") {
             NavigationDrawerItem(
-                label = { Text("Folders") },
+                label = { Text("Selected folders only") },
                 icon = { Icon(Icons.Filled.Folder, contentDescription = null) },
                 badge = {
                     if (library.folderUris.isNotEmpty()) {
@@ -682,13 +683,21 @@ fun HibikiDrawerContent(
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(Modifier.width(10.dp))
-                Text(
-                    text = name,
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = name,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = libraryFolderDisplayPath(uriString),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 IconButton(onClick = {
                     try {
                         context.contentResolver.releasePersistableUriPermission(
@@ -725,6 +734,35 @@ fun HibikiDrawerContent(
                 )
                 Spacer(Modifier.width(6.dp))
                 Text("Add folder")
+            }
+            if (library.folderUris.isNotEmpty()) {
+                TextButton(
+                    onClick = {
+                        library.folderUris.forEach { uriString ->
+                            try {
+                                context.contentResolver
+                                    .releasePersistableUriPermission(
+                                        Uri.parse(uriString),
+                                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    )
+                            } catch (e: Exception) { /* not persisted */ }
+                        }
+                        LibrarySettingsStore.update(
+                            context,
+                            library.copy(
+                                mode = LibraryMode.ALL,
+                                folderUris = emptyList()
+                            )
+                        )
+                        Toast.makeText(
+                            context, "Folder selection cleared",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                ) {
+                    Text("Clear folder selection")
+                }
             }
             Spacer(Modifier.height(8.dp))
             Text(

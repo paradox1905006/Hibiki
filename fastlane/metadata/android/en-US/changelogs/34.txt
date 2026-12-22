@@ -1,0 +1,1 @@
+Lock screen lyrics button with synced highlighting, YouTube Music style current-line highlight in player and lock screen, tap a line to seek.

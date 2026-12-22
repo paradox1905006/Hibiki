@@ -30,7 +30,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import kotlin.math.sin
 
 /**
  * Floating bottom-wave visualizer drawn over other apps
@@ -155,7 +154,7 @@ object FloatingVisualizer {
     private fun show(context: Context) {
         val settings = VisualizerSettingsStore.settings.value
         val density = context.resources.displayMetrics.density
-        val heightPx = (72f * settings.sizeScale * density).toInt()
+        val heightPx = (88f * settings.sizeScale * density).toInt()
             .coerceAtLeast((36f * density).toInt())
         val existing = view
         if (existing != null) {
@@ -260,11 +259,14 @@ private class FloatingWaveView(context: Context) : View(context) {
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         attached = true
+        // Visible surface: FFT analysis may run for this overlay.
+        VisualizerBus.acquireSurface()
         post(frameRunnable)
     }
 
     override fun onDetachedFromWindow() {
         attached = false
+        VisualizerBus.releaseSurface()
         removeCallbacks(frameRunnable)
         super.onDetachedFromWindow()
     }
@@ -274,9 +276,12 @@ private class FloatingWaveView(context: Context) : View(context) {
         val settings = VisualizerSettingsStore.settings.value
         val target = VisualizerBus.levels.value
         // Local smoothing; speed setting scales how fast bars chase FFT.
-        val chase = (0.35f * settings.speed).coerceIn(0.05f, 0.9f)
+        // Speed already applied in FFT smoothing; do not double-apply.
+        // Fast attack / slower release: a flat chase factor damped
+        // beat kicks on the overlay even though in-app bars jumped.
         for (i in displayed.indices) {
             val t = if (i < target.size) target[i] else 0f
+            val chase = if (t > displayed[i]) 0.85f else 0.35f
             displayed[i] += (t - displayed[i]) * chase
         }
         // Waifu Theme UI: fixed character theme color, no RGB
@@ -300,9 +305,8 @@ private class FloatingWaveView(context: Context) : View(context) {
         val barWidth = (width - gap * (bars + 1)) / bars
         val minH = 4f
         for (i in 0 until bars) {
-            val envelope = 0.55f + 0.45f *
-                sin(Math.PI * (i + 0.5) / bars).toFloat()
-            val level = (displayed[i] * envelope).coerceIn(0f, 1f)
+            // No centre envelope: treble corners jump freely.
+            val level = displayed[i].coerceIn(0f, 1f)
             val x = gap + i * (barWidth + gap)
             when (settings.style) {
                 VisualizerStyle.BEAM -> {
@@ -318,7 +322,7 @@ private class FloatingWaveView(context: Context) : View(context) {
                     val boxH = (barWidth * 0.92f).coerceAtLeast(5f)
                     val rows = ((height + boxGap) / (boxH + boxGap))
                         .toInt().coerceAtLeast(1)
-                    val filled = (level * rows).toInt()
+                    val filled = (level * rows + 0.5f).toInt()
                         .coerceIn(if (level > 0.02f) 1 else 0, rows)
                     if (filled == 0) {
                         paint.color = baseColor

@@ -1,0 +1,1 @@
+Library folders: choose which folders show songs, selected-folders-only toggle, full folder paths, clear selection. Selection persists and refresh respects it.

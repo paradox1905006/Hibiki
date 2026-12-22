@@ -55,10 +55,10 @@ private data class TermsSection(
 private val TERMS_SECTIONS: List<TermsSection> = listOf(
     TermsSection(
         Icons.Filled.CloudOff,
-        "Fully offline, always",
-        "Hibiki has no internet permission at all. It cannot connect " +
-            "to any server, show ads, or send anything anywhere. " +
-            "No account, no sign-up, no tracking."
+        "Offline first, always",
+        "Your music plays fully offline. Hibiki connects to the " +
+            "internet only when you ask it to fetch lyrics for a " +
+            "song. No ads, no account, no sign-up, no tracking."
     ),
     TermsSection(
         Icons.Filled.Lock,

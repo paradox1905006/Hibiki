@@ -1,5 +1,7 @@
 package com.dparadox.hibiki.player
 
+import android.content.Context
+import android.media.AudioManager
 import androidx.media3.common.C
 import com.dparadox.hibiki.data.VisualizerSettingsStore
 import androidx.media3.common.audio.AudioProcessor
@@ -26,6 +28,28 @@ object VisualizerBus {
     private val _levels = MutableStateFlow(FloatArray(BAR_COUNT))
     val levels: StateFlow<FloatArray> = _levels
 
+    /**
+     * Visible surfaces currently consuming levels (in-app wave
+     * while its activity is started, lock-screen wave, floating
+     * overlay while attached). The FFT tap only analyses while at
+     * least one surface is visible; music playing with the screen
+     * off / app backgrounded / no overlay must not burn CPU on a
+     * wave nobody can see. The Settings preview is synthetic and
+     * never registers.
+     */
+    private val surfaceCount =
+        java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun acquireSurface() {
+        surfaceCount.incrementAndGet()
+    }
+
+    fun releaseSurface() {
+        surfaceCount.updateAndGet { (it - 1).coerceAtLeast(0) }
+    }
+
+    fun hasSurface(): Boolean = surfaceCount.get() > 0
+
     fun publish(values: FloatArray) {
         _levels.value = values
     }
@@ -42,7 +66,34 @@ object VisualizerBus {
  * [VisualizerBus]. Audio is forwarded unchanged.
  */
 @UnstableApi
-class FftAudioProcessor : BaseAudioProcessor() {
+class FftAudioProcessor(context: Context) : BaseAudioProcessor() {
+
+    // PCM is tapped before AudioTrack/system volume is applied, so
+    // bar height must be scaled by the actual output volume or the
+    // wave looks identical at whisper and full volume. STREAM_MUSIC
+    // also reflects Bluetooth absolute volume on most devices.
+    private val audioManager =
+        context.applicationContext.getSystemService(Context.AUDIO_SERVICE)
+            as? AudioManager
+    private var volumeScale = 1f
+    private var lastVolumeCheckMs = 0L
+
+    private fun currentVolumeScale(now: Long): Float {
+        if (now - lastVolumeCheckMs >= 250L) {
+            lastVolumeCheckMs = now
+            val am = audioManager
+            if (am != null) {
+                val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                val vol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                val frac = if (maxVol > 0) vol.toFloat() / maxVol else 1f
+                // Keep a healthy floor so bars stay clearly
+                // visible at low/mid volume instead of shrinking
+                // to a barely-seen ripple; mute still gives 0.
+                volumeScale = if (vol <= 0) 0f else 0.45f + 0.55f * frac.coerceIn(0f, 1f)
+            }
+        }
+        return volumeScale
+    }
 
     private var sampleRate = 44100
     private var channelCount = 2
@@ -89,8 +140,22 @@ class FftAudioProcessor : BaseAudioProcessor() {
     }
 
     private fun analyse(buffer: ByteBuffer) {
+        // Master off, or no visible surface (screen off, app
+        // backgrounded, no floating overlay, no lock wave): skip
+        // the DFT entirely instead of burning CPU on the playback
+        // thread for a wave nobody can see.
+        if (!com.dparadox.hibiki.data.VisualizerSettingsStore
+                .settings.value.enabled ||
+            !VisualizerBus.hasSurface()
+        ) {
+            if (smoothed.any { it != 0f }) {
+                smoothed.fill(0f)
+                VisualizerBus.clear()
+            }
+            return
+        }
         val now = System.currentTimeMillis()
-        if (now - lastPublishMs < 45) return // ~22 fps, slow and smooth
+        if (now - lastPublishMs < 33) return // ~30 fps, beat jumps stay snappy
         lastPublishMs = now
 
         val frameSize = 1024
@@ -121,12 +186,21 @@ class FftAudioProcessor : BaseAudioProcessor() {
 
         val bars = VisualizerBus.BAR_COUNT
         val result = FloatArray(bars)
-        // Log-spaced frequency bands from ~40 Hz to ~12 kHz.
+        // Symmetric frequency mapping: bass in the centre, moving
+        // outward through mids/vocals to treble at both corners,
+        // mirrored left/right. The old left=bass -> right=treble
+        // layout meant only the left side ever jumped, because
+        // music energy lives in the bass. Now a bass hit kicks the
+        // centre, vocals move the middle ring, and pitch/treble
+        // sparkles at both edges - both sides always move.
+        val half = bars / 2
         val minFreq = 40.0
         val maxFreq = min(12000.0, sampleRate / 2.0)
-        for (bar in 0 until bars) {
-            val f0 = minFreq * Math.pow(maxFreq / minFreq, bar.toDouble() / bars)
-            val f1 = minFreq * Math.pow(maxFreq / minFreq, (bar + 1).toDouble() / bars)
+        val bandLevels = FloatArray(half)
+        for (band in 0 until half) {
+            // band 0 = bass centre, band half-1 = treble corners.
+            val f0 = minFreq * Math.pow(maxFreq / minFreq, band.toDouble() / half)
+            val f1 = minFreq * Math.pow(maxFreq / minFreq, (band + 1).toDouble() / half)
             val freq = sqrt(f0 * f1)
             // Goertzel recurrence: same magnitude as a DFT bin, but no
             // per-sample trig, so the audio thread stays light.
@@ -140,17 +214,46 @@ class FftAudioProcessor : BaseAudioProcessor() {
                 s1 = s0
             }
             val power = s1 * s1 + s2 * s2 - coeff * s1 * s2
-            val magnitude = sqrt(max(0.0, power)) / frames
-            // Soft log scaling so quiet parts still move a little.
-            val level = (ln(1.0 + magnitude * 220.0) / ln(221.0)).toFloat()
-            result[bar] = level.coerceIn(0f, 1f)
+            var magnitude = sqrt(max(0.0, power)) / frames
+            // Spectral tilt compensation: raw treble magnitude is
+            // far below bass in real music, so without this boost
+            // the corners would barely move. Weight grows with
+            // frequency, capped so hiss does not pin the corners.
+            val tilt = min(6.0, Math.pow(freq / 120.0, 0.45))
+            magnitude *= tilt
+            // Strong log scaling + gamma lift: typical music
+            // magnitudes (~0.03-0.15 after tilt) must land in the
+            // upper half of the bar height so beats visibly jump
+            // instead of a small ripple near the bottom. The old
+            // 220x curve put normal beats around 0.3 of full
+            // height before volume scaling shrank them further.
+            val logged = ln(1.0 + magnitude * 900.0) / ln(901.0)
+            val level = Math.pow(logged.coerceIn(0.0, 1.0), 0.62).toFloat()
+            bandLevels[band] = level.coerceIn(0f, 1f)
+        }
+        // Mirror the half-spectrum around the centre. Slight
+        // neighbour blending keeps it a smooth wave, not steps.
+        val volScale = currentVolumeScale(now)
+        for (i in 0 until bars) {
+            val distFromCentre = kotlin.math.abs(i - (bars - 1) / 2.0)
+            // dist 0.5 (centre pair) -> bass, max dist -> treble.
+            // Map centre pair near bass and corners to treble with
+            // fractional positions so neighbour blending is real
+            // (previously always exact integers, blend was dead).
+            val bandPos =
+                distFromCentre / (half - 0.5) * (half - 1)
+            val lo = bandPos.toInt().coerceIn(0, half - 1)
+            val hi = min(half - 1, lo + 1)
+            val frac = (bandPos - lo).toFloat().coerceIn(0f, 1f)
+            val blended = bandLevels[lo] * (1f - frac) + bandLevels[hi] * frac
+            result[i] = (blended * volScale).coerceIn(0f, 1f)
         }
 
         // Slow attack/release smoothing: calm wave, not jittery.
         // User speed setting scales both rates (bounce speed).
         val speed = VisualizerSettingsStore.settings.value.speed
-        val attack = (0.55f * speed).coerceIn(0.05f, 0.95f)
-        val release = (0.18f * speed).coerceIn(0.02f, 0.8f)
+        val attack = (0.92f * speed).coerceIn(0.05f, 0.99f)
+        val release = (0.24f * speed).coerceIn(0.02f, 0.85f)
         for (i in result.indices) {
             val target = result[i]
             smoothed[i] = if (target > smoothed[i]) {

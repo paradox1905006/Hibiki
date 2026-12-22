@@ -1,5 +1,109 @@
 # Changelog
 
+## 0.5.20
+- Final pre-build audit: QS tile contentDescription guarded for API 26-28
+- SD card ejected no longer prunes SD playlist/favorite/recent entries; mounted-but-empty SD still prunes stale entries
+- Player error skip only resumes playback if it was playing (paused restore stays paused)
+
+## 0.5.19
+- Deep audit fixes: master visualizer switch gates lock screen, bars clear/settle on pause and mute, speed affects preview/RGB, floating no double speed, BOX reaches full height, real neighbour blending
+- QS tile restores persisted queue after process death; controller reconnect races fixed
+- Refresh: playlist stale pruning in every mode, favorites protected from empty scans, pull-refresh coalesced with running scan, stale album/folder selection cleared, terms gate
+
+
+## 0.5.18
+- Visualizer is now symmetric: bass in the centre, mids/vocals moving outward, treble at both corners, mirrored left/right (previously bass-to-treble left-to-right, so only one side jumped).
+- Spectral tilt compensation so treble corners actually move; faster attack so bars kick with the rhythm.
+- Bar height scales with output volume (including Bluetooth absolute volume on most devices).
+- Removed the centre envelope that suppressed edge bars on in-app, lock-screen and floating visualizers; settings preview is symmetric too.
+
+## 0.5.17
+
+- Library refresh on re-enter no longer clears the list or breaks
+  playback: the old list stays visible during the scan and missing
+  songs are removed only after it finishes. Duplicate auto-refresh
+  triggers no longer stack overlapping scans, and favorites /
+  playlist pruning is deferred while playing and moved off the
+  main thread.
+- Selected-folders mode with no folder chosen now falls back to
+  All instead of showing 0 songs.
+- QS / notification play keeps working after closing or
+  backgrounding the app: the session stays alive while a queue
+  exists, and a recreated service restores the persisted queue
+  paused so play resumes the same song.
+
+## 0.5.16
+
+- Lock screen visualizer reliability: full-screen intent is now
+  used on Android 13 and below too, and on Android 14+ the lock
+  toggle offers the system grant screen instead of failing
+  silently. Lock content respects system bar insets.
+- Popup menu no-blur fallback (Android 11 / blur disabled) is
+  more opaque with a stronger dim.
+- Widget song titles can shrink further (6sp floor) so long
+  names stay visible; hero greeting card can grow instead of
+  clipping; lyrics sheet height adapts to short screens.
+- Re-importing an EQ preset no longer overwrites the earlier
+  imported copy; it gets a unique "(imported 2)" name.
+
+## 0.5.15
+
+- Re-audit fixes: lock screen plain lyrics can now fetch synced
+  lyrics; fetched-but-unsaved lyrics survive toggling and warn on
+  the lock screen; lock loading no longer sticks; lock layout
+  shrinks on short/landscape screens so controls do not clip.
+- Lyrics hardening: corrupt embedded tags can no longer crash
+  loading, UTF-16/BOM .lrc files decode correctly, local lyrics
+  are cached, and cancelled fetches no longer save afterwards.
+- Synced lyrics auto-scroll pauses while you scroll manually and
+  first/last lines can reach the highlight position.
+- Playlist detail now supports pull-to-refresh; release builds
+  warn loudly when signing falls back to the debug key.
+
+## 0.5.14
+
+- Lock screen lyrics: a Lyrics button on the lock screen shows
+  synced lyrics without unlocking (local .lrc / saved / embedded,
+  with online fetch when none exist); the toggle is remembered.
+- YouTube Music style highlighting in player and lock screen:
+  the current line is large, bold and bright, sung lines fade
+  back, upcoming lines stay grey, with smooth auto-scroll.
+  Tapping a synced line seeks to it.
+
+## 0.5.13
+
+- Deep-audit fixes: folder/mode change during a library scan is no
+  longer dropped (and can no longer wipe favorites/recents);
+  songs in a chosen folder no longer duplicate in All mode;
+  stale source filter clears itself; removing a folder no longer
+  deletes its playlist entries; audio permission is rechecked on
+  resume; lyrics.ovh fallback now actually runs when LRCLIB
+  search fails, and dash-suffix titles (Nightcore/Remix) search
+  correctly; imported EQ "NaN" values can no longer poison the
+  DSP, import no longer silently overwrites your presets, export
+  no longer reports false success; a deleted/corrupt song is
+  skipped instead of stalling the queue; end-of-song sleep
+  survives widget queue-restore; scrub state resets on track
+  change; visualizer analysis stops when disabled; duplicate
+  refresh button removed; stale offline/terms text corrected.
+
+## 0.5.12
+
+- Library folders: pick exactly which folders Hibiki shows songs
+  from. Settings and the side menu list each chosen folder with
+  its full path, a "Selected folders only" toggle switches between
+  all songs and only the chosen folders, and "Clear selection"
+  removes every chosen folder. Selection persists across restarts
+  and refresh (pull-to-refresh, button, resume) respects it.
+
+## 0.5.11
+
+- Library refresh: pull down on the library or tap the refresh
+  button to rescan. Songs from deleted folders/files are removed
+  (stale MediaStore rows are filtered out), favorites/recent
+  counts and playlist entries for missing files are cleaned up,
+  and the library also rescans automatically when Hibiki resumes.
+
 ## 0.5.10
 
 - Lyrics online fetch fixed: stronger title cleaning (Artist - Title, Official Video suffixes), extra LRCLIB search variants, relaxed matching, lyrics.ovh fallback source.

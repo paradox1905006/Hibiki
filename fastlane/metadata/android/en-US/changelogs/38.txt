@@ -1,0 +1,1 @@
+Symmetric visualizer: bass centre, mids outward, treble corners, both sides move with the rhythm. Height scales with volume.

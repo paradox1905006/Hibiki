@@ -1,0 +1,1 @@
+Library refresh keeps songs and playback during the scan, missing songs are removed afterwards. Selected-folders with no folder no longer shows 0 songs. QS/notification play keeps working after closing the app.

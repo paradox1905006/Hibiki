@@ -10,6 +10,25 @@ import org.json.JSONObject
 /** Where the library list comes from (Settings > Library). */
 enum class LibraryMode { ALL, INTERNAL, SD_CARD, FOLDERS }
 
+/**
+ * Human-readable path for a persisted SAF tree URI, e.g.
+ * "Internal / Music/Anime" or "SD card / Music". SAF document ids
+ * look like "primary:Music/Anime" (internal) or "<volume>:Music".
+ */
+fun libraryFolderDisplayPath(uriString: String): String {
+    val decoded = try { Uri.decode(uriString) } catch (e: Exception) { uriString }
+    val docId = decoded.substringAfter("/tree/", decoded)
+        .substringBefore("/document/")
+    val volume = docId.substringBefore(':', "")
+    val path = docId.substringAfter(':', docId).trim('/')
+    val storage = if (volume == "primary" || volume.isBlank()) {
+        Song.SOURCE_INTERNAL
+    } else {
+        Song.SOURCE_SD
+    }
+    return if (path.isBlank()) storage else "$storage / $path"
+}
+
 data class LibrarySettings(
     val mode: LibraryMode = LibraryMode.ALL,
     /** Persisted SAF tree URIs chosen by the user. */
@@ -27,17 +46,36 @@ object LibrarySettingsStore {
         synchronized(this) {
             if (loaded) return
             val prefs = HibikiPrefs(context.applicationContext)
-            _settings.value = LibrarySettings(prefs.libraryMode(), prefs.libraryFolders())
+            val stored = LibrarySettings(prefs.libraryMode(), prefs.libraryFolders())
+            // Invalid persisted state (selected-folders mode with no
+            // folder chosen, e.g. after clearing the selection or an
+            // older build) must not scan to an empty library on
+            // re-enter: fall back to All and repair the stored mode.
+            val normalized = if (stored.mode == LibraryMode.FOLDERS &&
+                stored.folderUris.isEmpty()
+            ) {
+                stored.copy(mode = LibraryMode.ALL)
+            } else stored
+            if (normalized != stored) prefs.setLibraryMode(normalized.mode)
+            _settings.value = normalized
             loaded = true
         }
     }
 
     fun update(context: Context, settings: LibrarySettings) {
         init(context)
-        _settings.value = settings
+        // Same guard as init(): FOLDERS with no folders is not a
+        // usable selection, so it resolves to All instead of an
+        // empty library. Adding a folder later re-enables FOLDERS.
+        val normalized = if (settings.mode == LibraryMode.FOLDERS &&
+            settings.folderUris.isEmpty()
+        ) {
+            settings.copy(mode = LibraryMode.ALL)
+        } else settings
+        _settings.value = normalized
         val prefs = HibikiPrefs(context.applicationContext)
-        prefs.setLibraryMode(settings.mode)
-        prefs.setLibraryFolders(settings.folderUris)
+        prefs.setLibraryMode(normalized.mode)
+        prefs.setLibraryFolders(normalized.folderUris)
     }
 }
 
@@ -135,6 +173,43 @@ object PlaylistStore {
         }
         if (added) save(updated)
         return added
+    }
+
+    /**
+     * Remove playlist entries whose file no longer exists (deleted
+     * folder/file). Entries still in the refreshed library are kept
+     * without touching storage; the rest are probed by opening the
+     * URI, so a song from an unselected folder is not removed just
+     * for being outside the current library source. Call off the
+     * main thread. Returns how many entries were removed.
+     */
+    fun pruneMissing(context: Context, validUris: Set<String>, sdAvailable: Boolean = true): Int {
+        var removed = 0
+        val updated = _playlists.value.map { playlist ->
+            val kept = playlist.entries.filter { entry ->
+                // SD card ejected/unmounted is not proof of deletion:
+                // keep SD entries until a scan sees SD songs again.
+                val exists = entry.uri in validUris ||
+                    (entry.source == Song.SOURCE_SD && !sdAvailable) || try {
+                    context.contentResolver
+                        .openAssetFileDescriptor(Uri.parse(entry.uri), "r")
+                        ?.use { true } ?: false
+                } catch (e: SecurityException) {
+                    // Grant released (folder removed) is not proof
+                    // the file is gone: keep the entry so re-adding
+                    // the folder restores the playlist.
+                    true
+                } catch (e: Exception) {
+                    false
+                }
+                if (!exists) removed++
+                exists
+            }
+            if (kept.size == playlist.entries.size) playlist
+            else playlist.copy(entries = kept)
+        }
+        if (removed > 0) save(updated)
+        return removed
     }
 
     fun removeEntry(playlistId: Long, uri: String) {

@@ -61,7 +61,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.NavigationBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -95,7 +94,9 @@ import com.dparadox.hibiki.data.LibrarySettingsStore
 import com.dparadox.hibiki.data.PlaylistStore
 import com.dparadox.hibiki.data.ThemeSettingsStore
 import com.dparadox.hibiki.data.VisualizerSettingsStore
+import com.dparadox.hibiki.data.LyricsRepository
 import com.dparadox.hibiki.player.FloatingVisualizer
+import com.dparadox.hibiki.player.HibikiWidgets
 import com.dparadox.hibiki.player.PlayerController
 import com.dparadox.hibiki.ui.AlbumArt
 import com.dparadox.hibiki.ui.EqualizerScreen
@@ -109,15 +110,29 @@ import com.dparadox.hibiki.ui.HIBIKI_TERMS_VERSION
 import com.dparadox.hibiki.ui.SettingsScreen
 import com.dparadox.hibiki.ui.TermsScreen
 import com.dparadox.hibiki.ui.CompanionCharacter
-import com.dparadox.hibiki.ui.CompanionExpression
-import com.dparadox.hibiki.ui.CompanionFace
 import com.dparadox.hibiki.ui.LocalWaifuTheme
 import com.dparadox.hibiki.ui.logoResFor
 import com.dparadox.hibiki.ui.rememberCurrentCompanion
 import com.dparadox.hibiki.ui.liquidGlass
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class HibikiTab { LIBRARY, EQUALIZER }
+
+/**
+ * Process-wide library cache. Closing/re-entering Hibiki while the
+ * process is alive (back-exit, task swipe that keeps the playback
+ * service, activity recreation) must NOT rescan: the cached list
+ * is shown instantly and only manual refresh / a Settings source
+ * change rescans. A real process death clears this, so the next
+ * cold start scans once - there is no list to show otherwise.
+ */
+private object LibraryCache {
+    var songs: List<Song> = emptyList()
+    var settings: com.dparadox.hibiki.data.LibrarySettings? = null
+    var loadedAtMs: Long = 0L
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -216,7 +231,19 @@ private fun HibikiApp(companion: CompanionCharacter) {
     val prefs = remember { HibikiPrefs(context) }
     val controller = remember { PlayerController(context) }
 
-    var songs by remember { mutableStateOf<List<Song>>(emptyList()) }
+    var songs by remember { mutableStateOf(LibraryCache.songs) }
+    var isRefreshingLibrary by remember { mutableStateOf(false) }
+    var pendingLibraryReload by remember { mutableStateOf(false) }
+    var pendingLibraryAnnounce by remember { mutableStateOf(false) }
+    var libraryScanSettings by remember {
+        mutableStateOf<com.dparadox.hibiki.data.LibrarySettings?>(null)
+    }
+    var lastLibraryScanSettings by remember {
+        mutableStateOf(LibraryCache.settings)
+    }
+    var lastLibraryScanAtMs by remember {
+        mutableStateOf(LibraryCache.loadedAtMs)
+    }
     var favorites by remember { mutableStateOf(prefs.favorites()) }
     var recents by remember { mutableStateOf(prefs.recents()) }
     var tab by remember { mutableStateOf(HibikiTab.LIBRARY) }
@@ -265,11 +292,153 @@ private fun HibikiApp(companion: CompanionCharacter) {
     val librarySettings by LibrarySettingsStore.settings.collectAsState()
     var showAddCurrentToPlaylist by remember { mutableStateOf(false) }
 
-    fun reloadLibrary() {
+    /**
+     * Rescan the library from MediaStore / chosen folders and drop
+     * everything pointing at deleted files: stale song rows,
+     * favorites/recents counts and playlist entries. Runs once on
+     * first start, on manual pull-to-refresh / refresh buttons, and
+     * when the user changes library source/folders in Settings.
+     * Never auto-runs on resume/re-enter. [announce] shows the
+     * resulting count (manual only).
+     */
+    fun reloadLibrary(announce: Boolean = false, force: Boolean = false) {
+        if (announce) {
+            // Manual refresh also drops cached local lyrics, so an
+            // externally added/edited/removed .lrc sidecar is seen
+            // on the next lyrics open instead of the stale copy.
+            LyricsRepository.invalidateLocalCache()
+        }
+        if (isRefreshingLibrary) {
+            // Refresh is fine, but duplicate auto-refresh triggers
+            // (start + resume + settings effect firing together)
+            // must not stack scans. Only queue another pass when
+            // the user asked manually or the source actually
+            // changed during the scan. The current list and the
+            // playing queue stay untouched while a scan runs.
+            if (librarySettings != libraryScanSettings) {
+                pendingLibraryReload = true
+                if (announce) pendingLibraryAnnounce = true
+            } else if (announce) {
+                // Same-source scan already running: attach the
+                // announcement to it instead of a second full scan.
+                pendingLibraryAnnounce = true
+            }
+            return
+        }
+        if (!force && !announce && lastLibraryScanAtMs > 0L &&
+            librarySettings == lastLibraryScanSettings &&
+            System.currentTimeMillis() - lastLibraryScanAtMs < 3_000L
+        ) {
+            // Same-source auto-refresh burst on re-enter: the scan
+            // that just finished already removed missing songs.
+            return
+        }
+        // Snapshot: prune decisions must use the settings this load
+        // actually used, not whatever is selected after the await.
+        val settingsSnapshot = librarySettings
+        // Set synchronously, before launching: previously this was
+        // set inside the coroutine, so back-to-back triggers all
+        // passed the guard and ran overlapping scans that kept
+        // replacing the list (and re-pruning) under the user.
+        isRefreshingLibrary = true
+        libraryScanSettings = settingsSnapshot
         scope.launch {
-            songs = MusicRepository.loadSongs(context, librarySettings)
-            favorites = prefs.favorites()
-            recents = prefs.recents()
+            try {
+                val fresh = MusicRepository.loadSongs(
+                    context, settingsSnapshot
+                )
+                // Old list stayed visible for the whole scan; only
+                // now are missing songs removed from it. Playback
+                // and the queue are never touched by a refresh.
+                songs = fresh
+                lastLibraryScanSettings = settingsSnapshot
+                lastLibraryScanAtMs = System.currentTimeMillis()
+                LibraryCache.songs = fresh
+                LibraryCache.settings = settingsSnapshot
+                LibraryCache.loadedAtMs = lastLibraryScanAtMs
+                // Playlist stale entries: probe existence on IO in
+                // every mode (not only ALL / not playing, which
+                // left deleted entries forever). Favorites/recents
+                // ID pruning only after an authoritative ALL scan
+                // that actually found songs, so a temporary empty
+                // scan (SD ejected / provider error) cannot wipe
+                // them.
+                withContext(Dispatchers.IO) {
+                    // SD counts as available if this scan saw SD
+                    // songs OR a removable volume is mounted (so
+                    // internal-only users still get stale pruning,
+                    // while an ejected card protects SD entries).
+                    val sdAvailable = fresh.any {
+                        it.storage == com.dparadox.hibiki.data.Song.SOURCE_SD
+                    } || try {
+                        val sm = context.getSystemService(
+                            android.content.Context.STORAGE_SERVICE
+                        ) as android.os.storage.StorageManager
+                        sm.storageVolumes.any {
+                            it.isRemovable &&
+                                it.state == android.os.Environment.MEDIA_MOUNTED
+                        }
+                    } catch (e: Exception) {
+                        false
+                    }
+                    PlaylistStore.pruneMissing(
+                        context, fresh.map { it.uri.toString() }.toSet(),
+                        sdAvailable = sdAvailable
+                    )
+                    // Favorites/recents may include SD songs: only
+                    // prune when SD is visible in this scan, or a
+                    // temporarily ejected card would wipe them even
+                    // though internal songs keep the scan non-empty.
+                    // (Mounted-but-empty SD still prunes, above.)
+                    if (settingsSnapshot.mode ==
+                        com.dparadox.hibiki.data.LibraryMode.ALL &&
+                        fresh.isNotEmpty() && sdAvailable
+                    ) {
+                        prefs.pruneMissingSongs(fresh.map { it.id }.toSet())
+                    }
+                }
+                favorites = prefs.favorites()
+                recents = prefs.recents()
+                if (announce) {
+                    Toast.makeText(
+                        context,
+                        if (fresh.size == 1) {
+                            "Library refreshed: 1 song"
+                        } else {
+                            "Library refreshed: ${fresh.size} songs"
+                        },
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // A bad MediaStore column/provider must not crash
+                // the app on refresh; keep the previous library.
+                if (announce) {
+                    Toast.makeText(
+                        context, "Library refresh failed",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            } finally {
+                isRefreshingLibrary = false
+                libraryScanSettings = null
+                if (!pendingLibraryReload && pendingLibraryAnnounce) {
+                    pendingLibraryAnnounce = false
+                    Toast.makeText(
+                        context,
+                        "Library refreshed: ${songs.size} songs",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                if (pendingLibraryReload) {
+                    val announceAgain = pendingLibraryAnnounce
+                    pendingLibraryReload = false
+                    pendingLibraryAnnounce = false
+                    reloadLibrary(announce = announceAgain, force = true)
+                }
+            }
         }
     }
 
@@ -286,7 +455,27 @@ private fun HibikiApp(companion: CompanionCharacter) {
         controller.connect()
         if (!termsAccepted) return@LaunchedEffect
         if (hasAudioPermission) {
-            reloadLibrary()
+            // Cold start only: if a previous activity in this
+            // process already loaded the library for the same
+            // source settings, reuse it - no rescan on re-enter.
+            val cached = LibraryCache.settings
+            val sameEffectiveSource = cached != null &&
+                cached.mode == librarySettings.mode &&
+                // ALL also scans chosen folders, so a folder-list
+                // change is effective there too (not only FOLDERS).
+                ((librarySettings.mode !=
+                    com.dparadox.hibiki.data.LibraryMode.FOLDERS &&
+                    librarySettings.mode !=
+                    com.dparadox.hibiki.data.LibraryMode.ALL) ||
+                    cached.folderUris == librarySettings.folderUris)
+            if (LibraryCache.loadedAtMs == 0L || !sameEffectiveSource) {
+                reloadLibrary()
+            } else {
+                // Folder-list edits in Internal/SD-only mode do not
+                // change the scanned list; sync the cache so a
+                // later re-enter does not rescan over them.
+                LibraryCache.settings = librarySettings
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(
                     context, Manifest.permission.POST_NOTIFICATIONS
@@ -304,13 +493,46 @@ private fun HibikiApp(companion: CompanionCharacter) {
             permissionLauncher.launch(wanted.toTypedArray())
         }
     }
+    // Permission granted in system settings while backgrounded:
+    // if the library was never loaded, load it once on return.
+    // Guarded by loadedAtMs, so this can never become an
+    // auto-refresh on ordinary resume/re-enter.
+    LaunchedEffect(hasAudioPermission, termsAccepted) {
+        if (hasAudioPermission && termsAccepted &&
+            LibraryCache.loadedAtMs == 0L
+        ) {
+            reloadLibrary()
+        }
+    }
     DisposableEffect(Unit) {
         onDispose { controller.release() }
     }
 
     val playerState by controller.state.collectAsState()
-    val currentSong = remember(songs, playerState.currentSongId) {
+    val currentSong = remember(
+        songs, playerState.currentSongId, playerState.title,
+        playerState.artist, playerState.album, playerState.currentUri,
+        playerState.durationMs
+    ) {
         songs.firstOrNull { it.id == playerState.currentSongId }
+            // Refresh may have removed the playing song from the
+            // list (deleted folder / source change): keep the
+            // mini-player and controls alive from queue metadata
+            // instead of vanishing mid-playback. If the file is
+            // truly gone, playback itself will error/skip in the
+            // service, which is a separate matter.
+            ?: playerState.currentSongId?.let { id ->
+                val uri = playerState.currentUri ?: return@let null
+                Song(
+                    id = id,
+                    title = playerState.title ?: "Unknown title",
+                    artist = playerState.artist ?: "Unknown artist",
+                    album = playerState.album ?: "",
+                    albumId = 0L,
+                    durationMs = playerState.durationMs,
+                    uri = uri
+                )
+            }
     }
     LaunchedEffect(playerState.currentSongId) {
         recents = prefs.recents()
@@ -337,6 +559,8 @@ private fun HibikiApp(companion: CompanionCharacter) {
         val next = song.id !in favorites
         prefs.setFavorite(song.id, next)
         favorites = prefs.favorites()
+        // Widget heart must not stay stale after an in-app toggle.
+        HibikiWidgets.refreshAll(context)
     }
 
     // Favorites can change outside this screen while Hibiki is in
@@ -348,14 +572,61 @@ private fun HibikiApp(companion: CompanionCharacter) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 favorites = prefs.favorites()
+                // Permission may have been granted/revoked in
+                // system settings while Hibiki was backgrounded.
+                hasAudioPermission =
+                    ContextCompat.checkSelfPermission(
+                        context, audioPermission
+                    ) == PackageManager.PERMISSION_GRANTED
+                // QS / notification controls must keep working
+                // after backgrounding: reconnect if the controller
+                // dropped, restoring the persisted queue paused if
+                // the service lost it.
+                controller.ensureConnected()
+                // NO auto-refresh on resume/re-enter (user request):
+                // backgrounding and coming back must never rescan
+                // the library. Deleted/added songs are picked up
+                // only by manual pull-to-refresh / refresh button
+                // (or a library-source change in Settings).
             }
         }
         lifecycle?.addObserver(observer)
         onDispose { lifecycle?.removeObserver(observer) }
     }
 
+    // Reload only when the user actually changes the library
+    // source/folders in Settings - not on first composition and
+    // never on resume/re-enter.
+    var previousLibrarySettings by remember {
+        mutableStateOf<com.dparadox.hibiki.data.LibrarySettings?>(null)
+    }
     LaunchedEffect(librarySettings) {
-        if (hasAudioPermission) reloadLibrary()
+        val previous = previousLibrarySettings
+        previousLibrarySettings = librarySettings
+        val effectiveChange = previous != null &&
+            (previous.mode != librarySettings.mode ||
+                // ALL includes chosen SAF folders in its scan, so
+                // removing/adding a folder in ALL mode must reload
+                // too (previously only FOLDERS mode did, leaving
+                // removed-folder songs in the list).
+                ((previous.mode ==
+                    com.dparadox.hibiki.data.LibraryMode.FOLDERS ||
+                    previous.mode ==
+                    com.dparadox.hibiki.data.LibraryMode.ALL ||
+                    librarySettings.mode ==
+                    com.dparadox.hibiki.data.LibraryMode.FOLDERS ||
+                    librarySettings.mode ==
+                    com.dparadox.hibiki.data.LibraryMode.ALL) &&
+                    previous.folderUris != librarySettings.folderUris))
+        if (effectiveChange && hasAudioPermission && termsAccepted) {
+            reloadLibrary()
+        } else if (previous != null && !effectiveChange) {
+            // Non-effective edit (e.g. folder list while in
+            // Internal/SD-only mode): keep cache markers in sync,
+            // never rescan.
+            LibraryCache.settings = librarySettings
+            lastLibraryScanSettings = librarySettings
+        }
     }
     if (showAddCurrentToPlaylist && currentSong != null) {
         AddToPlaylistDialog(
@@ -620,6 +891,7 @@ private fun HibikiApp(companion: CompanionCharacter) {
                                 val next = song.id !in favorites
                                 prefs.setFavorite(song.id, next)
                                 favorites = prefs.favorites()
+                                HibikiWidgets.refreshAll(context)
                             }
                         },
                         onTogglePlayPause = { controller.togglePlayPause() },
@@ -698,6 +970,10 @@ private fun HibikiApp(companion: CompanionCharacter) {
                                     toast("Added to queue")
                                 },
                                 onToggleFavorite = { song -> toggleFavorite(song) },
+                                isRefreshing = isRefreshingLibrary,
+                                onRefresh = {
+                                    reloadLibrary(announce = true)
+                                },
                                 libraryMode = librarySettings.mode,
                                 listState = homeListState,
                                 playlistListState = playlistListState,
@@ -718,16 +994,20 @@ private fun HibikiApp(companion: CompanionCharacter) {
                     }
                 }
             }
-            // Bottom visualizer on EVERY screen while playing
-            // (library, equalizer, settings, now playing).
+            // Bottom visualizer on every screen while playing
+            // (library, equalizer, now playing) - but NOT Settings,
+            // which has its own preview; showing the real wave
+            // there too was the double-visualizer bug.
             val visSettings by VisualizerSettingsStore.settings.collectAsState()
-            if (visSettings.enabled && playerState.isPlaying) {
+            if (visSettings.enabled && currentSong != null &&
+                !showSettings
+            ) {
                 BottomWaveVisualizer(
-                    isPlaying = true,
+                    isPlaying = playerState.isPlaying,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height((64f * visSettings.sizeScale).dp)
+                        .height((88f * visSettings.sizeScale).dp)
                 )
             }
         }
@@ -841,7 +1121,7 @@ private fun PermissionScreen(onGrant: () -> Unit) {
         Text(
             text = "Allow access to audio files so Hibiki can build your " +
                 "offline library. Nothing leaves your phone — Hibiki has " +
-                "no internet permission at all.",
+                "internet only for lyrics you ask it to fetch.",
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center

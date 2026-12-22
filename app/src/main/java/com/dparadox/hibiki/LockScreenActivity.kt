@@ -22,12 +22,16 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
@@ -37,7 +41,10 @@ import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Lyrics
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -53,6 +60,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,6 +73,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.dparadox.hibiki.data.CompanionStore
+import com.dparadox.hibiki.data.LyricsRepository
+import com.dparadox.hibiki.data.LyricsResult
+import com.dparadox.hibiki.data.Song
 import com.dparadox.hibiki.data.ThemeMode
 import com.dparadox.hibiki.data.WaifuThemeStore
 import com.dparadox.hibiki.data.ThemeSettingsStore
@@ -76,7 +87,9 @@ import com.dparadox.hibiki.ui.CompanionCharacter
 import com.dparadox.hibiki.ui.rememberCurrentCompanion
 import com.dparadox.hibiki.ui.BottomWaveVisualizer
 import com.dparadox.hibiki.ui.HibikiTheme
+import com.dparadox.hibiki.ui.SyncedLyricsView
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Ambient lock-screen visualizer. Shown over the keyguard while music
@@ -260,6 +273,104 @@ private fun LockScreenContent(
         }
     }
 
+    // Lock-screen lyrics: toggle persisted so it stays how the
+    // user left it. Local lyrics (.lrc sidecar / saved / embedded)
+    // load for the current song; fetch is offered when none exist.
+    var showLyrics by remember {
+        mutableStateOf(prefs.getBoolean("lock_show_lyrics", false))
+    }
+    var lockLyrics by remember { mutableStateOf<LyricsResult?>(null) }
+    var lockLyricsLoading by remember { mutableStateOf(false) }
+    var lockLyricsFetching by remember { mutableStateOf(false) }
+    var lockLyricsError by remember { mutableStateOf<String?>(null) }
+    // Fetched-but-unsaved lyrics kept in memory so toggling the
+    // lyrics view off/on does not lose them to a local reload.
+    var fetchedUnsaved by remember {
+        mutableStateOf<Pair<String, LyricsResult>?>(null)
+    }
+    val lockScope = rememberCoroutineScope()
+    fun currentLockSong(): Song? {
+        val id = state.currentSongId ?: return null
+        val uri = state.currentUri ?: return null
+        return Song(
+            id = id,
+            title = state.title ?: "",
+            artist = state.artist ?: "",
+            album = state.album ?: "",
+            albumId = 0L,
+            durationMs = state.durationMs,
+            uri = uri
+        )
+    }
+    LaunchedEffect(showLyrics, state.currentSongId, state.currentUri) {
+        if (!showLyrics) {
+            lockLyricsLoading = false
+            return@LaunchedEffect
+        }
+        val song = currentLockSong() ?: run {
+            lockLyrics = null
+            lockLyricsLoading = false
+            lockLyricsError = null
+            return@LaunchedEffect
+        }
+        lockLyricsLoading = true
+        lockLyricsError = null
+        val local = LyricsRepository.loadLocal(context, song)
+        // Only apply if the song did not change while loading.
+        if (state.currentSongId == song.id &&
+            state.currentUri == song.uri
+        ) {
+            val kept = fetchedUnsaved
+            // Keep fetched-but-unsaved lyrics (plain too, not only
+            // synced) across a lyrics toggle; only a local synced
+            // result beats a kept plain fetch.
+            lockLyrics = if (kept != null &&
+                kept.first == "${song.id}|${song.uri}" &&
+                !(local != null && local.isSynced &&
+                    !kept.second.isSynced)
+            ) {
+                kept.second
+            } else {
+                local
+            }
+            lockLyricsLoading = false
+        }
+    }
+    fun fetchLockLyrics() {
+        if (lockLyricsFetching) return
+        val song = currentLockSong() ?: return
+        if (song.title.isBlank()) {
+            lockLyricsError = "Song title is not ready yet. Try again."
+            return
+        }
+        lockLyricsFetching = true
+        lockLyricsError = null
+        lockScope.launch {
+            val fetched = LyricsRepository.fetchFromLrclib(context, song)
+            if (state.currentSongId == song.id &&
+                state.currentUri == song.uri
+            ) {
+                fetched
+                    .onSuccess { result ->
+                        lockLyrics = result
+                        if (result.saveFailed) {
+                            fetchedUnsaved =
+                                "${song.id}|${song.uri}" to result
+                            lockLyricsError = "Lyrics fetched, but " +
+                                "they could not be saved on this device."
+                        } else {
+                            fetchedUnsaved = null
+                        }
+                    }
+                    .onFailure {
+                        lockLyricsError = it.message
+                            ?: "Could not fetch lyrics."
+                    }
+            }
+            lockLyricsFetching = false
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -324,10 +435,31 @@ private fun LockScreenContent(
                     )
             )
         }
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.systemBars)
+        ) {
+            // Short / landscape screens: shrink art/lyrics area and
+            // spacers so controls + Lyrics button never clip off.
+            val compact = maxHeight < 720.dp
+            val artSize = when {
+                maxHeight < 560.dp -> 150.dp
+                compact -> 200.dp
+                else -> 260.dp
+            }
+            val lyricsHeight = when {
+                maxHeight < 560.dp -> 170.dp
+                compact -> 230.dp
+                else -> 300.dp
+            }
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 28.dp, vertical = 36.dp),
+                .padding(
+                    horizontal = 28.dp,
+                    vertical = if (compact) 16.dp else 36.dp
+                ),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
@@ -335,20 +467,111 @@ private fun LockScreenContent(
                 style = MaterialTheme.typography.titleMedium,
                 color = Color.White.copy(alpha = 0.75f)
             )
-            Spacer(Modifier.height(36.dp))
+            Spacer(Modifier.height(if (compact) 14.dp else 36.dp))
             // Fixed-size art area, same as the player: hiding the
             // art leaves empty space and controls do not move.
             Box(
-                modifier = Modifier.size(260.dp),
+                modifier = if (showLyrics) {
+                    Modifier.fillMaxWidth().height(lyricsHeight)
+                } else {
+                    Modifier.size(artSize)
+                },
                 contentAlignment = Alignment.Center
             ) {
-                if (showArtCard) {
+                if (showLyrics) {
+                    val lyrics = lockLyrics
+                    when {
+                        lockLyricsLoading -> Text(
+                            text = "Looking for lyrics...",
+                            color = Color.White.copy(alpha = 0.75f),
+                            textAlign = TextAlign.Center
+                        )
+                        lyrics != null -> Column(
+                            modifier = Modifier.fillMaxSize(),
+                            horizontalAlignment =
+                                Alignment.CenterHorizontally
+                        ) {
+                            SyncedLyricsView(
+                                lyrics = lyrics,
+                                positionMs = state.positionMs,
+                                currentColor = Color.White,
+                                otherColor = Color.White,
+                                textAlign = TextAlign.Center,
+                                onLineClick = { controller.seekTo(it) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f)
+                                    .padding(horizontal = 8.dp)
+                            )
+                            if (lockLyricsError != null) {
+                                Text(
+                                    text = lockLyricsError ?: "",
+                                    style = MaterialTheme.typography
+                                        .bodySmall,
+                                    color = Color.White.copy(alpha = 0.8f),
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                            if (!lyrics.isSynced) {
+                                FilledTonalButton(
+                                    onClick = { fetchLockLyrics() },
+                                    enabled = !lockLyricsFetching &&
+                                        state.currentSongId != null &&
+                                        state.currentUri != null
+                                ) {
+                                    Text(
+                                        if (lockLyricsFetching) {
+                                            "Fetching..."
+                                        } else {
+                                            "Fetch synced lyrics"
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        else -> Column(
+                            horizontalAlignment =
+                                Alignment.CenterHorizontally
+                        ) {
+                            Icon(
+                                Icons.Filled.Lyrics,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.6f),
+                                modifier = Modifier.size(40.dp)
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = lockLyricsError
+                                    ?: "No lyrics found for this song yet.",
+                                color = Color.White.copy(alpha = 0.8f),
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Button(
+                                onClick = { fetchLockLyrics() },
+                                enabled = !lockLyricsFetching &&
+                                    state.currentSongId != null &&
+                                    state.currentUri != null
+                            ) {
+                                Text(
+                                    if (lockLyricsFetching) {
+                                        "Fetching..."
+                                    } else if (lockLyricsError != null) {
+                                        "Retry fetch"
+                                    } else {
+                                        "Fetch lyrics"
+                                    }
+                                )
+                            }
+                        }
+                    }
+                } else if (showArtCard) {
                     // No thumbnail (or undecodable artwork): companion
                     // face like the player, never the music note,
                     // whether Waifu Theme is on or off.
                     AlbumArtUri(
                         artworkUri = state.artworkUri,
-                        size = 260.dp,
+                        size = artSize,
                         cornerRadius = 32.dp,
                         companionFallback = true,
                         // albumId <= 0 songs report hasArtwork =
@@ -381,6 +604,7 @@ private fun LockScreenContent(
             // Draggable seek/progress bar.
             var scrubbing by remember { mutableStateOf(false) }
             var scrubFraction by remember { mutableFloatStateOf(0f) }
+            LaunchedEffect(state.currentSongId) { scrubbing = false }
             val duration = state.durationMs
             val progress = if (duration > 0) {
                 (state.positionMs.toFloat() / duration).coerceIn(0f, 1f)
@@ -480,13 +704,31 @@ private fun LockScreenContent(
                     )
                 }
             }
+            Spacer(Modifier.height(14.dp))
+            FilledTonalButton(
+                onClick = {
+                    showLyrics = !showLyrics
+                    prefs.edit()
+                        .putBoolean("lock_show_lyrics", showLyrics)
+                        .apply()
+                }
+            ) {
+                Icon(
+                    Icons.Filled.Lyrics,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.size(8.dp))
+                Text(if (showLyrics) "Hide lyrics" else "Lyrics")
+            }
             Spacer(Modifier.weight(1f))
             Text(
                 text = "Unlock to open Hibiki",
                 style = MaterialTheme.typography.labelMedium,
                 color = Color.White.copy(alpha = 0.45f)
             )
-            Spacer(Modifier.height(72.dp))
+            Spacer(Modifier.height(if (compact) 40.dp else 72.dp))
+        }
         }
 
         // Same slow bottom-wave FFT visualizer (not a circle),
@@ -497,7 +739,7 @@ private fun LockScreenContent(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height((72f * visSettings.sizeScale).dp)
+                    .height((88f * visSettings.sizeScale).dp)
             )
         }
     }

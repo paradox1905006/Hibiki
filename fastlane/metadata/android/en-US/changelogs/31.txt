@@ -1,0 +1,1 @@
+Library refresh: pull down or tap refresh to rescan. Deleted folders/files disappear, counts and playlists clean up, and Hibiki rescans on resume.

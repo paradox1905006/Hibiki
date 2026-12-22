@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
@@ -78,6 +77,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -170,7 +170,13 @@ fun NowPlayingScreen(
                         modifier = Modifier.padding(vertical = 24.dp)
                     )
                 } else {
-                    LazyColumn(modifier = Modifier.height(420.dp)) {
+                    LazyColumn(modifier = Modifier.height(
+                                minOf(
+                                    420,
+                                    (LocalConfiguration.current
+                                        .screenHeightDp * 0.55f).toInt()
+                                ).dp
+                            )) {
                         itemsIndexed(playerState.queue) { index, item ->
                             val isCurrent = index == playerState.currentIndex
                             Row(
@@ -238,6 +244,7 @@ fun NowPlayingScreen(
         LyricsSheet(
             song = song,
             positionMs = playerState.positionMs,
+            onSeek = onSeek,
             onDismiss = { showLyrics = false }
         )
     }
@@ -506,6 +513,9 @@ fun NowPlayingScreen(
 
             var scrubbing by remember { mutableStateOf(false) }
             var scrubFraction by remember { mutableFloatStateOf(0f) }
+            // Track change mid-scrub must not freeze progress or
+            // seek the new song on release.
+            LaunchedEffect(song?.id) { scrubbing = false }
             val duration = playerState.durationMs.takeIf { it > 0 }
                 ?: song?.durationMs ?: 0L
             val progress = if (duration > 0) {
@@ -648,6 +658,7 @@ fun NowPlayingScreen(
 private fun LyricsSheet(
     song: Song,
     positionMs: Long,
+    onSeek: (Long) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -795,25 +806,6 @@ private fun LyricsSheet(
     }
 
     val lyrics = result
-    val currentIndex = if (lyrics != null && lyrics.isSynced) {
-        lyrics.lines.indexOfLast { (it.timeMs ?: Long.MAX_VALUE) <= positionMs }
-    } else {
-        -1
-    }
-    val listState = remember(song.id, song.uri) { LazyListState() }
-    LaunchedEffect(currentIndex) {
-        if (lyrics == null || lyrics.lines.isEmpty()) return@LaunchedEffect
-        if (currentIndex > 0) {
-            listState.animateScrollToItem(
-                (currentIndex - 2).coerceAtLeast(0)
-            )
-        } else if (lyrics.isSynced) {
-            // Seeking back to the start (index 0, or -1 before the
-            // first line) returns the list to the top instead of
-            // leaving it scrolled where playback had reached.
-            listState.animateScrollToItem(0)
-        }
-    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -973,45 +965,18 @@ private fun LyricsSheet(
                     }
                 }
                 else -> {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.height(420.dp)
-                    ) {
-                        itemsIndexed(lyrics.lines) { index, line ->
-                            if (line.text.isBlank()) {
-                                Spacer(Modifier.height(14.dp))
-                            } else {
-                                val isCurrent = index == currentIndex
-                                Text(
-                                    text = line.text,
-                                    style = if (isCurrent) {
-                                        MaterialTheme.typography.titleMedium
-                                    } else {
-                                        MaterialTheme.typography.bodyLarge
-                                    },
-                                    fontWeight = if (isCurrent) {
-                                        FontWeight.Bold
-                                    } else {
-                                        FontWeight.Normal
-                                    },
-                                    color = if (isCurrent) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else if (lyrics.isSynced &&
-                                        currentIndex >= 0 &&
-                                        index < currentIndex
-                                    ) {
-                                        MaterialTheme.colorScheme
-                                            .onSurfaceVariant
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 6.dp)
-                                )
-                            }
-                        }
-                    }
+                    SyncedLyricsView(
+                        lyrics = lyrics,
+                        positionMs = positionMs,
+                        onLineClick = onSeek,
+                        modifier = Modifier.height(
+                                minOf(
+                                    420,
+                                    (LocalConfiguration.current
+                                        .screenHeightDp * 0.55f).toInt()
+                                ).dp
+                            )
+                    )
                     if (!lyrics.isSynced && !hasSaved) {
                         TextButton(
                             onClick = { fetchLyrics() },

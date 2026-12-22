@@ -1,6 +1,8 @@
 package com.dparadox.hibiki.ui
 
+import android.app.NotificationManager
 import android.content.ComponentName
+import android.os.Build
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.Intent
@@ -73,6 +75,7 @@ import com.dparadox.hibiki.data.WaifuThemeStore
 import com.dparadox.hibiki.data.HibikiPrefs
 import com.dparadox.hibiki.data.LibraryMode
 import com.dparadox.hibiki.data.LibrarySettingsStore
+import com.dparadox.hibiki.data.libraryFolderDisplayPath
 import com.dparadox.hibiki.data.ThemeMode
 import com.dparadox.hibiki.data.ThemeSettingsStore
 import com.dparadox.hibiki.data.VisualizerColorMode
@@ -246,7 +249,7 @@ fun SettingsScreen(
         ) {
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                 Text(
-                    text = "Hibiki 0.5.10",
+                    text = "Hibiki 0.5.20",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -740,11 +743,11 @@ fun VisualizerSettingsSection() {
     ) {
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
             // Live preview at TRUE size: the wave height is exactly the
-            // floating/lock-screen height (72dp x size), anchored to the
+            // floating/lock-screen height (88dp x size), anchored to the
             // bottom border, so dragging the Size slider visibly grows /
             // shrinks it 1:1. Container adds a fixed label strip on top.
             val previewWaveHeight by animateDpAsState(
-                targetValue = (72f * settings.sizeScale).dp,
+                targetValue = (88f * settings.sizeScale).dp,
                 label = "visualizerPreviewHeight"
             )
             Box(
@@ -756,7 +759,7 @@ fun VisualizerSettingsSection() {
             ) {
                 Text(
                     text = "Preview - actual height " +
-                        "${(72f * settings.sizeScale).roundToInt()} dp " +
+                        "${(88f * settings.sizeScale).roundToInt()} dp " +
                         "(${(settings.sizeScale * 100).roundToInt()}%)",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -926,7 +929,12 @@ fun VisualizerSettingsSection() {
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "Bottom wave on every screen while playing.",
+                        text = "Master switch for every visualizer: " +
+                            "the in-app bottom wave, the lock screen " +
+                            "visualizer and the floating wave below " +
+                            "all need this on. Turning it off hides " +
+                            "all three, even if their own switches " +
+                            "stay on.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -944,7 +952,7 @@ fun VisualizerSettingsSection() {
             Spacer(Modifier.height(12.dp))
             Text(
                 text = "Size · ${(settings.sizeScale * 100).roundToInt()}% " +
-                        "(${(72f * settings.sizeScale).roundToInt()} dp tall)",
+                        "(${(88f * settings.sizeScale).roundToInt()} dp tall)",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold
             )
@@ -989,14 +997,29 @@ fun VisualizerSettingsSection() {
                     onDismissRequest = { showOverlayExplain = false },
                     title = { Text("Show visualizer anywhere") },
                     text = {
-                        Text(
-                            "Hibiki needs Android's \"Display over other apps\" " +
-                                "permission to draw the floating wave over other " +
-                                "apps while music plays. It only draws the wave " +
-                                "flush at the bottom border. Touches pass through " +
-                                "it, so it never blocks anything. It hides " +
-                                "when music pauses."
-                        )
+                        Column {
+                            Text(
+                                "Hibiki needs Android's \"Display over other apps\" " +
+                                    "permission to draw the floating wave over other " +
+                                    "apps while music plays. It only draws the wave " +
+                                    "flush at the bottom border. Touches pass through " +
+                                    "it, so it never blocks anything. It hides " +
+                                    "when music pauses."
+                            )
+                            if (settings.anywhere) {
+                                TextButton(onClick = {
+                                    showOverlayExplain = false
+                                    VisualizerSettingsStore.update(
+                                        context,
+                                        settings.copy(anywhere = false)
+                                    )
+                                    FloatingVisualizer.init(context)
+                                    FloatingVisualizer.refresh()
+                                }) {
+                                    Text("Turn off instead")
+                                }
+                            }
+                        }
                     },
                     confirmButton = {
                         Button(onClick = {
@@ -1036,12 +1059,20 @@ fun VisualizerSettingsSection() {
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = if (settings.anywhere && !overlayGranted) {
-                            "Permission not granted yet - tap the switch to allow " +
-                                "\"Display over other apps\"."
-                        } else {
-                            "Floating wave locked to the bottom over other apps " +
-                                "while playing. Touches pass through it."
+                        text = when {
+                            settings.anywhere && !overlayGranted ->
+                                "Permission not granted yet - tap the " +
+                                    "switch for the permission help " +
+                                    "(it will not turn off by accident)."
+                            !settings.enabled ->
+                                "Floating wave locked to the bottom " +
+                                    "over other apps while playing. " +
+                                    "Needs the Visualizer on master " +
+                                    "switch above."
+                            else ->
+                                "Floating wave locked to the bottom " +
+                                    "over other apps while playing. " +
+                                    "Touches pass through it."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1050,7 +1081,14 @@ fun VisualizerSettingsSection() {
                 Switch(
                     checked = settings.anywhere,
                     onCheckedChange = { want ->
-                        if (want && !FloatingVisualizer.canDraw(context)) {
+                        if (!FloatingVisualizer.canDraw(context) &&
+                            (want || settings.anywhere)
+                        ) {
+                            // Permission missing: tapping the (on)
+                            // switch used to turn it off instead of
+                            // opening the permission help the text
+                            // promised. Show help; turning off is
+                            // an explicit choice inside the dialog.
                             showOverlayExplain = true
                         } else {
                             VisualizerSettingsStore.update(
@@ -1072,6 +1110,7 @@ fun LockScreenToggle() {
     val context = androidx.compose.ui.platform.LocalContext.current
     val prefs = remember { HibikiPrefs(context) }
     var lockVisualizer by remember { mutableStateOf(prefs.lockVisualizerEnabled()) }
+    val visSettings by VisualizerSettingsStore.settings.collectAsState()
     Card(
         shape = RoundedCornerShape(22.dp),
         colors = CardDefaults.cardColors(
@@ -1092,8 +1131,18 @@ fun LockScreenToggle() {
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "Show album art, controls, seek bar and the bottom " +
-                        "wave over the lock screen while music plays.",
+                    text = if (lockVisualizer && !visSettings.enabled) {
+                        "Show album art, controls, seek bar and the " +
+                            "bottom wave over the lock screen while " +
+                            "music plays. Needs the Visualizer on " +
+                            "master switch above - it is off, so " +
+                            "this will not appear yet."
+                    } else {
+                        "Show album art, controls, seek bar and the " +
+                            "bottom wave over the lock screen while " +
+                            "music plays. Needs the Visualizer on " +
+                            "master switch above."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1106,6 +1155,46 @@ fun LockScreenToggle() {
                     prefs.setLockVisualizerEnabled(it)
                 }
             )
+        }
+        // Android 14+: full-screen intent needs a user grant or
+        // the lock visualizer may never appear. Offer the system
+        // grant screen right here instead of failing silently.
+        if (lockVisualizer &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        ) {
+            val manager = remember {
+                context.getSystemService(NotificationManager::class.java)
+            }
+            if (manager?.canUseFullScreenIntent() != true) {
+                Column(
+                    modifier = Modifier.padding(
+                        horizontal = 16.dp, vertical = 8.dp
+                    )
+                ) {
+                    Text(
+                        text = "Android needs one extra permission " +
+                            "to show Hibiki over the lock screen.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant
+                    )
+                    TextButton(onClick = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(
+                                    Settings
+                                        .ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                                    Uri.parse(
+                                        "package:" + context.packageName
+                                    )
+                                )
+                            )
+                        }
+                    }) {
+                        Text("Allow full-screen display")
+                    }
+                }
+            }
         }
     }
 }
@@ -1168,14 +1257,14 @@ fun LibrarySettingsSection() {
     ) {
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
             Text(
-                text = "Library source",
+                text = "Library folders",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                text = "Only songs from the selected source appear in " +
-                    "your library. \"All\" groups Internal, SD card and " +
-                    "folders with section chips above the song list.",
+                text = "Choose which folders Hibiki shows songs from. " +
+                    "Turn on selected folders only to hide every song " +
+                    "outside the folders you pick below.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1222,6 +1311,43 @@ fun LibrarySettingsSection() {
                 )
             }
 
+            Spacer(Modifier.height(12.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Selected folders only",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (library.mode == LibraryMode.FOLDERS) {
+                            "Only songs inside the chosen folders are shown."
+                        } else {
+                            "Off: songs from everywhere are shown."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = library.mode == LibraryMode.FOLDERS,
+                    onCheckedChange = { selectedOnly ->
+                        LibrarySettingsStore.update(
+                            context,
+                            library.copy(
+                                mode = if (selectedOnly) {
+                                    LibraryMode.FOLDERS
+                                } else {
+                                    LibraryMode.ALL
+                                }
+                            )
+                        )
+                    }
+                )
+            }
             Spacer(Modifier.height(14.dp))
             Text(
                 text = "Chosen folders",
@@ -1251,11 +1377,18 @@ fun LibrarySettingsSection() {
                         modifier = Modifier.fillMaxWidth()
                             .padding(vertical = 4.dp)
                     ) {
-                        Text(
-                            text = name,
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.weight(1f)
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = name,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Text(
+                                text = libraryFolderDisplayPath(uriString),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant
+                            )
+                        }
                         IconButton(onClick = {
                             try {
                                 context.contentResolver
@@ -1281,14 +1414,42 @@ fun LibrarySettingsSection() {
                 }
             }
             Spacer(Modifier.height(8.dp))
-            Button(onClick = { folderPicker.launch(null) }) {
-                Icon(
-                    Icons.Filled.CreateNewFolder,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(6.dp))
-                Text("Add folder")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { folderPicker.launch(null) }) {
+                    Icon(
+                        Icons.Filled.CreateNewFolder,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Add folder")
+                }
+                if (library.folderUris.isNotEmpty()) {
+                    TextButton(onClick = {
+                        library.folderUris.forEach { uriString ->
+                            try {
+                                context.contentResolver
+                                    .releasePersistableUriPermission(
+                                        Uri.parse(uriString),
+                                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    )
+                            } catch (e: Exception) { /* not persisted */ }
+                        }
+                        LibrarySettingsStore.update(
+                            context,
+                            library.copy(
+                                mode = LibraryMode.ALL,
+                                folderUris = emptyList()
+                            )
+                        )
+                        Toast.makeText(
+                            context, "Folder selection cleared",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }) {
+                        Text("Clear selection")
+                    }
+                }
             }
         }
     }

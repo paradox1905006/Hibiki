@@ -21,6 +21,9 @@ fun signingValue(property: String, environment: String): String? =
 val storePath = signingValue("storeFile", "HIBIKI_KEYSTORE")
 val keystoreFile = storePath?.takeIf { it.isNotBlank() }
     ?.let { rootProject.file(it).takeIf { f -> f.exists() && f.length() > 0 } }
+if (storePath.isNullOrBlank()) {
+    println("WARNING: release signing not configured (no keystore.properties / env); release APK will use the DEBUG key. Do not publish it.")
+}
 val isSigningConfigured = keystoreFile != null &&
     !signingValue("storePassword", "KEYSTORE_PASSWORD").isNullOrBlank() &&
     !signingValue("keyAlias", "KEY_ALIAS").isNullOrBlank() &&
@@ -34,8 +37,8 @@ android {
         applicationId = "com.dparadox.hibiki"
         minSdk = 26
         targetSdk = 35
-        versionCode = 30
-        versionName = "0.5.10"
+        versionCode = 40
+        versionName = "0.5.20"
     }
 
     signingConfigs {
@@ -103,7 +106,6 @@ dependencies {
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")

@@ -138,10 +138,19 @@ fun EqualizerScreen(
             eqScope.launch {
                 val ok = withContext(Dispatchers.IO) {
                     try {
-                        eqContext.contentResolver.openOutputStream(uri)?.use { out ->
-                            out.write(EqualizerManager.exportJson().toByteArray())
+                        val stream = eqContext.contentResolver
+                            .openOutputStream(uri)
+                        if (stream == null) {
+                            false
+                        } else {
+                            stream.use { out ->
+                                out.write(
+                                    EqualizerManager.exportJson()
+                                        .toByteArray()
+                                )
+                            }
+                            true
                         }
-                        true
                     } catch (e: Exception) { false }
                 }
                 Toast.makeText(
@@ -159,8 +168,20 @@ fun EqualizerScreen(
             eqScope.launch {
                 val text = withContext(Dispatchers.IO) {
                     try {
-                        eqContext.contentResolver
-                            .openInputStream(uri)?.bufferedReader()?.readText()
+                        eqContext.contentResolver.openInputStream(uri)
+                            ?.use { stream ->
+                                val bytes = ByteArray(1_000_001)
+                                var total = 0
+                                while (total < bytes.size) {
+                                    val read = stream.read(
+                                        bytes, total, bytes.size - total
+                                    )
+                                    if (read < 0) break
+                                    total += read
+                                }
+                                if (total > 1_000_000) null
+                                else String(bytes, 0, total, Charsets.UTF_8)
+                            }
                     } catch (e: Exception) { null }
                 }
                 when {
@@ -293,7 +314,7 @@ fun EqualizerScreen(
                         Toast.makeText(
                             eqContext,
                             if (ok) "Preset saved"
-                            else "That name is already used by a built-in preset",
+                            else "That name is reserved or already used by a built-in preset",
                             Toast.LENGTH_SHORT
                         ).show()
                     },

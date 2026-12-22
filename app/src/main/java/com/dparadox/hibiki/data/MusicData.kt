@@ -11,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 data class Song(
     val id: Long,
@@ -27,7 +28,13 @@ data class Song(
     /** Immediate folder containing the file (display name). */
     val folderName: String = "",
     /** Folder path relative to its storage root, e.g. "Music/Anime". */
-    val folderPath: String = ""
+    val folderPath: String = "",
+    /**
+     * Same physical file seen via MediaStore and via a chosen SAF
+     * folder must collapse to one row in ALL mode. Loaders fill
+     * this with "storage|relative/path/file.ext"; blank = use URI.
+     */
+    val filePathKey: String = ""
 ) {
     /** Stable key grouping songs by containing folder + storage. */
     val folderKey: String
@@ -81,7 +88,13 @@ object MusicRepository {
         settings: LibrarySettings = LibrarySettings()
     ): List<Song> = withContext(Dispatchers.IO) {
         val songs = mutableListOf<Song>()
-        when (settings.mode) {
+        // Defence in depth: FOLDERS with no chosen folder scans All,
+        // never an empty library (LibrarySettingsStore also
+        // normalizes this state before it is persisted).
+        val effectiveMode = if (settings.mode == LibraryMode.FOLDERS &&
+            settings.folderUris.isEmpty()
+        ) LibraryMode.ALL else settings.mode
+        when (effectiveMode) {
             LibraryMode.ALL -> {
                 songs += loadMediaStoreSongs(context, volumeFilter = null)
                 songs += loadFolderSongs(context, settings.folderUris)
@@ -93,8 +106,12 @@ object MusicRepository {
             LibraryMode.FOLDERS ->
                 songs += loadFolderSongs(context, settings.folderUris)
         }
-        // De-duplicate (a folder may overlap MediaStore) and sort.
-        songs.distinctBy { it.uri.toString() }
+        // De-duplicate (a folder may overlap MediaStore: same file,
+        // different URI schemes) and sort. MediaStore rows come
+        // first, so the copy with album art wins.
+        songs.distinctBy {
+            it.filePathKey.ifBlank { it.uri.toString() }
+        }
             .sortedBy { it.title.lowercase() }
     }
 
@@ -147,6 +164,14 @@ object MusicRepository {
                     if (volumeFilter != null && source != volumeFilter) continue
                     val id = cursor.getLong(idCol)
                     val dataPath = if (dataCol >= 0) cursor.getString(dataCol) else null
+                    // Stale MediaStore row: the folder/file was
+                    // deleted outside Hibiki but MediaStore has not
+                    // caught up yet. Without this check the deleted
+                    // songs stayed in the library until app data
+                    // was cleared. Rows without a path are kept.
+                    if (!dataPath.isNullOrBlank() &&
+                        !File(dataPath).exists()
+                    ) continue
                     // Folder grouping: RELATIVE_PATH on Android 10+
                     // ("Music/Anime/"), parent of DATA before that.
                     val folderPath = (
@@ -180,7 +205,20 @@ object MusicRepository {
                             source = source,
                             storage = source,
                             folderName = folderName,
-                            folderPath = folderPath
+                            folderPath = folderPath,
+                            filePathKey = dataPath?.let { path ->
+                                val rel = path
+                                    .removePrefix("/storage/emulated/0/")
+                                    .removePrefix("/sdcard/")
+                                    .let { p ->
+                                        if (p.startsWith("/storage/")) {
+                                            p.removePrefix("/storage/")
+                                                .substringAfter('/', "")
+                                        } else p
+                                    }
+                                if (rel.isBlank() || rel == path) ""
+                                else source + "|" + rel.lowercase()
+                            } ?: ""
                         )
                     )
                 }
@@ -248,7 +286,10 @@ object MusicRepository {
         } catch (e: Exception) {
             uriString
         }
-        return if (decoded.contains("primary:")) {
+        val docPart = decoded.substringAfter("/tree/", decoded)
+        return if (docPart.startsWith("primary:") ||
+            docPart.startsWith("primary%3A", ignoreCase = true)
+        ) {
             Song.SOURCE_INTERNAL
         } else {
             Song.SOURCE_SD
@@ -352,7 +393,20 @@ object MusicRepository {
             source = sourceName,
             storage = storage,
             folderName = folderPath.substringAfterLast('/'),
-            folderPath = folderPath
+            folderPath = folderPath,
+            filePathKey = run {
+                // Document id: "primary:Music/Anime/x.mp3" (internal)
+                // or "<volume-id>:Music/x.mp3" (SD card).
+                val docId = try {
+                    android.provider.DocumentsContract
+                        .getDocumentId(uri)
+                } catch (e: Exception) {
+                    ""
+                }
+                val rel = docId.substringAfter(':', "")
+                if (rel.isBlank()) "" else storage + "|" +
+                    rel.lowercase()
+            }
         )
     }
 }
@@ -419,6 +473,22 @@ class HibikiPrefs(context: Context) {
     fun recents(): List<Long> =
         prefs.getString(KEY_RECENTS, "")
             ?.split(",")?.mapNotNull { it.toLongOrNull() } ?: emptyList()
+
+    /**
+     * Drop favorites/recents pointing at MediaStore songs that no
+     * longer exist (deleted folder/file), so their counts fall back
+     * to zero instead of staying stale until data is cleared.
+     * Negative ids are SAF folder songs: they are kept, since the
+     * folder may simply be unselected right now.
+     */
+    fun pruneMissingSongs(validSongIds: Set<Long>) {
+        val favs = favorites().filter { it < 0 || it in validSongIds }
+        val recs = recents().filter { it < 0 || it in validSongIds }
+        prefs.edit()
+            .putStringSet(KEY_FAVORITES, favs.map { it.toString() }.toSet())
+            .putString(KEY_RECENTS, recs.joinToString(","))
+            .apply()
+    }
 
     fun pushRecent(songId: Long) {
         val updated = (listOf(songId) + recents().filter { it != songId }).take(30)

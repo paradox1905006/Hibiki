@@ -5,7 +5,7 @@
 An offline-first Android music player with a built-in equalizer and a calm
 bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
 
-**Version 0.5.10** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
+**Version 0.5.20** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
 
 ## Screenshots
 

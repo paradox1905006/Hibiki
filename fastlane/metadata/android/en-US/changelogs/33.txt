@@ -1,0 +1,1 @@
+Deep-audit fixes: library scan races, duplicate folder songs, playlist safety, lyrics fallback, EQ import safety, broken-song skip, sleep timer restore.

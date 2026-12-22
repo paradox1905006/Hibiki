@@ -11,7 +11,9 @@ import android.service.quicksettings.TileService
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
+import androidx.media3.common.MediaMetadata
 import com.dparadox.hibiki.MainActivity
+import com.dparadox.hibiki.data.HibikiPrefs
 import com.dparadox.hibiki.R
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
@@ -28,6 +30,9 @@ class HibikiTileService : TileService() {
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
+    /** Tap arrived before connect finished: run it on connect. */
+    private var pendingClick = false
+    private var connectGeneration = 0
 
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) = updateTile()
@@ -47,6 +52,8 @@ class HibikiTileService : TileService() {
     }
 
     override fun onStopListening() {
+        connectGeneration++
+        pendingClick = false
         controller?.removeListener(listener)
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controller = null
@@ -57,7 +64,26 @@ class HibikiTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val c = controller
-        if (c != null && c.mediaItemCount > 0) {
+        if (c == null || !c.isConnected) {
+            // Tap before connect / after disconnect: queue the tap
+            // and (re)connect instead of opening the app (or doing
+            // nothing on a dead controller). The queued tap resumes
+            // the persisted queue once connected; only a connect
+            // failure, or nothing persisted at all, opens Hibiki.
+            pendingClick = true
+            connect()
+            return
+        }
+        handleClick(c)
+    }
+
+    private fun handleClick(c: MediaController) {
+        if (c.mediaItemCount == 0 &&
+            restorePersistedQueue(c)
+        ) {
+            c.play()
+            updateTile()
+        } else if (c.mediaItemCount > 0) {
             // Something is loaded: toggle without unlocking/opening app.
             if (c.isPlaying) {
                 c.pause()
@@ -73,22 +99,54 @@ class HibikiTileService : TileService() {
     }
 
     private fun connect() {
-        if (controllerFuture != null) return
+        val existing = controller
+        if (existing != null && existing.isConnected) {
+            if (pendingClick) {
+                pendingClick = false
+                handleClick(existing)
+            }
+            return
+        }
+        if (controllerFuture != null &&
+            controllerFuture?.isDone != true && controller == null
+        ) {
+            // Connect already in flight: the pending tap runs in
+            // its listener; rebuilding would only delay it.
+            return
+        }
+        // Dead connection (or none): drop it and rebuild.
+        connectGeneration++
+        controller?.removeListener(listener)
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controller = null
+        controllerFuture = null
+        val generation = connectGeneration
         val future = MediaController.Builder(
             applicationContext,
             PlaybackService.sessionToken(this)
         ).buildAsync()
         controllerFuture = future
         future.addListener({
+            if (generation != connectGeneration) return@addListener
             try {
                 val built = future.get()
                 controller = built
                 built.addListener(listener)
                 updateTile()
+                if (pendingClick) {
+                    pendingClick = false
+                    handleClick(built)
+                }
             } catch (e: Exception) {
-                // Service not running yet; tile stays inactive, tap opens app.
                 controller = null
+                if (controllerFuture === future) controllerFuture = null
                 updateTile()
+                if (pendingClick) {
+                    // Could not reach the service at all: opening
+                    // Hibiki is the only useful fallback left.
+                    pendingClick = false
+                    openApp()
+                }
             }
         }, MoreExecutors.directExecutor())
     }
@@ -105,13 +163,56 @@ class HibikiTileService : TileService() {
             tile.subtitle = when {
                 playing -> c?.mediaMetadata?.title?.toString() ?: "Playing"
                 hasItem -> "Paused"
+                persistedTitle() != null -> "Paused: " + persistedTitle()
                 else -> "Tap to open"
             }
         }
-        tile.contentDescription =
-            if (playing) "Hibiki, playing. Tap to pause."
-            else "Hibiki. Tap to play or open."
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            tile.contentDescription =
+                if (playing) "Hibiki, playing. Tap to pause."
+                else "Hibiki. Tap to play or open."
+        }
         tile.updateTile()
+    }
+
+    private fun persistedTitle(): String? =
+        HibikiPrefs(applicationContext).loadPersistedQueue()
+            ?.currentItem?.title?.takeIf { it.isNotBlank() }
+
+    /** Rebuild persisted queue after process death so QS play works. */
+    private fun restorePersistedQueue(c: MediaController): Boolean {
+        val persisted = HibikiPrefs(applicationContext)
+            .loadPersistedQueue() ?: return false
+        if (persisted.items.isEmpty()) return false
+        val items = persisted.items.map { item ->
+            MediaItem.Builder()
+                .setMediaId(item.mediaId)
+                .setUri(android.net.Uri.parse(item.uri))
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle(item.title)
+                        .setArtist(item.artist)
+                        .setAlbumTitle(item.album)
+                        .setDurationMs(item.durationMs.takeIf { it > 0L })
+                        .setArtworkUri(
+                            item.artworkUri
+                                ?.takeUnless { it.endsWith("/albumart/0") }
+                                ?.let { android.net.Uri.parse(it) }
+                        )
+                        .build()
+                )
+                .build()
+        }
+        val index = persisted.currentIndex.coerceIn(0, items.lastIndex)
+        val duration = persisted.items[index].durationMs
+        val position = if (duration > 0L &&
+            persisted.positionMs >= duration - 1000L
+        ) 0L else persisted.positionMs
+        c.shuffleModeEnabled = persisted.shuffleEnabled
+        c.repeatMode = persisted.repeatMode
+        c.setMediaItems(items, index, position)
+        c.prepare()
+        return true
     }
 
     private fun openApp() {

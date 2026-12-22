@@ -38,12 +38,16 @@ data class PlayerUiState(
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
     val title: String? = null,
     val artist: String? = null,
+    val album: String? = null,
+    /** Current song file uri; lock screen uses it for .lrc lookup. */
+    val currentUri: android.net.Uri? = null,
     val artworkUri: android.net.Uri? = null,
     /**
-     * False = current song has no album art (albumId <= 0, e.g.
-     * folder / playlist songs). Lock screen and queue pass this
-     * through so the companion face fallback is used consistently
-     * instead of decoding a bogus ".../albumart/0" URI.
+     * True when [artworkUri] is worth a thumbnail attempt: a real
+     * album-art URI, or the audio URI itself for folder / playlist
+     * songs (embedded cover). False only with no current item, so
+     * no bogus ".../albumart/0" URI is ever decoded; a failed
+     * thumbnail load still falls back to the companion face.
      */
     val hasArtwork: Boolean = false,
     val queue: List<QueueItem> = emptyList(),
@@ -65,7 +69,22 @@ class PlayerController(private val context: Context) {
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
     private var tickerJob: Job? = null
-    private var pendingQueue: Pair<List<Song>, Int>? = null
+    /**
+     * Commands issued while connecting / disconnected, in order.
+     * They used to be silently lost (toggle only reconnected, next /
+     * seek / shuffle no-opped on a dead controller, playQueue only
+     * queued when the controller was null). Each runs once the
+     * (re)connection lands; [PendingKind.PLAY_QUEUE] replaces the
+     * queue, other commands first restore the persisted queue into
+     * a fresh empty service so they act on the resumed song.
+     */
+    private enum class PendingKind { PLAY_QUEUE, OTHER }
+    private class PendingAction(
+        val kind: PendingKind,
+        val run: (MediaController) -> Unit
+    )
+    private val pendingActions = mutableListOf<PendingAction>()
+    private var connectGeneration = 0
 
     // Sleep timer state mirrors HibikiPrefs from the start: the timer
     // is owned and persisted by PlaybackService, never by this UI
@@ -97,6 +116,31 @@ class PlayerController(private val context: Context) {
         ) = refresh()
     }
 
+    /**
+     * Reconnect after backgrounding / process recreation. A stale
+     * future whose controller disconnected (service stopped while
+     * paused, process killed) previously blocked connect() forever,
+     * leaving QS / notification play with no live queue behind it.
+     */
+    fun ensureConnected() {
+        val c = controller
+        if (c != null && c.isConnected) {
+            refresh()
+            return
+        }
+        if (controller != null || controllerFuture?.isDone == true) {
+            // Dead connection: drop it so connect() can rebuild.
+            // An in-flight future is left alone (resume during
+            // connect must not thrash/rebuild it).
+            tickerJob?.cancel()
+            controller?.removeListener(listener)
+            controllerFuture?.let { MediaController.releaseFuture(it) }
+            controller = null
+            controllerFuture = null
+        }
+        connect()
+    }
+
     fun connect() {
         if (controllerFuture != null) return
         val future = MediaController.Builder(
@@ -104,25 +148,52 @@ class PlayerController(private val context: Context) {
             PlaybackService.sessionToken(context)
         ).buildAsync()
         controllerFuture = future
+        val generation = ++connectGeneration
         future.addListener({
+            if (generation != connectGeneration) return@addListener
             try {
                 val built = future.get()
                 controller = built
                 built.addListener(listener)
                 _state.value = _state.value.copy(connected = true)
-                pendingQueue?.let { (songs, index) ->
-                    pendingQueue = null
-                    playQueue(songs, index)
+                val actions = pendingActions.toList()
+                pendingActions.clear()
+                if (actions.isNotEmpty()) {
+                    for (action in actions) {
+                        if (action.kind == PendingKind.OTHER &&
+                            built.mediaItemCount == 0
+                        ) {
+                            // Fresh empty service: restore the
+                            // persisted queue (paused) first so
+                            // toggle / next / seek / shuffle act
+                            // on the resumed song, not on nothing.
+                            restorePersistedQueue(built)
+                        }
+                        action.run(built)
+                    }
+                } else if (built.mediaItemCount == 0) {
+                    // Service was recreated with an empty queue
+                    // (app closed / process killed while paused):
+                    // restore the persisted queue PAUSED so the
+                    // mini-player and QS / notification play button
+                    // resume the same song instead of doing nothing.
+                    restorePersistedQueue(built)
                 }
                 refresh()
                 startTicker()
             } catch (e: Exception) {
+                // Clear the failed future or connect() would
+                // early-return forever and songs never play.
+                if (controllerFuture === future) controllerFuture = null
+                controller = null
                 _state.value = _state.value.copy(connected = false)
             }
         }, MoreExecutors.directExecutor())
     }
 
     fun release() {
+        connectGeneration++ // in-flight connect must not resurrect
+        pendingActions.clear()
         tickerJob?.cancel()
         // The sleep timer is service-owned and persisted in prefs:
         // releasing the UI must NOT cancel it.
@@ -132,24 +203,87 @@ class PlayerController(private val context: Context) {
         controllerFuture = null
     }
 
+    /** Rebuild the persisted queue into a fresh, empty service. */
+    private fun restorePersistedQueue(c: MediaController) {
+        val persisted = prefs.loadPersistedQueue() ?: return
+        if (persisted.items.isEmpty()) return
+        val items = persisted.items.map { item ->
+            MediaItem.Builder()
+                .setMediaId(item.mediaId)
+                .setUri(android.net.Uri.parse(item.uri))
+                .setMediaMetadata(
+                    MediaMetadata.Builder()
+                        .setTitle(item.title)
+                        .setArtist(item.artist)
+                        .setAlbumTitle(item.album)
+                        .setDurationMs(item.durationMs.takeIf { it > 0L })
+                        .setArtworkUri(
+                            item.artworkUri
+                                ?.takeUnless { it.endsWith("/albumart/0") }
+                                ?.let { android.net.Uri.parse(it) }
+                        )
+                        .build()
+                )
+                .build()
+        }
+        val index = persisted.currentIndex.coerceIn(0, items.lastIndex)
+        val duration = persisted.items[index].durationMs
+        val position = if (duration > 0L &&
+            persisted.positionMs >= duration - 1000L
+        ) 0L else persisted.positionMs
+        c.shuffleModeEnabled = persisted.shuffleEnabled
+        c.repeatMode = persisted.repeatMode
+        c.setMediaItems(items, index, position)
+        c.prepare()
+        // Stay paused: restoring must not start music by itself,
+        // it only makes play (in-app and QS) work again.
+        c.pause()
+    }
+
+    /**
+     * Run [action] now when connected; otherwise queue it and
+     * (re)connect, so a command tapped during connect / after a
+     * disconnect is executed instead of lost.
+     */
+    private fun runOrQueue(
+        kind: PendingKind = PendingKind.OTHER,
+        action: (MediaController) -> Unit
+    ) {
+        val c = controller
+        if (c != null && c.isConnected) {
+            action(c)
+            refresh()
+        } else {
+            pendingActions.add(PendingAction(kind, action))
+            ensureConnected()
+        }
+    }
+
     fun playQueue(songs: List<Song>, startIndex: Int) {
         if (songs.isEmpty()) return
-        val c = controller
-        if (c == null) {
-            // Service not connected yet (fast tap after launch): queue it.
-            pendingQueue = songs to startIndex
-            connect()
-            return
+        runOrQueue(PendingKind.PLAY_QUEUE) { c ->
+            val items = songs.map { mediaItemFor(it) }
+            c.setMediaItems(
+                items, startIndex.coerceIn(0, items.lastIndex), 0L
+            )
+            c.prepare()
+            c.play()
         }
-        val items = songs.map { mediaItemFor(it) }
-        c.setMediaItems(items, startIndex.coerceIn(0, items.lastIndex), 0L)
-        c.prepare()
-        c.play()
-        refresh()
     }
 
     fun togglePlayPause() {
-        val c = controller ?: return
+        runOrQueue { c -> toggleOn(c) }
+    }
+
+    private fun toggleOn(c: MediaController) {
+        if (c.mediaItemCount == 0) {
+            // Empty service but a persisted queue exists: restore
+            // it and play, instead of a dead play button.
+            restorePersistedQueue(c)
+            if (c.mediaItemCount > 0) c.play()
+            refresh()
+            return
+        }
         if (c.isPlaying) {
             c.pause()
         } else {
@@ -160,28 +294,34 @@ class PlayerController(private val context: Context) {
     }
 
     fun next() {
-        controller?.seekToNextMediaItem()
-        refresh()
+        runOrQueue { it.seekToNextMediaItem() }
     }
 
     fun previous() {
-        val c = controller ?: return
-        // Restart the song if we are well into it, like most players.
-        if (c.currentPosition > 3000) c.seekTo(0) else c.seekToPreviousMediaItem()
-        refresh()
+        runOrQueue { c ->
+            // Restart the song if we are well into it, like most players.
+            if (c.currentPosition > 3000) {
+                c.seekTo(0)
+            } else {
+                c.seekToPreviousMediaItem()
+            }
+        }
     }
 
     fun seekTo(positionMs: Long) {
-        controller?.seekTo(positionMs)
-        refresh()
+        runOrQueue { it.seekTo(positionMs) }
     }
 
     /** Fast-forward / rewind by a relative amount (e.g. +/-10s). */
     fun seekBy(deltaMs: Long) {
-        val c = controller ?: return
-        val duration = c.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
-        c.seekTo((c.currentPosition + deltaMs).coerceIn(0L, duration))
-        refresh()
+        // Delta is applied at execution time, against the position
+        // then, so a queued seek-by does not jump to a stale spot.
+        runOrQueue { c ->
+            val duration = c.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
+            c.seekTo(
+                (c.currentPosition + deltaMs).coerceIn(0L, duration)
+            )
+        }
     }
 
     private fun mediaItemFor(song: Song): MediaItem = MediaItem.Builder()
@@ -209,43 +349,53 @@ class PlayerController(private val context: Context) {
 
     /** Insert right after the current song (starts playing if idle). */
     fun playNext(song: Song) {
-        val c = controller
-        if (c == null || c.mediaItemCount == 0) {
-            playQueue(listOf(song), 0)
-            return
+        runOrQueue { c ->
+            if (c.mediaItemCount == 0) {
+                // Idle: start this song. The restore-before-other
+                // step may have just restored a paused queue; that
+                // only happens when a queue was persisted, in which
+                // case inserting after the resumed song is right.
+                // With nothing persisted the queue is still empty.
+                playQueue(listOf(song), 0)
+            } else {
+                c.addMediaItem(
+                    (c.currentMediaItemIndex + 1)
+                        .coerceAtMost(c.mediaItemCount),
+                    mediaItemFor(song)
+                )
+            }
         }
-        c.addMediaItem(
-            (c.currentMediaItemIndex + 1).coerceAtMost(c.mediaItemCount),
-            mediaItemFor(song)
-        )
-        refresh()
     }
 
     /** Append to the end of the queue (starts playing if idle). */
     fun addToQueue(song: Song) {
-        val c = controller
-        if (c == null || c.mediaItemCount == 0) {
-            playQueue(listOf(song), 0)
-            return
+        runOrQueue { c ->
+            if (c.mediaItemCount == 0) {
+                playQueue(listOf(song), 0)
+            } else {
+                c.addMediaItem(mediaItemFor(song))
+            }
         }
-        c.addMediaItem(mediaItemFor(song))
-        refresh()
     }
 
     fun jumpToQueueIndex(index: Int) {
-        val c = controller ?: return
-        if (index !in 0 until c.mediaItemCount) return
-        c.seekTo(index, 0L)
-        c.play()
-        refresh()
+        runOrQueue { c ->
+            if (index in 0 until c.mediaItemCount) {
+                c.seekTo(index, 0L)
+                c.play()
+            }
+        }
     }
 
     fun removeQueueIndex(index: Int) {
-        val c = controller ?: return
-        if (index !in 0 until c.mediaItemCount) return
-        if (index == c.currentMediaItemIndex) return // keep current safe
-        c.removeMediaItem(index)
-        refresh()
+        runOrQueue { c ->
+            // keep current safe
+            if (index in 0 until c.mediaItemCount &&
+                index != c.currentMediaItemIndex
+            ) {
+                c.removeMediaItem(index)
+            }
+        }
     }
 
     /**
@@ -305,19 +455,19 @@ class PlayerController(private val context: Context) {
     }
 
     fun toggleShuffle() {
-        val c = controller ?: return
-        c.shuffleModeEnabled = !c.shuffleModeEnabled
-        refresh()
+        runOrQueue { c ->
+            c.shuffleModeEnabled = !c.shuffleModeEnabled
+        }
     }
 
     fun cycleRepeat() {
-        val c = controller ?: return
-        c.repeatMode = when (c.repeatMode) {
-            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
-            Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
-            else -> Player.REPEAT_MODE_OFF
+        runOrQueue { c ->
+            c.repeatMode = when (c.repeatMode) {
+                Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+                Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+                else -> Player.REPEAT_MODE_OFF
+            }
         }
-        refresh()
     }
 
     private fun startTicker() {
@@ -325,7 +475,7 @@ class PlayerController(private val context: Context) {
         tickerJob = scope.launch {
             while (isActive) {
                 refreshPosition()
-                delay(400)
+                delay(250)
             }
         }
     }
@@ -333,6 +483,7 @@ class PlayerController(private val context: Context) {
     private fun refreshPosition() {
         val c = controller ?: return
         _state.value = _state.value.copy(
+            connected = c.isConnected,
             positionMs = c.currentPosition.coerceAtLeast(0L),
             durationMs = c.duration.takeIf { it > 0 } ?: _state.value.durationMs,
             isPlaying = c.isPlaying,
@@ -347,7 +498,9 @@ class PlayerController(private val context: Context) {
     private fun refresh() {
         val c = controller ?: return
         _state.value = _state.value.copy(
-            connected = true,
+            // Truth, not optimism: a disconnected controller must
+            // not report connected (commands queue + reconnect).
+            connected = c.isConnected,
             currentSongId = c.currentMediaItem?.mediaId?.toLongOrNull(),
             isPlaying = c.isPlaying,
             positionMs = c.currentPosition.coerceAtLeast(0L),
@@ -356,10 +509,21 @@ class PlayerController(private val context: Context) {
             repeatMode = c.repeatMode,
             title = c.mediaMetadata.title?.toString(),
             artist = c.mediaMetadata.artist?.toString(),
-            artworkUri = sanitizeArtworkUri(c.mediaMetadata.artworkUri),
-            hasArtwork = sanitizeArtworkUri(
+            album = c.mediaMetadata.albumTitle?.toString(),
+            currentUri = c.currentMediaItem?.localConfiguration?.uri,
+            // Folder / playlist songs have no album-art URI, but
+            // their embedded cover is reachable as a thumbnail of
+            // the audio URI itself (lock screen / queue decode it
+            // that way; a song with no cover falls back to the
+            // companion face after the failed thumbnail load).
+            // Metadata artworkUri stays null for them, so the
+            // media notification never tries to decode the audio
+            // file as an image.
+            artworkUri = sanitizeArtworkUri(c.mediaMetadata.artworkUri)
+                ?: c.currentMediaItem?.localConfiguration?.uri,
+            hasArtwork = (sanitizeArtworkUri(
                 c.mediaMetadata.artworkUri
-            ) != null,
+            ) ?: c.currentMediaItem?.localConfiguration?.uri) != null,
             sleepTimerEndsAtMs = prefs.sleepEndsAtMs()
                 .takeIf { it > System.currentTimeMillis() },
             sleepAtEndOfSong = prefs.sleepAtEndOfSong(),
@@ -367,6 +531,7 @@ class PlayerController(private val context: Context) {
                 val item = c.getMediaItemAt(i)
                 val itemArtwork =
                     sanitizeArtworkUri(item.mediaMetadata.artworkUri)
+                        ?: item.localConfiguration?.uri
                 QueueItem(
                     songId = item.mediaId.toLongOrNull(),
                     title = item.mediaMetadata.title?.toString() ?: "Unknown title",

@@ -360,6 +360,11 @@ object EqualizerManager {
 
     fun dspSnapshot(): DspSnapshot = snapshot
 
+    /** coerceIn passes NaN through; imported "NaN" must not poison DSP. */
+    private fun Float.saneIn(min: Float, max: Float): Float =
+        if (isNaN() || isInfinite()) 0f.coerceIn(min, max)
+        else coerceIn(min, max)
+
     private var prefs: HibikiPrefs? = null
 
     fun init(context: Context) {
@@ -367,7 +372,10 @@ object EqualizerManager {
         prefs = HibikiPrefs(context.applicationContext)
         val p = prefs!!
         val preset = p.eqPresetName()
+        // Older saves could hold case-only duplicates ("Bass" and
+        // "bass"); keep the last of each name, case-insensitively.
         val userPresets = loadUserPresets()
+            .associateBy { it.name.lowercase() }.values.toList()
         // Custom's effects come from fx_custom_* (migrating from the
         // shared keys on first run); any other preset's are in the
         // shared keys. Seeding here, while Custom is selected and
@@ -391,10 +399,10 @@ object EqualizerManager {
             attached = true,
             presetName = preset,
             bandFractions = fractionsFor(preset, userPresets),
-            bassStrength = fx.bass,
-            virtualizerStrength = fx.virtualizer,
-            loudnessGain = fx.loudness,
-            preAmpDb = fx.preAmpDb,
+            bassStrength = fx.bass.saneIn(0f, 1f),
+            virtualizerStrength = fx.virtualizer.saneIn(0f, 1f),
+            loudnessGain = fx.loudness.saneIn(0f, 1f),
+            preAmpDb = fx.preAmpDb.saneIn(-12f, 6f),
             presetDescription = descriptionFor(preset, userPresets),
             userPresets = userPresets
         )
@@ -487,7 +495,12 @@ object EqualizerManager {
      */
     fun saveUserPreset(name: String): Boolean {
         val clean = name.trim()
-        if (clean.isBlank() || clean == CUSTOM) return false
+        // Case-insensitive: "custom" must not duplicate Custom,
+        // and re-saving "bass" overwrites the existing "Bass"
+        // instead of leaving two presets differing only by case.
+        if (clean.isBlank() ||
+            clean.equals(CUSTOM, ignoreCase = true)
+        ) return false
         if (BUILT_IN_PRESETS.any { it.name.equals(clean, ignoreCase = true) }) {
             return false
         }
@@ -502,7 +515,9 @@ object EqualizerManager {
             preAmpDb = s.preAmpDb,
             builtIn = false
         )
-        val updated = s.userPresets.filter { it.name != clean } + preset
+        val updated = s.userPresets.filter {
+            !it.name.equals(clean, ignoreCase = true)
+        } + preset
         persistUserPresets(updated)
         prefs?.setEqPresetName(clean)
         // Persist effects/preamp as well: manual edits no longer
@@ -586,18 +601,18 @@ object EqualizerManager {
                     bands = interpolateToBands(
                         FloatArray(bandsArray.length()) { b ->
                             bandsArray.optDouble(b, 0.0).toFloat()
-                                .coerceIn(-1f, 1f)
+                                .saneIn(-1f, 1f)
                         }
                     ),
-                    bass = obj.optDouble("bass", 0.0).toFloat().coerceIn(0f, 1f),
+                    bass = obj.optDouble("bass", 0.0).toFloat().saneIn(0f, 1f),
                     virtualizer = obj.optDouble("virtualizer", 0.0)
-                        .toFloat().coerceIn(0f, 1f),
+                        .toFloat().saneIn(0f, 1f),
                     loudness = obj.optDouble("loudness", 0.0)
-                        .toFloat().coerceIn(0f, 1f),
+                        .toFloat().saneIn(0f, 1f),
                     description = obj.optString("description")
                         .ifBlank { "Your saved preset." },
                     preAmpDb = obj.optDouble("preAmpDb", 0.0)
-                        .toFloat().coerceIn(-12f, 6f),
+                        .toFloat().saneIn(-12f, 6f),
                     builtIn = false
                 )
             }
@@ -672,6 +687,26 @@ object EqualizerManager {
      * are interpolated to 10. Returns true on success. Imported
      * bands become the Custom preset and apply immediately.
      */
+
+    /** Unique import name: never silently overwrite an earlier import. */
+    private fun uniqueImportName(
+        rawName: String,
+        extraTaken: List<String> = emptyList()
+    ): String {
+        val taken = (BUILT_IN_PRESETS.map { it.name } +
+            listOf(CUSTOM) +
+            _state.value.userPresets.map { it.name } + extraTaken)
+            .map { it.lowercase() }.toSet()
+        if (rawName.lowercase() !in taken) return rawName
+        var candidate = "$rawName (imported)"
+        var n = 2
+        while (candidate.lowercase() in taken) {
+            candidate = "$rawName (imported $n)"
+            n++
+        }
+        return candidate
+    }
+
     fun importJson(text: String): Boolean {
         return try {
             val root = JSONObject(text)
@@ -693,20 +728,20 @@ object EqualizerManager {
             val bandsArray = root.optJSONArray("bands") ?: return false
             if (bandsArray.length() == 0) return false
             val imported = FloatArray(bandsArray.length()) { i ->
-                bandsArray.optDouble(i, 0.0).toFloat().coerceIn(-1f, 1f)
+                bandsArray.optDouble(i, 0.0).toFloat().saneIn(-1f, 1f)
             }
             val fractions = interpolateToBands(imported)
             val bass = root.optDouble("bass", _state.value.bassStrength.toDouble())
-                .toFloat().coerceIn(0f, 1f)
+                .toFloat().saneIn(0f, 1f)
             val virt = root.optDouble(
                 "virtualizer", _state.value.virtualizerStrength.toDouble()
-            ).toFloat().coerceIn(0f, 1f)
+            ).toFloat().saneIn(0f, 1f)
             val loud = root.optDouble(
                 "loudness", _state.value.loudnessGain.toDouble()
-            ).toFloat().coerceIn(0f, 1f)
+            ).toFloat().saneIn(0f, 1f)
             val preAmp = root.optDouble(
                 "preAmpDb", _state.value.preAmpDb.toDouble()
-            ).toFloat().coerceIn(-12f, 6f)
+            ).toFloat().saneIn(-12f, 6f)
             prefs?.setEffectValue(HibikiPrefs.KEY_PREAMP, preAmp)
             prefs?.setEffectValue(HibikiPrefs.KEY_BASS, bass)
             prefs?.setEffectValue(HibikiPrefs.KEY_VIRTUALIZER, virt)
@@ -718,7 +753,9 @@ object EqualizerManager {
             val rawName = root.optString("preset").trim()
             val description = root.optString("description").trim()
                 .ifBlank { "Imported preset." }
-            if (rawName.isBlank() || rawName == CUSTOM) {
+            if (rawName.isBlank() ||
+                rawName.equals(CUSTOM, ignoreCase = true)
+            ) {
                 prefs?.setCustomBandFractions(fractions)
                 persistCustomEffects(FxValues(bass, virt, loud, preAmp))
                 prefs?.setEqPresetName(CUSTOM)
@@ -733,14 +770,7 @@ object EqualizerManager {
                     hasUnsavedCustom = false
                 )
             } else {
-                val name = if (BUILT_IN_PRESETS.any {
-                        it.name.equals(rawName, ignoreCase = true)
-                    }
-                ) {
-                    "$rawName (imported)"
-                } else {
-                    rawName
-                }
+                val name = uniqueImportName(rawName)
                 val preset = EqPreset(
                     name = name,
                     bands = fractions,
@@ -790,31 +820,26 @@ object EqualizerManager {
             if (gains.length() == 0) continue
             val rawName = obj.optString("name").trim()
                 .ifBlank { "Imported ${i + 1}" }
-            val name = if (BUILT_IN_PRESETS.any {
-                    it.name.equals(rawName, ignoreCase = true)
-                }
-            ) {
-                "$rawName (imported)"
-            } else {
-                rawName
-            }
+            val name = uniqueImportName(
+                rawName, imported.map { it.name }
+            )
             val fractions = interpolateToBands(
                 FloatArray(gains.length()) { b ->
                     (gains.optDouble(b, 0.0) / MAX_GAIN_DB)
-                        .toFloat().coerceIn(-1f, 1f)
+                        .toFloat().saneIn(-1f, 1f)
                 }
             )
             imported += EqPreset(
                 name = name,
                 bands = fractions,
                 bass = (obj.optDouble("bassBoostPercent", 0.0) / 100.0)
-                    .toFloat().coerceIn(0f, 1f),
+                    .toFloat().saneIn(0f, 1f),
                 virtualizer = 0.15f,
                 loudness = 0.05f,
                 description = obj.optString("description").trim()
                     .ifBlank { "Imported from allEQ." },
                 preAmpDb = obj.optDouble("preAmpDb", 0.0)
-                    .toFloat().coerceIn(-12f, 6f),
+                    .toFloat().saneIn(-12f, 6f),
                 builtIn = false
             )
         }
@@ -881,13 +906,13 @@ object EqualizerManager {
         if (band !in 0 until BAND_COUNT) return
         val current = _state.value.bandFractions.toMutableList()
         while (current.size < BAND_COUNT) current.add(0f)
-        current[band] = fraction.coerceIn(-1f, 1f)
+        current[band] = fraction.saneIn(-1f, 1f)
         applyManualEdit(_state.value.copy(bandFractions = current))
     }
 
     fun setBassStrength(value: Float) {
         applyManualEdit(
-            _state.value.copy(bassStrength = value.coerceIn(0f, 1f))
+            _state.value.copy(bassStrength = value.saneIn(0f, 1f))
         )
     }
 
@@ -897,14 +922,14 @@ object EqualizerManager {
         // inaudible on HALs that ignore session effects.
         applyManualEdit(
             _state.value.copy(
-                virtualizerStrength = value.coerceIn(0f, 1f)
+                virtualizerStrength = value.saneIn(0f, 1f)
             )
         )
     }
 
     fun setLoudnessGain(value: Float) {
         applyManualEdit(
-            _state.value.copy(loudnessGain = value.coerceIn(0f, 1f))
+            _state.value.copy(loudnessGain = value.saneIn(0f, 1f))
         )
     }
 
@@ -1034,10 +1059,10 @@ object EqualizerManager {
     /** Linearly resample any band count (e.g. old 5) onto 10 bands. */
     private fun interpolateToBands(reference: FloatArray): List<Float> {
         if (reference.size == BAND_COUNT) {
-            return reference.map { it.coerceIn(-1f, 1f) }
+            return reference.map { it.saneIn(-1f, 1f) }
         }
         if (reference.size == 1) {
-            return List(BAND_COUNT) { reference[0].coerceIn(-1f, 1f) }
+            return List(BAND_COUNT) { reference[0].saneIn(-1f, 1f) }
         }
         return (0 until BAND_COUNT).map { band ->
             val position = band.toFloat() / (BAND_COUNT - 1) * (reference.size - 1)
@@ -1045,14 +1070,14 @@ object EqualizerManager {
             val upper = (lower + 1).coerceAtMost(reference.size - 1)
             val mix = position - lower
             (reference[lower] + (reference[upper] - reference[lower]) * mix)
-                .coerceIn(-1f, 1f)
+                .saneIn(-1f, 1f)
         }
     }
 
     private fun publishSnapshot() {
         val s = _state.value
         val gains = FloatArray(BAND_COUNT) { i ->
-            (s.bandFractions.getOrElse(i) { 0f }).coerceIn(-1f, 1f) * MAX_GAIN_DB
+            (s.bandFractions.getOrElse(i) { 0f }).saneIn(-1f, 1f) * MAX_GAIN_DB
         }
         // Anchored response curves (see MAX_BASS_DB): in the
         // preset range these match the old linear mapping closely
@@ -1061,14 +1086,14 @@ object EqualizerManager {
         // preset range grow much stronger (bass 0.75 -> +8.4 dB,
         // 1.0 -> +12.5 dB; loudness 0.5 -> +3.9 dB, 1.0 -> +10 dB)
         // so every part of a manual drag is clearly audible.
-        val bass = s.bassStrength.coerceIn(0f, 1f)
-        val loudness = s.loudnessGain.coerceIn(0f, 1f)
+        val bass = s.bassStrength.saneIn(0f, 1f)
+        val loudness = s.loudnessGain.saneIn(0f, 1f)
         snapshot = DspSnapshot(
             gainsDb = gains,
             bassDb = MAX_BASS_DB * bass.pow(1.4f),
             loudnessDb = MAX_LOUDNESS_DB * loudness.pow(1.35f),
-            preAmpDb = s.preAmpDb.coerceIn(-12f, 6f),
-            virtualizerStrength = s.virtualizerStrength.coerceIn(0f, 1f),
+            preAmpDb = s.preAmpDb.saneIn(-12f, 6f),
+            virtualizerStrength = s.virtualizerStrength.saneIn(0f, 1f),
             version = versionCounter.incrementAndGet()
         )
     }

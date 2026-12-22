@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -66,8 +67,50 @@ object LyricsRepository {
 
     // ------------------------------------------------------------ local
 
+    private val localCache = mutableMapOf<String, LyricsResult?>()
+
+    /**
+     * Drop every cached local-lyrics result. Called on manual
+     * library refresh so an externally added/edited/removed .lrc
+     * sidecar (or embedded-tag change) is picked up instead of the
+     * stale in-memory copy surviving for the whole process.
+     */
+    fun invalidateLocalCache() {
+        synchronized(localCache) { localCache.clear() }
+    }
+
+    /**
+     * Save a fresh fetch without downgrading: plain fetched lyrics
+     * must never overwrite/delete saved synced lyrics (a re-fetch
+     * that only finds plain this time keeps the synced copy and
+     * returns it). Synced fetches always save normally.
+     */
+    private fun saveFetchedLyrics(
+        context: Context,
+        song: Song,
+        rawText: String,
+        parsed: LyricsResult
+    ): LyricsResult {
+        if (!parsed.isSynced) {
+            val existing = loadSaved(context, song)
+            if (existing != null && existing.isSynced) {
+                return existing
+            }
+        }
+        val saved = saveLyrics(
+            context, song, rawText, synced = parsed.isSynced
+        )
+        return parsed.copy(saveFailed = !saved)
+    }
+
     suspend fun loadLocal(context: Context, song: Song): LyricsResult? =
         withContext(Dispatchers.IO) {
+            val cacheKey = "${song.id}|${song.uri}"
+            synchronized(localCache) {
+                if (localCache.containsKey(cacheKey)) {
+                    return@withContext localCache[cacheKey]
+                }
+            }
             // Synced beats plain across all local sources, so a plain
             // sidecar must not hide synced saved/embedded lyrics (and
             // vice versa). Providers run lazily in priority order:
@@ -80,16 +123,20 @@ object LyricsRepository {
                 { loadEmbedded(context, song) }
             )
             for (provider in providers) {
-                val candidate = provider() ?: continue
-                if (candidate.isSynced) return@withContext candidate
+                val candidate = runCatching { provider() }.getOrNull() ?: continue
+                if (candidate.isSynced) {
+                    synchronized(localCache) { localCache[cacheKey] = candidate }
+                    return@withContext candidate
+                }
                 if (firstPlain == null) firstPlain = candidate
             }
+            synchronized(localCache) { localCache[cacheKey] = firstPlain }
             firstPlain
         }
 
     /** Parse LRC text ([mm:ss.xx] lines, multi-timestamp, [offset:]) or plain text. */
     fun parseLyricsText(text: String, source: LyricsSource): LyricsResult? {
-        val cleaned = text.replace("\r\n", "\n").replace('\r', '\n').trim()
+        val cleaned = text.removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n').trim()
         if (cleaned.isBlank()) return null
         val stamp = Regex("""\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?]""")
         val offsetRegex = Regex("""(?i)\[offset:\s*([+-]?\d+)\s*]""")
@@ -142,6 +189,19 @@ object LyricsRepository {
         return LyricsResult(lines, source)
     }
 
+
+    /** Decode .lrc bytes: UTF-16/UTF-8 BOM aware, legacy fallback. */
+    private fun decodeLyricsBytes(bytes: ByteArray): String {
+        if (bytes.size >= 2) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            if (b0 == 0xFF && b1 == 0xFE) return String(bytes, charset("UTF-16LE")).removePrefix("\uFEFF")
+            if (b0 == 0xFE && b1 == 0xFF) return String(bytes, charset("UTF-16BE")).removePrefix("\uFEFF")
+        }
+        val utf8 = String(bytes, Charsets.UTF_8)
+        return if (utf8.count { it == '\uFFFD' } > 4) String(bytes, charset("ISO-8859-1")) else utf8
+    }
+
     // ------------------------------------------------------------ saved
 
     private fun savedKey(song: Song): String {
@@ -191,6 +251,9 @@ object LyricsRepository {
                 val file = File(dir, "$key.$ext")
                 if (file.exists() && !file.delete()) allGone = false
             }
+            synchronized(localCache) {
+                localCache.remove("${song.id}|${song.uri}")
+            }
             allGone
         }
 
@@ -220,13 +283,7 @@ object LyricsRepository {
                 else buffer.copyOf(total)
             }
         }.getOrNull() ?: return@withContext null
-        val utf8 = String(bytes, Charsets.UTF_8)
-        // Same legacy-encoding fallback as sidecar .lrc files.
-        val text = if (utf8.count { it == '\uFFFD' } > 4) {
-            String(bytes, charset("ISO-8859-1"))
-        } else {
-            utf8
-        }
+        val text = decodeLyricsBytes(bytes)
         val parsed = parseLyricsText(text, LyricsSource.SAVED)
             ?: return@withContext null
         val saved = saveLyrics(context, song, text, synced = parsed.isSynced)
@@ -273,7 +330,13 @@ object LyricsRepository {
             // Drop the other-kind file only after the new one is in
             // place, so a failed save keeps the old lyrics.
             val stale = File(dir, "$key.$dropExt")
-            if (stale.exists() && !stale.delete()) return false
+            if (stale.exists()) stale.delete()
+            synchronized(localCache) {
+                localCache.remove("${song.id}|${song.uri}")
+            }
+            // New lyrics are already in place; a stale other-kind
+            // file that refuses deletion does not make this a
+            // failed save (synced still wins on load).
             true
         } catch (e: Exception) {
             false
@@ -312,14 +375,8 @@ object LyricsRepository {
     }
 
     private fun readTextFile(file: File): String? = runCatching {
-        val bytes = file.readBytes()
-        val utf8 = String(bytes, Charsets.UTF_8)
-        // Many .lrc files are legacy-encoded; fall back if UTF-8 broke.
-        if (utf8.count { it == '\uFFFD' } > 4) {
-            String(bytes, charset("ISO-8859-1"))
-        } else {
-            utf8
-        }
+        if (file.length() > 2_000_000L) return@runCatching null
+        decodeLyricsBytes(file.readBytes())
     }.getOrNull()
 
     private fun resolveFilePath(context: Context, song: Song): String? {
@@ -375,7 +432,9 @@ object LyricsRepository {
                 }
                 val text = runCatching {
                     context.contentResolver.openInputStream(childUri)
-                        ?.use { String(it.readBytes(), Charsets.UTF_8) }
+                        ?.use { stream ->
+                            decodeLyricsBytes(stream.readNBytesCompat(2_000_000))
+                        }
                 }.getOrNull() ?: continue
                 parseLyricsText(text, LyricsSource.SIDECAR)
                     ?.let { return@runCatching it }
@@ -660,13 +719,13 @@ object LyricsRepository {
             return value
         }
         val vendorLength = readLittleEndianInt() ?: return null
-        if (vendorLength < 0 || pos + vendorLength > bytes.size) return null
+        if (vendorLength < 0 || pos.toLong() + vendorLength > bytes.size) return null
         pos += vendorLength
         val count = readLittleEndianInt() ?: return null
         if (count < 0 || count > 512) return null
         repeat(count) {
             val length = readLittleEndianInt() ?: return null
-            if (length < 0 || pos + length > bytes.size) return null
+            if (length < 0 || pos.toLong() + length > bytes.size) return null
             val entry = String(bytes, pos, length, Charsets.UTF_8)
             pos += length
             val key = entry.substringBefore('=', "").trim().uppercase()
@@ -842,28 +901,20 @@ object LyricsRepository {
                             encodeParams(params)
                     )
                     if (code != 200) {
-                        throw IllegalStateException(
-                            when {
-                                code == 404 && exactInstrumental ->
-                                    "LRCLIB marks this track as " +
-                                        "instrumental."
-                                code == 404 ->
-                                    "No lyrics found on LRCLIB for " +
-                                        "this song."
-                                else ->
-                                    "LRCLIB returned error $code. " +
-                                        "Try again later."
-                            }
-                        )
+                        // Not fatal: the q/track_name variants and
+                        // the lyrics.ovh fallback below still get
+                        // their chance (404 here is exactly the
+                        // not-found case they exist for).
+                        null
+                    } else {
+                        pickSearchResult(JSONArray(body), song, artist)
                     }
-                    pickSearchResult(JSONArray(body), song, artist)
                 }.getOrElse { error ->
                     if (error is kotlinx.coroutines.CancellationException) {
                         throw error
                     }
-                    // A usable exact hit is already in hand, so a
-                    // failed search must not lose those lyrics.
-                    if (exact == null) throw error
+                    // Search failing must not lose an exact hit,
+                    // and must not block the fallbacks below.
                     null
                 }
                 found = when {
@@ -896,7 +947,10 @@ object LyricsRepository {
                         } else {
                             null
                         }
-                    }.getOrNull()
+                    }.getOrElse { error ->
+                        if (error is kotlinx.coroutines.CancellationException) throw error
+                        null
+                    }
                     if (hit != null) {
                         found = hit
                         break
@@ -918,14 +972,17 @@ object LyricsRepository {
                     } else {
                         null
                     }
-                }.getOrNull()
+                }.getOrElse { error ->
+                    if (error is kotlinx.coroutines.CancellationException) throw error
+                    null
+                }
                 if (ovh != null) {
                     val parsed = parseLyricsText(ovh, LyricsSource.ONLINE)
                     if (parsed != null) {
-                        val saved = saveLyrics(
-                            context, song, ovh, synced = false
+                        ensureActive()
+                        return@runCatching saveFetchedLyrics(
+                            context, song, ovh, parsed
                         )
-                        return@runCatching parsed.copy(saveFailed = !saved)
                     }
                 }
             }
@@ -954,12 +1011,12 @@ object LyricsRepository {
                 ?: throw IllegalStateException(
                     "LRCLIB returned empty lyrics for this song."
                 )
-            val saved = saveLyrics(
-                context, song, raw, synced = synced != null
-            )
+            ensureActive()
             // Show the lyrics even when saving failed; the UI warns
-            // that they will not be there offline.
-            parsed.copy(saveFailed = !saved)
+            // that they will not be there offline. A plain result
+            // never downgrades saved synced lyrics (see
+            // saveFetchedLyrics).
+            saveFetchedLyrics(context, song, raw, parsed)
         }.fold(
             onSuccess = { Result.success(it) },
             onFailure = { error ->
@@ -1070,7 +1127,7 @@ object LyricsRepository {
                 // Unknown artist: title match alone must not save a
                 // different song with the same title, so a duration
                 // disagreement over 10 s rejects the candidate.
-                if (wantedArtist == null && diff > 25) continue
+                if (wantedArtist == null && diff > 10) continue
                 score += when {
                     diff == 0L -> 40
                     diff <= 2 -> 30
@@ -1081,7 +1138,7 @@ object LyricsRepository {
                 }
             }
             if (wantedArtist != null && !artistMatches &&
-                !(titleMatch == 2 && score >= 60)
+                !(titleMatch == 2 && score >= 90)
             ) {
                 continue
             }
@@ -1099,7 +1156,18 @@ object LyricsRepository {
         var cleaned = title.replace('_', ' ')
         val dash = cleaned.indexOf(" - ")
         if (dash > 0 && cleaned.length - dash > 6) {
-            cleaned = cleaned.substring(dash + 3)
+            // "Artist - Title" filenames: drop the prefix. But
+            // "Song - Nightcore Version" is a suffix, not an
+            // artist: keep the whole title then.
+            val suffix = cleaned.substring(dash + 3).lowercase()
+            val versionWords = listOf(
+                "nightcore", "remix", "cover", "live", "acoustic",
+                "instrumental", "sped", "slowed", "reverb",
+                "version", "edit", "mix", "remaster"
+            )
+            if (versionWords.none { suffix.contains(it) }) {
+                cleaned = cleaned.substring(dash + 3)
+            }
         }
         cleaned = cleaned
             .replace(Regex("""[\(\[][^\)\]]*[\)\]]"""), " ")
@@ -1121,6 +1189,20 @@ object LyricsRepository {
             key + "=" + URLEncoder.encode(value, "UTF-8").replace("+", "%20")
         }
 
+    /** Read at most [max] bytes (InputStream.readNBytes is API 33+). */
+    private fun java.io.InputStream.readNBytesCompat(max: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var remaining = max
+        while (remaining > 0) {
+            val read = read(buffer, 0, minOf(buffer.size, remaining))
+            if (read < 0) break
+            out.write(buffer, 0, read)
+            remaining -= read
+        }
+        return out.toByteArray()
+    }
+
     private fun httpGet(url: String): Pair<Int, String> {
         val connection = URL(url).openConnection() as HttpURLConnection
         try {
@@ -1137,8 +1219,9 @@ object LyricsRepository {
             } else {
                 connection.errorStream
             }
-            val body = stream?.bufferedReader(Charsets.UTF_8)
-                ?.use { it.readText() } ?: ""
+            val body = stream?.use {
+                String(it.readNBytesCompat(4_000_000), Charsets.UTF_8)
+            } ?: ""
             return code to body
         } finally {
             connection.disconnect()
