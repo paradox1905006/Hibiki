@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.3
+
+- Songs without thumbnail now show the selected companion character face in Now Playing (tap it to cycle happy, shy and angry expressions), and in the song list and mini-player placeholders. Real album art still shows whenever a song has it.
+
+## 0.4.2
+
+- Fixed the hero card growing huge on the home screen; it is now a compact fixed height like the prototype, with the character pose art cropped to the right side.
+
+## 0.4.1
+
+- AMOLED stays true black in Waifu Theme UI mode.
+
+## 0.4.0
+- Waifu Theme UI: Settings > Companion toggle rethemes the whole app
+  to the selected character (Auto follows rotation), prototype hero
+  card with pose art and character-voice greeting, faint character
+  background with user opacity slider (0-40%).
+
+## 0.3.5
+
+- Library scroll position is preserved: returning from Now Playing,
+  Settings or Equalizer goes back to the exact place in the music
+  list (search, filter, album, folder and playlist context included)
+  instead of jumping to the top. Changing search or filter still
+  starts the new list at the top.
+
 ## 0.3.4
 
 - Companion faces re-cropped face-centered so every character fits the

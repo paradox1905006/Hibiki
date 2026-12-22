@@ -15,13 +15,16 @@ val keystoreProperties = Properties()
 if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(FileInputStream(keystorePropertiesFile))
 }
-val storePath = keystoreProperties.getProperty("storeFile")
+fun signingValue(property: String, environment: String): String? =
+    System.getenv(environment)?.takeIf { it.isNotBlank() } ?: keystoreProperties.getProperty(property)
+
+val storePath = signingValue("storeFile", "HIBIKI_KEYSTORE")
 val keystoreFile = storePath?.takeIf { it.isNotBlank() }
     ?.let { rootProject.file(it).takeIf { f -> f.exists() && f.length() > 0 } }
 val isSigningConfigured = keystoreFile != null &&
-    !keystoreProperties.getProperty("storePassword").isNullOrBlank() &&
-    !keystoreProperties.getProperty("keyAlias").isNullOrBlank() &&
-    !keystoreProperties.getProperty("keyPassword").isNullOrBlank()
+    !signingValue("storePassword", "KEYSTORE_PASSWORD").isNullOrBlank() &&
+    !signingValue("keyAlias", "KEY_ALIAS").isNullOrBlank() &&
+    !signingValue("keyPassword", "KEY_PASSWORD").isNullOrBlank()
 
 android {
     namespace = "com.dparadox.hibiki"
@@ -31,8 +34,8 @@ android {
         applicationId = "com.dparadox.hibiki"
         minSdk = 26
         targetSdk = 35
-        versionCode = 14
-        versionName = "0.3.4"
+        versionCode = 19
+        versionName = "0.4.3"
     }
 
     signingConfigs {
@@ -45,9 +48,9 @@ android {
         create("release") {
             if (isSigningConfigured) {
                 storeFile = keystoreFile
-                storePassword = keystoreProperties.getProperty("storePassword")
-                keyAlias = keystoreProperties.getProperty("keyAlias")
-                keyPassword = keystoreProperties.getProperty("keyPassword")
+                storePassword = signingValue("storePassword", "KEYSTORE_PASSWORD")
+                keyAlias = signingValue("keyAlias", "KEY_ALIAS")
+                keyPassword = signingValue("keyPassword", "KEY_PASSWORD")
             }
             // V1 + V2 + V3 all enabled so strict installers accept the APK.
             enableV1Signing = true

@@ -6,6 +6,8 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,6 +28,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -67,6 +72,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -78,6 +84,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -107,17 +116,42 @@ fun HomeScreen(
     onAddToQueue: (Song) -> Unit = {},
     onToggleFavorite: (Song) -> Unit = {},
     libraryMode: LibraryMode = LibraryMode.ALL,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    // Hoisted by MainActivity (above navigation) so leaving for Now
+    // Playing / Settings / Equalizer and coming back restores the
+    // exact list position and filter context instead of jumping to
+    // the top. AnimatedContent disposes this screen while another
+    // screen shows, so local remember state would be lost.
+    listState: LazyListState = rememberLazyListState(),
+    playlistListState: LazyListState = rememberLazyListState(),
+    drawerListState: LazyListState = rememberLazyListState(),
+    queryState: MutableState<String> = remember { mutableStateOf("") },
+    filterState: MutableState<LibraryFilter> =
+        remember { mutableStateOf(LibraryFilter.ALL) },
+    sourceFilterState: MutableState<String?> =
+        remember { mutableStateOf(null) },
+    selectedPlaylistIdState: MutableState<Long?> =
+        remember { mutableStateOf(null) },
+    selectedAlbumState: MutableState<String?> =
+        remember { mutableStateOf(null) },
+    selectedFolderKeyState: MutableState<String?> =
+        remember { mutableStateOf(null) }
 ) {
-    var query by remember { mutableStateOf("") }
-    var filter by remember { mutableStateOf(LibraryFilter.ALL) }
-    var sourceFilter by remember { mutableStateOf<String?>(null) }
-    var selectedPlaylistId by remember { mutableStateOf<Long?>(null) }
-    var selectedAlbum by remember { mutableStateOf<String?>(null) }
-    var selectedFolderKey by remember { mutableStateOf<String?>(null) }
+    var query by queryState
+    var filter by filterState
+    var sourceFilter by sourceFilterState
+    var selectedPlaylistId by selectedPlaylistIdState
+    var selectedAlbum by selectedAlbumState
+    var selectedFolderKey by selectedFolderKeyState
     val playlists by PlaylistStore.playlists.collectAsState()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    // A new filter/search/selection is a new list: start it at the
+    // top. Plain navigation (Now Playing, Settings, Equalizer) does
+    // NOT call this, so the saved position is restored on return.
+    fun resetListScroll() {
+        scope.launch { listState.scrollToItem(0) }
+    }
     fun closeDrawer() {
         scope.launch { drawerState.close() }
     }
@@ -156,6 +190,7 @@ fun HomeScreen(
         drawerContent = {
             ModalDrawerSheet {
                 HibikiDrawerContent(
+                    listState = drawerListState,
                     songs = songs,
                     favoritesCount = favorites.size,
                     recentsCount = recents.size,
@@ -168,6 +203,7 @@ fun HomeScreen(
                         selectedPlaylistId = null
                         selectedAlbum = null
                         selectedFolderKey = null
+                        resetListScroll()
                         closeDrawer()
                     },
                     onShowFavorites = {
@@ -175,6 +211,7 @@ fun HomeScreen(
                         selectedPlaylistId = null
                         selectedAlbum = null
                         selectedFolderKey = null
+                        resetListScroll()
                         closeDrawer()
                     },
                     onShowRecent = {
@@ -182,9 +219,15 @@ fun HomeScreen(
                         selectedPlaylistId = null
                         selectedAlbum = null
                         selectedFolderKey = null
+                        resetListScroll()
                         closeDrawer()
                     },
                     onSelectPlaylist = { playlistId ->
+                        if (playlistId != selectedPlaylistId) {
+                            scope.launch {
+                                playlistListState.scrollToItem(0)
+                            }
+                        }
                         selectedPlaylistId = playlistId
                         selectedAlbum = null
                         selectedFolderKey = null
@@ -196,6 +239,7 @@ fun HomeScreen(
                         selectedPlaylistId = null
                         filter = LibraryFilter.ALL
                         sourceFilter = null
+                        resetListScroll()
                         closeDrawer()
                     },
                     onSelectFolder = { folderKey ->
@@ -204,6 +248,7 @@ fun HomeScreen(
                         selectedPlaylistId = null
                         filter = LibraryFilter.ALL
                         sourceFilter = null
+                        resetListScroll()
                         closeDrawer()
                     },
                     onPlaylistDeleted = { playlistId ->
@@ -224,6 +269,7 @@ fun HomeScreen(
             selectedPlaylistId = null
         }
         PlaylistDetail(
+            listState = playlistListState,
             playlist = selectedPlaylist,
             playerState = playerState,
             onClose = { selectedPlaylistId = null },
@@ -232,12 +278,19 @@ fun HomeScreen(
         )
     } else {
     if (selectedAlbum != null) {
-        BackHandler(enabled = drawerState.isClosed) { selectedAlbum = null }
+        BackHandler(enabled = drawerState.isClosed) {
+            selectedAlbum = null
+            resetListScroll()
+        }
     }
     if (selectedFolderKey != null) {
-        BackHandler(enabled = drawerState.isClosed) { selectedFolderKey = null }
+        BackHandler(enabled = drawerState.isClosed) {
+            selectedFolderKey = null
+            resetListScroll()
+        }
     }
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 110.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -279,7 +332,12 @@ fun HomeScreen(
         item(key = "search") {
             OutlinedTextField(
                 value = query,
-                onValueChange = { query = it },
+                onValueChange = {
+                    if (it != query) {
+                        query = it
+                        resetListScroll()
+                    }
+                },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search") },
                 placeholder = { Text("Search songs, artists, albums") },
                 singleLine = true,
@@ -298,6 +356,7 @@ fun HomeScreen(
                         filter = LibraryFilter.ALL
                         selectedAlbum = null
                         selectedFolderKey = null
+                        resetListScroll()
                     },
                     label = { Text("All songs", maxLines = 1, softWrap = false) },
                     leadingIcon = {
@@ -311,6 +370,7 @@ fun HomeScreen(
                         filter = LibraryFilter.FAVORITES
                         selectedAlbum = null
                         selectedFolderKey = null
+                        resetListScroll()
                     },
                     label = { Text("Favorites", maxLines = 1, softWrap = false) },
                     leadingIcon = {
@@ -324,6 +384,7 @@ fun HomeScreen(
                         filter = LibraryFilter.RECENT
                         selectedAlbum = null
                         selectedFolderKey = null
+                        resetListScroll()
                     },
                     label = { Text("Recent", maxLines = 1, softWrap = false) },
                     leadingIcon = {
@@ -343,13 +404,19 @@ fun HomeScreen(
                     ) {
                         FilterChip(
                             selected = sourceFilter == null,
-                            onClick = { sourceFilter = null },
+                            onClick = {
+                                sourceFilter = null
+                                resetListScroll()
+                            },
                             label = { Text("All sources", maxLines = 1, softWrap = false) }
                         )
                         sources.forEach { source ->
                             FilterChip(
                                 selected = sourceFilter == source,
-                                onClick = { sourceFilter = source },
+                                onClick = {
+                                    sourceFilter = source
+                                    resetListScroll()
+                                },
                                 label = {
                                     Text(
                                         "$source (" +
@@ -407,7 +474,10 @@ fun HomeScreen(
                                     .onSecondaryContainer.copy(alpha = 0.8f)
                             )
                         }
-                        TextButton(onClick = { selectedAlbum = null }) {
+                        TextButton(onClick = {
+                            selectedAlbum = null
+                            resetListScroll()
+                        }) {
                             Icon(
                                 Icons.Filled.Close,
                                 contentDescription = null,
@@ -470,7 +540,10 @@ fun HomeScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        TextButton(onClick = { selectedFolderKey = null }) {
+                        TextButton(onClick = {
+                            selectedFolderKey = null
+                            resetListScroll()
+                        }) {
                             Icon(
                                 Icons.Filled.Close,
                                 contentDescription = null,
@@ -566,10 +639,10 @@ private fun HeroCard(
         colors = CardDefaults.cardColors(
             containerColor = glassCardColor(MaterialTheme.colorScheme.primaryContainer)
         ),
-        modifier = Modifier.fillMaxWidth().liquidGlass(RoundedCornerShape(28.dp))
+        modifier = Modifier.fillMaxWidth().height(196.dp).liquidGlass(RoundedCornerShape(28.dp))
     ) {
         Box(
-            modifier = Modifier.background(
+            modifier = Modifier.fillMaxSize().background(
                 Brush.linearGradient(
                     listOf(
                         MaterialTheme.colorScheme.primaryContainer,
@@ -578,18 +651,62 @@ private fun HeroCard(
                 )
             )
         ) {
-            Column(modifier = Modifier.padding(20.dp)) {
+            // Prototype hero: character pose art fading in from the
+            // right edge (waifu mode), gradient keeps text readable.
+            if (LocalWaifuTheme.current) {
+                Crossfade(
+                    targetState = companion.poseRes,
+                    label = "heroPose",
+                    modifier = Modifier.matchParentSize()
+                ) { poseRes ->
+                    Image(
+                        painter = painterResource(poseRes),
+                        contentDescription = companion.name,
+                        contentScale = ContentScale.Crop,
+                        alignment = Alignment.TopCenter,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .fillMaxHeight()
+                            .fillMaxWidth(0.46f)
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(
+                                    MaterialTheme.colorScheme.primaryContainer,
+                                    MaterialTheme.colorScheme.primaryContainer
+                                        .copy(alpha = 0.55f),
+                                    Color.Transparent
+                                )
+                            )
+                        )
+                )
+            }
+            Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = greeting.title,
+                            text = if (LocalWaifuTheme.current) {
+                                companion.voiceGreeting
+                            } else {
+                                greeting.title
+                            },
                             style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
                         Text(
-                            text = greeting.subline,
+                            text = if (LocalWaifuTheme.current) {
+                                greeting.title + " - " + companion.name
+                            } else {
+                                greeting.subline
+                            },
                             style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.9f)
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -614,7 +731,7 @@ private fun HeroCard(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CompanionFace(
                             character = companion,
-                            size = 72.dp,
+                            size = 56.dp,
                             animated = true,
                             expression = expression,
                             onTap = { tapExpression = expression.next() }
@@ -631,7 +748,7 @@ private fun HeroCard(
                         )
                     }
                 }
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.weight(1f))
                 AnimatedContent(
                     targetState = currentSong,
                     transitionSpec = { fadeIn() togetherWith fadeOut() },
@@ -651,7 +768,7 @@ private fun HeroCard(
                                 .clickable { onOpenNowPlaying() }
                                 .padding(4.dp)
                         ) {
-                            AlbumArt(song = song, size = 56.dp, cornerRadius = 14.dp)
+                            AlbumArt(song = song, size = 44.dp, cornerRadius = 12.dp, companionFallback = true)
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -737,7 +854,7 @@ private fun SongRow(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
-            AlbumArt(song = song, size = 52.dp, cornerRadius = 14.dp)
+            AlbumArt(song = song, size = 52.dp, cornerRadius = 14.dp, companionFallback = true)
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -849,6 +966,7 @@ private fun SongRow(
 /** Playlist songs: play all / tap to play, rename, delete, remove songs. */
 @Composable
 private fun PlaylistDetail(
+    listState: LazyListState,
     playlist: com.dparadox.hibiki.data.Playlist,
     playerState: PlayerUiState,
     onClose: () -> Unit,
@@ -910,6 +1028,7 @@ private fun PlaylistDetail(
     }
 
     LazyColumn(
+        state = listState,
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             start = 16.dp, end = 16.dp, top = 12.dp, bottom = 110.dp
@@ -995,7 +1114,7 @@ private fun PlaylistDetail(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
-                    AlbumArt(song = song, size = 52.dp, cornerRadius = 14.dp)
+                    AlbumArt(song = song, size = 52.dp, cornerRadius = 14.dp, companionFallback = true)
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(

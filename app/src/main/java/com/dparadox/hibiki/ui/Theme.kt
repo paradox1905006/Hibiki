@@ -28,6 +28,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.material3.ColorScheme
+import com.dparadox.hibiki.data.CompanionChoice
 import com.dparadox.hibiki.data.ThemeMode
 
 // Hibiki fallback palette: deep indigo + soft pink, matching the logo.
@@ -76,6 +78,53 @@ private val HibikiLight = lightColorScheme(
     onSurfaceVariant = Color(0xFF4E4356)
 )
 
+
+/** Waifu Theme palette for one character (seed colors). */
+private data class WaifuPalette(
+    val primary: Long, val container: Long, val onContainer: Long,
+    val secondary: Long, val secondaryContainer: Long, val tertiary: Long,
+    val background: Long, val surface: Long, val surfaceVariant: Long
+)
+
+private fun waifuPalette(choice: CompanionChoice): WaifuPalette? = when (choice) {
+    CompanionChoice.NEZUKO -> WaifuPalette(0xFFF2A7BB,0xFF5C2E3E,0xFFFFD9E2,0xFFA8C3A0,0xFF33452E,0xFF8FBF7F,0xFF1A1216,0xFF241A20,0xFF33262E)
+    CompanionChoice.MITSURI -> WaifuPalette(0xFFFFB7C5,0xFF63303E,0xFFFFDCE3,0xFFB5D99C,0xFF3A4A2C,0xFF9ED07A,0xFF1C1216,0xFF271B21,0xFF372931)
+    CompanionChoice.SHINOBU -> WaifuPalette(0xFFD0A2F7,0xFF4A2E63,0xFFEBD9FF,0xFFB39DDB,0xFF3D3358,0xFFCE93D8,0xFF150F1F,0xFF1E1729,0xFF2C2338)
+    CompanionChoice.HINATA -> WaifuPalette(0xFFC5B3E6,0xFF453A63,0xFFE6DEFA,0xFFA8B8E8,0xFF333D5C,0xFFB8A9D9,0xFF12141F,0xFF1A1D29,0xFF282C3A)
+    CompanionChoice.MARIN -> WaifuPalette(0xFFFF9EBB,0xFF63303F,0xFFFFD9E4,0xFFFFC48F,0xFF5C3D26,0xFFFF8FA3,0xFF1C1116,0xFF271A20,0xFF38262F)
+    CompanionChoice.ROXY -> WaifuPalette(0xFF9EC5F5,0xFF2E4A63,0xFFD9EAFF,0xFFA8D8EA,0xFF2C4452,0xFF7FB3E0,0xFF0F1620,0xFF17202B,0xFF243140)
+    CompanionChoice.REM -> WaifuPalette(0xFFA5D8F5,0xFF2C4E63,0xFFD9F0FF,0xFFB8E2F2,0xFF2E4A56,0xFF8FCDE8,0xFF0F1820,0xFF17232B,0xFF24333F)
+    CompanionChoice.RAM -> WaifuPalette(0xFFF5A5B8,0xFF632E3A,0xFFFFD9E0,0xFFF2C4CE,0xFF56333E,0xFFE88FA5,0xFF1C1114,0xFF271A1E,0xFF38262C)
+    CompanionChoice.AUTO -> null
+}
+
+/** Recolors a scheme with the character palette; light mode flips containers. */
+private fun ColorScheme.waifu(choice: CompanionChoice, light: Boolean): ColorScheme {
+    val w = waifuPalette(choice) ?: return this
+    return if (light) copy(
+        primary = Color(w.container), onPrimary = Color.White,
+        primaryContainer = Color(w.onContainer), onPrimaryContainer = Color(0xFF2A1620),
+        secondary = Color(w.secondaryContainer), secondaryContainer = Color(w.secondary),
+        tertiary = Color(w.tertiary),
+        background = Color(0xFFFFF8FA), surface = Color(0xFFFFF8FA),
+        surfaceVariant = Color(w.onContainer)
+    ) else copy(
+        primary = Color(w.primary), onPrimary = Color(0xFF33151F),
+        primaryContainer = Color(w.container), onPrimaryContainer = Color(w.onContainer),
+        secondary = Color(w.secondary), secondaryContainer = Color(w.secondaryContainer),
+        tertiary = Color(w.tertiary),
+        // AMOLED stays true black even in waifu mode.
+        background = if (background == Color.Black) Color.Black
+            else Color(w.background),
+        surface = if (surface == Color.Black) Color.Black
+            else Color(w.surface),
+        surfaceVariant = Color(w.surfaceVariant)
+    )
+}
+
+/** True when Waifu Theme UI is on; hero/mini-player read this. */
+val LocalWaifuTheme = compositionLocalOf { false }
+
 /** True when Liquid Glass style is on; cards read this to go translucent. */
 val LocalLiquidGlass = compositionLocalOf { false }
 
@@ -84,6 +133,7 @@ fun HibikiTheme(
     mode: ThemeMode = if (isSystemInDarkTheme()) ThemeMode.DARK else ThemeMode.LIGHT,
     liquidGlass: Boolean = false,
     dynamicColor: Boolean = true,
+    waifuChoice: CompanionChoice? = null,
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
@@ -99,8 +149,14 @@ fun HibikiTheme(
                 dynamicLightColorScheme(context)
             } else HibikiLight
     }
-    CompositionLocalProvider(LocalLiquidGlass provides liquidGlass) {
-        MaterialTheme(colorScheme = colorScheme, content = content)
+    val themed = if (waifuChoice != null) {
+        colorScheme.waifu(waifuChoice, light = mode == ThemeMode.LIGHT)
+    } else colorScheme
+    CompositionLocalProvider(
+        LocalLiquidGlass provides liquidGlass,
+        LocalWaifuTheme provides (waifuChoice != null)
+    ) {
+        MaterialTheme(colorScheme = themed, content = content)
     }
 }
 

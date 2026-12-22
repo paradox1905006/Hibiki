@@ -466,6 +466,18 @@ class HibikiPrefs(context: Context) {
         prefs.edit().putString(KEY_COMPANION, choice.name).apply()
     }
 
+    /** Waifu Theme UI: whole app rethemes to the selected companion. */
+    fun waifuThemeEnabled(): Boolean = prefs.getBoolean(KEY_WAIFU_THEME, false)
+    fun setWaifuThemeEnabled(v: Boolean) {
+        prefs.edit().putBoolean(KEY_WAIFU_THEME, v).apply()
+    }
+    /** Faint character background opacity in waifu mode, 0f..0.4f. */
+    fun waifuBackgroundOpacity(): Float =
+        prefs.getFloat(KEY_WAIFU_BG_OPACITY, 0.16f).coerceIn(0f, 0.4f)
+    fun setWaifuBackgroundOpacity(v: Float) {
+        prefs.edit().putFloat(KEY_WAIFU_BG_OPACITY, v.coerceIn(0f, 0.4f)).apply()
+    }
+
     /** Accepted Terms & Conditions version; 0 = never accepted. */
     fun acceptedTermsVersion(): Int = prefs.getInt(KEY_TERMS_VERSION, 0)
     fun setAcceptedTermsVersion(version: Int) {
@@ -504,6 +516,8 @@ class HibikiPrefs(context: Context) {
         private const val KEY_EQ_USER_PRESETS = "eq_user_presets"
         private const val KEY_TERMS_VERSION = "terms_version_accepted"
         private const val KEY_COMPANION = "companion_choice"
+        private const val KEY_WAIFU_THEME = "waifu_theme_enabled"
+        private const val KEY_WAIFU_BG_OPACITY = "waifu_bg_opacity"
     }
 }
 

@@ -348,7 +348,11 @@ fun NowPlayingScreen(
                     song = song,
                     size = 300.dp,
                     cornerRadius = 32.dp,
-                    modifier = Modifier.scale(artScale)
+                    modifier = Modifier.scale(artScale),
+                    // No thumbnail: companion face instead of the
+                    // plain note; tap cycles her expression.
+                    companionFallback = true,
+                    companionInteractive = true
                 )
             }
 

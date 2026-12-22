@@ -44,3 +44,43 @@ object CompanionStore {
         HibikiPrefs(context.applicationContext).setCompanionChoice(choice)
     }
 }
+
+/** Waifu Theme UI state: on/off + faint background opacity. */
+data class WaifuThemeState(
+    val enabled: Boolean = false,
+    val backgroundOpacity: Float = 0.16f
+)
+
+object WaifuThemeStore {
+    private val _state = MutableStateFlow(WaifuThemeState())
+    val state: StateFlow<WaifuThemeState> = _state
+
+    @Volatile
+    private var loaded = false
+
+    fun init(context: Context) {
+        if (loaded) return
+        synchronized(this) {
+            if (loaded) return
+            val prefs = HibikiPrefs(context.applicationContext)
+            _state.value = WaifuThemeState(
+                enabled = prefs.waifuThemeEnabled(),
+                backgroundOpacity = prefs.waifuBackgroundOpacity()
+            )
+            loaded = true
+        }
+    }
+
+    fun setEnabled(context: Context, enabled: Boolean) {
+        init(context)
+        _state.value = _state.value.copy(enabled = enabled)
+        HibikiPrefs(context.applicationContext).setWaifuThemeEnabled(enabled)
+    }
+
+    fun setBackgroundOpacity(context: Context, opacity: Float) {
+        init(context)
+        val value = opacity.coerceIn(0f, 0.4f)
+        _state.value = _state.value.copy(backgroundOpacity = value)
+        HibikiPrefs(context.applicationContext).setWaifuBackgroundOpacity(value)
+    }
+}

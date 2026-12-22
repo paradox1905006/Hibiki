@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import com.dparadox.hibiki.data.CompanionChoice
 import com.dparadox.hibiki.data.CompanionStore
+import com.dparadox.hibiki.data.WaifuThemeStore
 import com.dparadox.hibiki.data.HibikiPrefs
 import com.dparadox.hibiki.data.LibraryMode
 import com.dparadox.hibiki.data.LibrarySettingsStore
@@ -229,7 +230,7 @@ fun SettingsScreen(
         ) {
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                 Text(
-                    text = "Hibiki 0.3.4",
+                    text = "Hibiki 0.4.3",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -391,7 +392,69 @@ private fun CompanionSettingsSection() {
                 }
                 Spacer(Modifier.height(8.dp))
             }
+            Spacer(Modifier.height(8.dp))
+            WaifuThemeControls(currentName = current.shortName)
         }
+    }
+}
+
+/**
+ * "Use Waifu Theme UI" toggle + faint background opacity slider,
+ * directly below the companion avatar grid. ON rethemes the whole
+ * app to the selected companion (Auto follows the rotation).
+ */
+@Composable
+private fun WaifuThemeControls(currentName: String) {
+    val context = LocalContext.current
+    LaunchedEffect(Unit) { WaifuThemeStore.init(context) }
+    val waifu by WaifuThemeStore.state.collectAsState()
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "Use Waifu Theme UI",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = if (waifu.enabled) {
+                    "Whole app follows the $currentName theme, Master."
+                } else {
+                    "Turn on to theme the whole app after your companion."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = waifu.enabled,
+            onCheckedChange = { WaifuThemeStore.setEnabled(context, it) }
+        )
+    }
+    if (waifu.enabled) {
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "Background opacity",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "${(waifu.backgroundOpacity * 100).toInt()}%",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        Slider(
+            value = waifu.backgroundOpacity,
+            onValueChange = { WaifuThemeStore.setBackgroundOpacity(context, it) },
+            valueRange = 0f..0.4f
+        )
+        Text(
+            text = "How strongly $currentName shows behind the app.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

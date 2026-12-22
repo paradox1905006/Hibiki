@@ -55,20 +55,37 @@ import com.dparadox.hibiki.player.VisualizerBus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/** Album art with a soft Material 3 placeholder when a song has none. */
+/**
+ * Album art with a soft Material 3 placeholder when a song has none.
+ * With [companionFallback], a song without thumbnail shows the
+ * selected companion character's face instead of the plain note icon
+ * (real album art always wins when present). With
+ * [companionInteractive] (Now Playing), tapping that face cycles her
+ * expression happy -> shy -> angry with the same bounce/crossfade as
+ * the greeting face.
+ */
 @Composable
 fun AlbumArt(
     song: Song?,
     size: Dp,
     cornerRadius: Dp = 16.dp,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    companionFallback: Boolean = false,
+    companionInteractive: Boolean = false
 ) {
     val context = LocalContext.current
     var bitmap by remember(song?.id) { mutableStateOf<Bitmap?>(null) }
+    // Distinguishes "still loading" from "song truly has no art", so
+    // the companion face never flashes before real art arrives.
+    var loadFinished by remember(song?.id) { mutableStateOf(false) }
 
     LaunchedEffect(song?.id) {
         bitmap = null
-        val current = song ?: return@LaunchedEffect
+        loadFinished = false
+        val current = song ?: run {
+            loadFinished = true
+            return@LaunchedEffect
+        }
         val loaded = withContext(Dispatchers.IO) {
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -89,6 +106,7 @@ fun AlbumArt(
             }
         }
         bitmap = loaded
+        loadFinished = true
     }
 
     val shape = RoundedCornerShape(cornerRadius)
@@ -114,6 +132,11 @@ fun AlbumArt(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
+        } else if (companionFallback && song != null && loadFinished) {
+            CompanionArtFallback(
+                size = size,
+                interactive = companionInteractive
+            )
         } else {
             Icon(
                 imageVector = Icons.Filled.MusicNote,
@@ -123,6 +146,34 @@ fun AlbumArt(
             )
         }
     }
+}
+
+/**
+ * Companion face shown in place of missing album art. Follows the
+ * selected companion (Auto rotation included) whether Waifu Theme UI
+ * is on or off. Expression starts from the time of day; when
+ * [interactive], tapping cycles happy -> shy -> angry (override
+ * resets when the time slot changes), with CompanionFace's bounce
+ * and crossfade, same as the greeting face.
+ */
+@Composable
+private fun CompanionArtFallback(size: Dp, interactive: Boolean) {
+    val companion = rememberCurrentCompanion()
+    val timeExpression = rememberTimeExpression()
+    var tapExpression by remember(timeExpression, companion.choice) {
+        mutableStateOf<CompanionExpression?>(null)
+    }
+    CompanionFace(
+        character = companion,
+        size = size * 0.74f,
+        ringWidth = if (size > 100.dp) 3.dp else 1.dp,
+        expression = tapExpression ?: timeExpression,
+        onTap = if (interactive) {
+            { tapExpression = (tapExpression ?: timeExpression).next() }
+        } else {
+            null
+        }
+    )
 }
 
 /**
@@ -178,9 +229,13 @@ fun BottomWaveVisualizer(
         label = "wavePlayFactor"
     )
 
-    val baseColor = when (settings.colorMode) {
-        VisualizerColorMode.STATIC -> Color(settings.staticColorArgb)
-        VisualizerColorMode.RGB -> Color.hsv(hue, 0.72f, 1f)
+    // Waifu Theme UI: wave follows the character palette unless RGB.
+    val waifuPrimary = MaterialTheme.colorScheme.primary
+    val baseColor = when {
+        settings.colorMode == VisualizerColorMode.RGB ->
+            Color.hsv(hue, 0.72f, 1f)
+        LocalWaifuTheme.current -> waifuPrimary
+        else -> Color(settings.staticColorArgb)
     }
     val levels: FloatArray = if (preview) {
         FloatArray(36) { i ->

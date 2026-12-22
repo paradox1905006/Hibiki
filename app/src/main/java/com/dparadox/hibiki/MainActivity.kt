@@ -20,8 +20,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,6 +58,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.NavigationBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -67,6 +72,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -78,6 +85,7 @@ import com.dparadox.hibiki.data.HibikiPrefs
 import com.dparadox.hibiki.data.MusicRepository
 import com.dparadox.hibiki.data.Song
 import com.dparadox.hibiki.data.CompanionStore
+import com.dparadox.hibiki.data.WaifuThemeStore
 import com.dparadox.hibiki.data.LibrarySettingsStore
 import com.dparadox.hibiki.data.PlaylistStore
 import com.dparadox.hibiki.data.ThemeSettingsStore
@@ -88,12 +96,15 @@ import com.dparadox.hibiki.ui.AlbumArt
 import com.dparadox.hibiki.ui.EqualizerScreen
 import com.dparadox.hibiki.ui.HibikiTheme
 import com.dparadox.hibiki.ui.HomeScreen
+import com.dparadox.hibiki.ui.LibraryFilter
 import com.dparadox.hibiki.ui.AddToPlaylistDialog
 import com.dparadox.hibiki.ui.BottomWaveVisualizer
 import com.dparadox.hibiki.ui.NowPlayingScreen
 import com.dparadox.hibiki.ui.HIBIKI_TERMS_VERSION
 import com.dparadox.hibiki.ui.SettingsScreen
 import com.dparadox.hibiki.ui.TermsScreen
+import com.dparadox.hibiki.ui.LocalWaifuTheme
+import com.dparadox.hibiki.ui.rememberCurrentCompanion
 import com.dparadox.hibiki.ui.liquidGlass
 import kotlinx.coroutines.launch
 
@@ -108,11 +119,19 @@ class MainActivity : ComponentActivity() {
         VisualizerSettingsStore.init(this)
         LibrarySettingsStore.init(this)
         CompanionStore.init(this)
+        WaifuThemeStore.init(this)
         PlaylistStore.init(this)
         FloatingVisualizer.init(this)
         setContent {
             val theme by ThemeSettingsStore.settings.collectAsState()
-            HibikiTheme(mode = theme.mode, liquidGlass = theme.liquidGlass) {
+            val waifu by WaifuThemeStore.state.collectAsState()
+            // Auto companion: waifu theme follows the rotating character.
+            val companion = rememberCurrentCompanion()
+            HibikiTheme(
+                mode = theme.mode,
+                liquidGlass = theme.liquidGlass,
+                waifuChoice = if (waifu.enabled) companion.choice else null
+            ) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
@@ -134,6 +153,20 @@ class MainActivity : ComponentActivity() {
                             } else Modifier
                         )
                     ) {
+                        if (waifu.enabled && waifu.backgroundOpacity > 0f) {
+                            Crossfade(
+                                targetState = companion.poseRes,
+                                label = "waifuBackground"
+                            ) { poseRes ->
+                                Image(
+                                    painter = painterResource(poseRes),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    alpha = waifu.backgroundOpacity,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
                         HibikiApp()
                     }
                 }
@@ -180,6 +213,22 @@ private fun HibikiApp() {
     var tab by remember { mutableStateOf(HibikiTab.LIBRARY) }
     var showNowPlaying by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    // Library scroll + filter context live here, above navigation:
+    // AnimatedContent disposes HomeScreen while Now Playing /
+    // Settings / Equalizer show, so hoisting keeps the exact list
+    // position (and search/filter/selection) for the return trip,
+    // including mini-player tap -> Now Playing -> back.
+    val homeListState = remember { LazyListState() }
+    val playlistListState = remember { LazyListState() }
+    val drawerListState = remember { LazyListState() }
+    val homeQueryState = remember { mutableStateOf("") }
+    val homeFilterState = remember { mutableStateOf(LibraryFilter.ALL) }
+    val homeSourceFilterState = remember { mutableStateOf<String?>(null) }
+    val homeSelectedPlaylistIdState =
+        remember { mutableStateOf<Long?>(null) }
+    val homeSelectedAlbumState = remember { mutableStateOf<String?>(null) }
+    val homeSelectedFolderKeyState =
+        remember { mutableStateOf<String?>(null) }
     var lastBackPressMs by remember { mutableStateOf(0L) }
     var termsAccepted by remember {
         mutableStateOf(prefs.acceptedTermsVersion() >= HIBIKI_TERMS_VERSION)
@@ -318,9 +367,13 @@ private fun HibikiApp() {
     }
 
     Scaffold(
+        containerColor = androidx.compose.ui.graphics.Color.Transparent,
         topBar = {
             if (!showNowPlaying && !showSettings) {
                 TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+                    ),
                     title = {
                         Column {
                             Text(
@@ -372,7 +425,9 @@ private fun HibikiApp() {
                             )
                         }
                     }
-                    NavigationBar {
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                    ) {
                         NavigationBarItem(
                             selected = tab == HibikiTab.LIBRARY,
                             onClick = { tab = HibikiTab.LIBRARY },
@@ -502,7 +557,18 @@ private fun HibikiApp() {
                                     toast("Added to queue")
                                 },
                                 onToggleFavorite = { song -> toggleFavorite(song) },
-                                libraryMode = librarySettings.mode
+                                libraryMode = librarySettings.mode,
+                                listState = homeListState,
+                                playlistListState = playlistListState,
+                                drawerListState = drawerListState,
+                                queryState = homeQueryState,
+                                filterState = homeFilterState,
+                                sourceFilterState = homeSourceFilterState,
+                                selectedPlaylistIdState =
+                                    homeSelectedPlaylistIdState,
+                                selectedAlbumState = homeSelectedAlbumState,
+                                selectedFolderKeyState =
+                                    homeSelectedFolderKeyState
                             )
                             HibikiTab.EQUALIZER -> EqualizerScreen(
                                 onClose = { tab = HibikiTab.LIBRARY }
@@ -555,7 +621,15 @@ private fun MiniPlayer(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
             ) {
-                AlbumArt(song = song, size = 48.dp, cornerRadius = 12.dp)
+                if (LocalWaifuTheme.current) {
+                    com.dparadox.hibiki.ui.CompanionFace(
+                        character = rememberCurrentCompanion(),
+                        size = 48.dp,
+                        ringWidth = 1.dp
+                    )
+                } else {
+                    AlbumArt(song = song, size = 48.dp, cornerRadius = 12.dp, companionFallback = true)
+                }
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(

@@ -1,0 +1,1 @@
+AMOLED stays true black in Waifu Theme UI mode.

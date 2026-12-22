@@ -73,7 +73,9 @@ data class CompanionCharacter(
     @DrawableRes val faceRes: Int,
     @DrawableRes val happyRes: Int,
     @DrawableRes val shyRes: Int,
-    @DrawableRes val angryRes: Int
+    @DrawableRes val angryRes: Int,
+    @DrawableRes val poseRes: Int,
+    val voiceGreeting: String
 ) {
     @DrawableRes
     fun faceResFor(expression: CompanionExpression): Int = when (expression) {
@@ -90,56 +92,72 @@ val COMPANION_CHARACTERS: List<CompanionCharacter> = listOf(
         "Demon Slayer", R.drawable.companion_nezuko,
         R.drawable.companion_nezuko_happy,
         R.drawable.companion_nezuko_shy,
-        R.drawable.companion_nezuko_angry
+        R.drawable.companion_nezuko_angry,
+        R.drawable.companion_nezuko_pose,
+        "Mmph, Master~"
     ),
     CompanionCharacter(
         CompanionChoice.MITSURI, "Mitsuri Kanroji", "Mitsuri",
         "Demon Slayer", R.drawable.companion_mitsuri,
         R.drawable.companion_mitsuri_happy,
         R.drawable.companion_mitsuri_shy,
-        R.drawable.companion_mitsuri_angry
+        R.drawable.companion_mitsuri_angry,
+        R.drawable.companion_mitsuri_pose,
+        "Master, Master!"
     ),
     CompanionCharacter(
         CompanionChoice.SHINOBU, "Shinobu Kocho", "Shinobu",
         "Demon Slayer", R.drawable.companion_shinobu,
         R.drawable.companion_shinobu_happy,
         R.drawable.companion_shinobu_shy,
-        R.drawable.companion_shinobu_angry
+        R.drawable.companion_shinobu_angry,
+        R.drawable.companion_shinobu_pose,
+        "Ara ara, Master~"
     ),
     CompanionCharacter(
         CompanionChoice.HINATA, "Hinata Hyuga", "Hinata",
         "Naruto", R.drawable.companion_hinata,
         R.drawable.companion_hinata_happy,
         R.drawable.companion_hinata_shy,
-        R.drawable.companion_hinata_angry
+        R.drawable.companion_hinata_angry,
+        R.drawable.companion_hinata_pose,
+        "Welcome back, Master"
     ),
     CompanionCharacter(
         CompanionChoice.MARIN, "Marin Kitagawa", "Marin",
         "My Dress-Up Darling", R.drawable.companion_marin,
         R.drawable.companion_marin_happy,
         R.drawable.companion_marin_shy,
-        R.drawable.companion_marin_angry
+        R.drawable.companion_marin_angry,
+        R.drawable.companion_marin_pose,
+        "Yo, Master!"
     ),
     CompanionCharacter(
         CompanionChoice.ROXY, "Roxy Migurdia", "Roxy",
         "Mushoku Tensei", R.drawable.companion_roxy,
         R.drawable.companion_roxy_happy,
         R.drawable.companion_roxy_shy,
-        R.drawable.companion_roxy_angry
+        R.drawable.companion_roxy_angry,
+        R.drawable.companion_roxy_pose,
+        "Welcome home, Master"
     ),
     CompanionCharacter(
         CompanionChoice.REM, "Rem", "Rem",
         "Re:Zero", R.drawable.companion_rem,
         R.drawable.companion_rem_happy,
         R.drawable.companion_rem_shy,
-        R.drawable.companion_rem_angry
+        R.drawable.companion_rem_angry,
+        R.drawable.companion_rem_pose,
+        "Welcome home, Master"
     ),
     CompanionCharacter(
         CompanionChoice.RAM, "Ram", "Ram",
         "Re:Zero", R.drawable.companion_ram,
         R.drawable.companion_ram_happy,
         R.drawable.companion_ram_shy,
-        R.drawable.companion_ram_angry
+        R.drawable.companion_ram_angry,
+        R.drawable.companion_ram_pose,
+        "Hmph. Welcome, Master"
     )
 )
 

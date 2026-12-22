@@ -5,7 +5,7 @@
 A fully offline Android music player with a built-in equalizer and a calm
 bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
 
-**Version 0.3.4** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
+**Version 0.4.3** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
 
 ## Screenshots
 
@@ -18,6 +18,8 @@ bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
 | ![Visualizer](docs/screenshots/screenshot-4.png) | ![Now Playing](docs/screenshots/screenshot-5.png) | ![Lock Screen](docs/screenshots/screenshot-6.png) |
 
 ## Features
+
+- **Waifu Theme UI** (Settings > Companion): toggle to retheme the whole app after the selected companion - character palette, pose-art hero card, character-voice greeting, and a faint character background with adjustable opacity (0-40%). Auto mode follows the rotating companion.
 
 - **First-launch Terms & Conditions**: a simple, cute terms screen
   on first open (fully offline, no data collection, no internet,
@@ -204,3 +206,28 @@ GPL-3.0 — see [LICENSE](LICENSE).
 R8 is enabled for release builds (minify + shrink resources) with keep
 rules in `app/proguard-rules.pro`. Debug builds stay unminified.
 Always test a release APK before publishing.
+
+## Private release signing from environment variables
+
+The build also accepts `HIBIKI_KEYSTORE` (absolute keystore path),
+`KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD`. These take precedence
+over `keystore.properties`. Supply passwords privately; do not commit them.
+
+```bash
+export HIBIKI_KEYSTORE="/absolute/path/to/mykeystore"
+export KEY_ALIAS="key0"
+read -rs -p "Keystore password: " KEYSTORE_PASSWORD; echo
+export KEYSTORE_PASSWORD
+read -rs -p "Key password: " KEY_PASSWORD; echo
+export KEY_PASSWORD
+./gradlew :app:assembleRelease --no-daemon --max-workers=2
+```
+
+V1, V2, and V3 are enabled. Because the app requires Android 8 (API 26),
+verify V1 explicitly using the verifier's older-platform override:
+
+```bash
+apksigner verify --min-sdk-version 21 --verbose --print-certs app/build/outputs/apk/release/app-release.apk
+```
+
+This verification override does not change the app's minimum Android version.

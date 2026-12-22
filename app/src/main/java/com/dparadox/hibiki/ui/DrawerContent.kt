@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -83,6 +85,7 @@ import com.dparadox.hibiki.data.Song
 @Composable
 fun HibikiDrawerContent(
     songs: List<Song>,
+    listState: LazyListState = rememberLazyListState(),
     favoritesCount: Int,
     recentsCount: Int,
     filter: LibraryFilter,
@@ -241,6 +244,7 @@ fun HibikiDrawerContent(
     }
 
     LazyColumn(
+        state = listState,
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             start = 12.dp, end = 12.dp, top = 16.dp, bottom = 32.dp

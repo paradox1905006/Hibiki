@@ -1,0 +1,1 @@
+Library scroll position is now preserved: coming back from Now Playing, Settings or Equalizer returns to the exact place in your music list instead of jumping to the top. Changing search or filter still starts the new list at the top.

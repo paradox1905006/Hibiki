@@ -1,0 +1,1 @@
+Songs without thumbnail now show your companion character face in Now Playing - tap her face to cycle happy, shy and angry expressions. The face also appears in song list and mini-player placeholders. Real album art still shows whenever a song has it.
