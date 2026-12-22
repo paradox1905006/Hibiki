@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.10
+
+- Lyrics online fetch fixed: stronger title cleaning (Artist - Title, Official Video suffixes), extra LRCLIB search variants, relaxed matching, lyrics.ovh fallback source.
+
 ## 0.5.9
 
 - Character logos replaced with the approved straight front-face

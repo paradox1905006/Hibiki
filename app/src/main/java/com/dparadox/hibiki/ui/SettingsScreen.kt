@@ -246,7 +246,7 @@ fun SettingsScreen(
         ) {
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                 Text(
-                    text = "Hibiki 0.5.9",
+                    text = "Hibiki 0.5.10",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )

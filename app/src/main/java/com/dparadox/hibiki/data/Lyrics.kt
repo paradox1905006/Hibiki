@@ -27,7 +27,8 @@ enum class LyricsSource(val label: String) {
     SIDECAR(".lrc file"),
     SAVED("Saved on device"),
     EMBEDDED("Embedded in file"),
-    LRCLIB("LRCLIB")
+    LRCLIB("LRCLIB"),
+    ONLINE("Online")
 }
 
 data class LyricsResult(
@@ -873,11 +874,67 @@ object LyricsRepository {
                 }
             }
 
+            if (found == null) {
+                val variants = listOf(
+                    listOf(
+                        "q" to listOfNotNull(
+                            artist, cleanTitleForSearch(song.title)
+                        ).joinToString(" ")
+                    ),
+                    listOf(
+                        "track_name" to cleanTitleForSearch(song.title)
+                    )
+                )
+                for (params in variants) {
+                    val hit = runCatching {
+                        val (code, body) = httpGet(
+                            "https://lrclib.net/api/search?" +
+                                encodeParams(params)
+                        )
+                        if (code == 200) {
+                            pickSearchResult(JSONArray(body), song, artist)
+                        } else {
+                            null
+                        }
+                    }.getOrNull()
+                    if (hit != null) {
+                        found = hit
+                        break
+                    }
+                }
+            }
+            if (found == null && artist != null) {
+                val ovh = runCatching {
+                    val path = URLEncoder.encode(artist, "UTF-8")
+                        .replace("+", "%20") + "/" +
+                        URLEncoder.encode(
+                            cleanTitleForSearch(song.title), "UTF-8"
+                        ).replace("+", "%20")
+                    val (code, body) =
+                        httpGet("https://api.lyrics.ovh/v1/" + path)
+                    if (code == 200) {
+                        JSONObject(body).optString("lyrics", "")
+                            .takeIf { it.isNotBlank() }
+                    } else {
+                        null
+                    }
+                }.getOrNull()
+                if (ovh != null) {
+                    val parsed = parseLyricsText(ovh, LyricsSource.ONLINE)
+                    if (parsed != null) {
+                        val saved = saveLyrics(
+                            context, song, ovh, synced = false
+                        )
+                        return@runCatching parsed.copy(saveFailed = !saved)
+                    }
+                }
+            }
+
             val result = found ?: throw IllegalStateException(
                 if (exactInstrumental) {
                     "LRCLIB marks this track as instrumental."
                 } else {
-                    "No lyrics found on LRCLIB for this song."
+                    "No lyrics found online for this song."
                 }
             )
             if (result.optBoolean("instrumental", false)) {
@@ -891,7 +948,7 @@ object LyricsRepository {
                 .takeIf { it.isNotBlank() && it != "null" }
             val raw = synced ?: plain
                 ?: throw IllegalStateException(
-                    "No lyrics found on LRCLIB for this song."
+                    "No lyrics found online for this song."
                 )
             val parsed = parseLyricsText(raw, LyricsSource.LRCLIB)
                 ?: throw IllegalStateException(
@@ -1013,7 +1070,7 @@ object LyricsRepository {
                 // Unknown artist: title match alone must not save a
                 // different song with the same title, so a duration
                 // disagreement over 10 s rejects the candidate.
-                if (wantedArtist == null && diff > 10) continue
+                if (wantedArtist == null && diff > 25) continue
                 score += when {
                     diff == 0L -> 40
                     diff <= 2 -> 30
@@ -1024,7 +1081,7 @@ object LyricsRepository {
                 }
             }
             if (wantedArtist != null && !artistMatches &&
-                !(titleMatch == 2 && score >= 85)
+                !(titleMatch == 2 && score >= 60)
             ) {
                 continue
             }
@@ -1039,12 +1096,22 @@ object LyricsRepository {
     }
 
     private fun cleanTitleForSearch(title: String): String {
-        var cleaned = title
-            .replace(Regex("""\s*[\(\[][^\)\]]*[\)\]]\s*$"""), "")
+        var cleaned = title.replace('_', ' ')
+        val dash = cleaned.indexOf(" - ")
+        if (dash > 0 && cleaned.length - dash > 6) {
+            cleaned = cleaned.substring(dash + 3)
+        }
+        cleaned = cleaned
+            .replace(Regex("""[\(\[][^\)\]]*[\)\]]"""), " ")
             .replace(
-                Regex("""(?i)\s+(feat\.?|ft\.?)\s+.*$"""), ""
+                Regex(
+                    "(?i)\\b(official|audio|video|lyrics?|mv|hd|4k|" +
+                        "full song|visualizer|remaster(ed)?)\\b"
+                ), " "
             )
-            .trim()
+            .replace(Regex("""(?i)\s+(feat\.?|ft\.?)\s+.*$"""), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim(' ', '-', '|')
         if (cleaned.isBlank()) cleaned = title.trim()
         return cleaned
     }
