@@ -92,6 +92,7 @@ import com.dparadox.hibiki.data.CompanionStore
 import com.dparadox.hibiki.data.WaifuThemeStore
 import com.dparadox.hibiki.data.LibrarySettingsStore
 import com.dparadox.hibiki.data.PlaylistStore
+import com.dparadox.hibiki.data.UpdateChecker
 import com.dparadox.hibiki.data.ThemeSettingsStore
 import com.dparadox.hibiki.data.VisualizerSettingsStore
 import com.dparadox.hibiki.data.LyricsRepository
@@ -165,6 +166,10 @@ class MainActivity : ComponentActivity() {
         PlaylistStore.init(this)
         LibraryCache.loadFromDisk(this)
         FloatingVisualizer.init(this)
+        // GitHub update check: keep the 3-hour alarm armed and check
+        // now if the last check is older than 3 hours.
+        UpdateChecker.schedule(this)
+        UpdateChecker.checkInBackground(this)
         setContent {
             val theme by ThemeSettingsStore.settings.collectAsState()
             val waifu by WaifuThemeStore.state.collectAsState()

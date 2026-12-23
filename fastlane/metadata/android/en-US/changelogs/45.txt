@@ -1,0 +1,1 @@
+GitHub auto-update: manual check in Settings, automatic check every 3 hours with Update now / Remind later notification for new releases.

@@ -6,6 +6,7 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -13,7 +14,8 @@
     <!-- Floating visualizer over other apps (opt-in, Settings). -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- INTERNET is used only to fetch lyrics when the user asks for
-         them; playback and the library stay fully offline. -->
+         them and to check GitHub for a newer Hibiki release;
+         playback and the library stay fully offline. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
     <application
@@ -274,6 +276,17 @@
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_waifu_info" />
+        </receiver>
+        <!-- GitHub update check: 3-hour alarm, boot reschedule and
+             the notification's Remind later action. -->
+        <receiver
+            android:name=".data.UpdateReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="com.dparadox.hibiki.action.UPDATE_CHECK" />
+                <action android:name="com.dparadox.hibiki.action.UPDATE_REMIND_LATER" />
+            </intent-filter>
         </receiver>
     </application>
 </manifest>

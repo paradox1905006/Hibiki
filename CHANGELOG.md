@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.5.25
+- GitHub auto-update (like VaultX): Settings > Updates has a manual "Check for updates" button and an automatic check toggle. When on, Hibiki checks the public GitHub repo every 3 hours and notifies when a newer release is available, with Update now (opens the release page in your browser) and Remind later (snoozes 3 hours). This version is the base: every future release will be offered to users of this version
+
 ## 0.5.24
 - Up Next now opens scrolled to the current song (YouTube Music style): the next songs are below it, scrolling up shows the previous songs, instead of always starting from the top of the queue
 - Miku, Teto and Neru background pose images recreated in pure anime manga-author style (clean lineart, cel shading) same pose, outfit and background, full-bleed with no border; exact same images quality-enhanced to 2048x5120 (2x upscale + detail sharpening, no color or style change) so zooming does not pixelate

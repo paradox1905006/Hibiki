@@ -78,12 +78,20 @@ import com.dparadox.hibiki.data.LibrarySettingsStore
 import com.dparadox.hibiki.data.libraryFolderDisplayPath
 import com.dparadox.hibiki.data.ThemeMode
 import com.dparadox.hibiki.data.ThemeSettingsStore
+import com.dparadox.hibiki.data.UpdateChecker
 import com.dparadox.hibiki.data.VisualizerColorMode
 import com.dparadox.hibiki.data.VisualizerSettingsStore
 import com.dparadox.hibiki.data.VisualizerStyle
 import com.dparadox.hibiki.player.FloatingVisualizer
 import com.dparadox.hibiki.player.HibikiWidgets
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import androidx.compose.runtime.rememberCoroutineScope
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * Dedicated Settings screen (gear icon, top corner). ALL app settings
@@ -236,6 +244,10 @@ fun SettingsScreen(
         LibrarySettingsSection()
 
         Spacer(Modifier.height(22.dp))
+        SettingsHeader("Updates")
+        UpdateSettingsSection()
+
+        Spacer(Modifier.height(22.dp))
         SettingsHeader("About")
         Card(
             shape = RoundedCornerShape(22.dp),
@@ -249,13 +261,14 @@ fun SettingsScreen(
         ) {
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                 Text(
-                    text = "Hibiki 0.5.24",
+                    text = "Hibiki 0.5.25",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
                     text = "Offline music player. No accounts; internet " +
-                        "is used only to fetch lyrics when you ask.",
+                        "is used only to fetch lyrics when you ask " +
+                        "and to check GitHub for updates.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -270,6 +283,136 @@ fun SettingsScreen(
             }
         }
         Spacer(Modifier.height(48.dp))
+    }
+}
+
+
+/**
+ * GitHub update check: manual "Check for updates" plus an automatic
+ * check every 3 hours (toggle). A newer release shows Update now
+ * (opens the GitHub release page in the browser) / Remind later.
+ */
+@Composable
+private fun UpdateSettingsSection() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var autoCheck by remember {
+        mutableStateOf(UpdateChecker.autoCheckEnabled(context))
+    }
+    var checking by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<String?>(null) }
+    var available by remember {
+        mutableStateOf<UpdateChecker.UpdateInfo?>(null)
+    }
+    val lastCheck = UpdateChecker.lastCheckMs(context)
+
+    available?.let { info ->
+        AlertDialog(
+            onDismissRequest = { available = null },
+            title = { Text("New version available") },
+            text = {
+                Text(
+                    "Hibiki ${info.tag} is available on GitHub. " +
+                        "You are on ${UpdateChecker.currentVersion(context)}."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    available = null
+                    UpdateChecker.openReleases(context, info.url)
+                }) { Text("Update now") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    available = null
+                    UpdateChecker.remindLater(context)
+                    status = "Okay, will remind you later."
+                }) { Text("Remind later") }
+            }
+        )
+    }
+
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = glassCardColor(
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+            )
+        ),
+        modifier = Modifier.fillMaxWidth()
+            .liquidGlass(RoundedCornerShape(22.dp))
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Automatic update check",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Check GitHub every 3 hours and notify " +
+                            "when a new version is available.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = autoCheck,
+                    onCheckedChange = {
+                        autoCheck = it
+                        UpdateChecker.setAutoCheckEnabled(context, it)
+                    }
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "Current version: " +
+                    UpdateChecker.currentVersion(context) +
+                    if (lastCheck > 0L) {
+                        " · Last checked " + SimpleDateFormat(
+                            "d MMM, h:mm a", Locale.getDefault()
+                        ).format(Date(lastCheck))
+                    } else {
+                        ""
+                    },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            status?.let {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Button(
+                enabled = !checking,
+                onClick = {
+                    checking = true
+                    status = null
+                    scope.launch {
+                        val result = withContext(Dispatchers.IO) {
+                            UpdateChecker.check(context)
+                        }
+                        checking = false
+                        when (result) {
+                            is UpdateChecker.Result.Available ->
+                                available = result.info
+                            is UpdateChecker.Result.UpToDate ->
+                                status = "You are on the latest version."
+                            is UpdateChecker.Result.Failed ->
+                                status = "Could not check for updates. " +
+                                    "Check your internet and try again."
+                        }
+                    }
+                }
+            ) {
+                Text(if (checking) "Checking..." else "Check for updates")
+            }
+        }
     }
 }
 
