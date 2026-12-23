@@ -5,7 +5,7 @@
 An offline-first Android music player with a built-in equalizer and a calm
 bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
 
-**Version 0.5.21** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
+**Version 0.5.24** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
 
 ## Screenshots
 
@@ -45,7 +45,8 @@ bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
   minutes) or pin one character - Nezuko Kamado, Mitsuri Kanroji,
   Shinobu Kocho (Demon Slayer), Hinata Hyuga (Naruto),
   Marin Kitagawa (My Dress-Up Darling), Roxy Migurdia
-  (Mushoku Tensei), Rem or Ram (Re:Zero). The profile card shows
+  (Mushoku Tensei), Rem or Ram (Re:Zero), Hatsune Miku or
+  Akita Neru (Vocaloid), or Kasane Teto (UTAU). The profile card shows
   the current face, name and series; the choice is remembered.
   Each companion has **happy, shy and angry expressions** that
   follow the time of day (happy in the day, shy in the evening,

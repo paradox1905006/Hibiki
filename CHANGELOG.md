@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.24
+- Up Next now opens scrolled to the current song (YouTube Music style): the next songs are below it, scrolling up shows the previous songs, instead of always starting from the top of the queue
+- Miku, Teto and Neru background pose images recreated in pure anime manga-author style (clean lineart, cel shading) same pose, outfit and background, full-bleed with no border; exact same images quality-enhanced to 2048x5120 (2x upscale + detail sharpening, no color or style change) so zooming does not pixelate
+- Miku and Teto launcher logos redrawn with Neru-style framing: straight front face, whole head, hair, headphone band and both cups inside the icon with background margin, no cropping by the launcher mask
+- Selecting a folder in the side menu no longer shows a folder banner with a Clear button above the song list; the folder's songs just show, and clearing/changing the folder is done from the side menu
+
+## 0.5.23
+- Three new companions: Hatsune Miku, Kasane Teto and Akita Neru, with happy/shy/angry expressions, full-body pose art, Waifu Theme palettes, 30 greetings each, headphone logos and launcher icons. Face/logo crops are inset with padding so side hair is not cut off in circles
+
+## 0.5.22
+- Search bar auto-hides while scrolling down and comes back scrolling up (like VaultX), instead of staying sticky; always shown at the top, while typing, and while a search is active
+- First install now asks where songs come from: choose a folder (only that folder's songs), allow all audio, or skip for now. Existing installs never see it
+- Library source moved to the top of the side menu: All, Internal and SD card expand to their audio folders, tapping a folder shows only that folder's songs with a Material 3 checkmark on the selected folder, and the choice is remembered
+- Sort icon in the top corner of the music list: name, date and size orders, remembered until changed (Recent keeps recency order). Date/size come from the scan, so existing libraries need one manual refresh for them to fill in
+
 ## 0.5.21
 - Search bar is now sticky: scrolling a bit past the hero pins it to the top, so it stays visible however deep the library is scrolled instead of forcing a trip back to the top to search. Typing keeps results right below the pinned bar
 - Playing a song found through search now queues the full library context in order, so the songs below it are Up Next (previously only the searched song(s) queued and playback ended). Popup Play uses the same queue

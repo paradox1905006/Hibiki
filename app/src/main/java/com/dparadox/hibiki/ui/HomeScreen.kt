@@ -7,6 +7,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -37,7 +40,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LibraryMusic
@@ -56,10 +58,14 @@ import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Sort
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.pullToRefresh
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -84,11 +90,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -97,7 +109,10 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.dparadox.hibiki.data.HibikiPrefs
 import com.dparadox.hibiki.data.LibraryMode
+import com.dparadox.hibiki.data.LibrarySortOrder
+import com.dparadox.hibiki.data.sortedForLibrary
 import com.dparadox.hibiki.data.PlaylistStore
 import com.dparadox.hibiki.data.Song
 import com.dparadox.hibiki.data.formatDuration
@@ -156,10 +171,63 @@ fun HomeScreen(
     val playlists by PlaylistStore.playlists.collectAsState()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    // Sort order persists until the user changes it (sort icon in
+    // the pinned top row).
+    var sortOrder by remember {
+        mutableStateOf(HibikiPrefs(context).librarySortOrder())
+    }
+    var sortMenuOpen by remember { mutableStateOf(false) }
+    // Search bar auto hide/unhide on scroll (like VaultX): scroll
+    // down hides it, scroll up brings it back. Always shown at the
+    // top, while typing, and while a query is active.
+    var searchVisible by remember { mutableStateOf(true) }
+    var searchFocused by remember { mutableStateOf(false) }
+    val searchAtTop by remember {
+        derivedStateOf { !listState.canScrollBackward }
+    }
+    val searchScrollConnection = remember {
+        object : NestedScrollConnection {
+            private var accumulated = 0f
+            override fun onPreScroll(
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset {
+                // Observe only, never consume: list scrolling and
+                // pull-to-refresh must keep every pixel.
+                if (available.y != 0f &&
+                    (accumulated == 0f ||
+                        (accumulated > 0f) == (available.y > 0f))
+                ) {
+                    accumulated += available.y
+                } else if (available.y != 0f) {
+                    // Direction changed: start counting fresh so
+                    // re-showing never needs a long scroll back.
+                    accumulated = available.y
+                }
+                if (source == NestedScrollSource.UserInput ||
+                    source == NestedScrollSource.SideEffect
+                ) {
+                    when {
+                        accumulated < -140f -> {
+                            searchVisible = false
+                            accumulated = 0f
+                        }
+                        accumulated > 60f -> {
+                            searchVisible = true
+                            accumulated = 0f
+                        }
+                    }
+                }
+                return Offset.Zero
+            }
+        }
+    }
     // A new filter/search/selection is a new list: start it at the
     // top. Plain navigation (Now Playing, Settings, Equalizer) does
     // NOT call this, so the saved position is restored on return.
     fun resetListScroll() {
+        searchVisible = true
         scope.launch { listState.scrollToItem(0) }
     }
     fun closeDrawer() {
@@ -193,7 +261,7 @@ fun HomeScreen(
     // ending after the single searched song.
     val queueSongs = remember(
         songs, favorites, recents, filter, sourceFilter,
-        selectedAlbum, selectedFolderKey, libraryMode
+        selectedAlbum, selectedFolderKey, libraryMode, sortOrder
     ) {
         val base = when (filter) {
             LibraryFilter.ALL -> songs
@@ -206,9 +274,14 @@ fun HomeScreen(
         val byAlbum = if (selectedAlbum != null) {
             bySource.filter { it.album == selectedAlbum }
         } else bySource
-        if (selectedFolderKey != null) {
+        val byFolder = if (selectedFolderKey != null) {
             byAlbum.filter { it.folderKey == selectedFolderKey }
         } else byAlbum
+        // Recent keeps its own recency order; every other list
+        // follows the persisted sort order, and that order is also
+        // the Up Next order when a song is tapped.
+        if (filter == LibraryFilter.RECENT) byFolder
+        else byFolder.sortedForLibrary(sortOrder)
     }
     val visibleSongs = remember(queueSongs, query) {
         if (query.isBlank()) queueSongs else queueSongs.filter {
@@ -296,14 +369,20 @@ fun HomeScreen(
                         closeDrawer()
                     },
                     onSelectFolder = { folderKey ->
-                        query = ""
+                        // Null = clear the folder filter from a
+                        // library-source row: stay in the drawer so
+                        // the user can keep choosing. A real folder
+                        // selects it and closes the drawer.
                         selectedFolderKey = folderKey
-                        selectedAlbum = null
-                        selectedPlaylistId = null
-                        filter = LibraryFilter.ALL
-                        sourceFilter = null
-                        resetListScroll()
-                        closeDrawer()
+                        if (folderKey != null) {
+                            query = ""
+                            selectedAlbum = null
+                            selectedPlaylistId = null
+                            filter = LibraryFilter.ALL
+                            sourceFilter = null
+                            resetListScroll()
+                            closeDrawer()
+                        }
                     },
                     onPlaylistDeleted = { playlistId ->
                         if (selectedPlaylistId == playlistId) {
@@ -372,6 +451,42 @@ fun HomeScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+            Box {
+                IconButton(onClick = { sortMenuOpen = true }) {
+                    Icon(
+                        Icons.Filled.Sort,
+                        contentDescription = "Sort songs: ${sortOrder.label}"
+                    )
+                }
+                DropdownMenu(
+                    expanded = sortMenuOpen,
+                    onDismissRequest = { sortMenuOpen = false }
+                ) {
+                    LibrarySortOrder.values().forEach { order ->
+                        DropdownMenuItem(
+                            text = { Text(order.label) },
+                            leadingIcon = {
+                                if (order == sortOrder) {
+                                    Icon(
+                                        Icons.Filled.Check,
+                                        contentDescription = "Selected"
+                                    )
+                                }
+                            },
+                            onClick = {
+                                sortMenuOpen = false
+                                if (order != sortOrder) {
+                                    sortOrder = order
+                                    HibikiPrefs(context)
+                                        .setLibrarySortOrder(order)
+                                    searchVisible = true
+                                    resetListScroll()
+                                }
+                            }
+                        )
+                    }
+                }
+            }
             IconButton(onClick = onRefresh, enabled = !isRefreshing) {
                 Icon(
                     Icons.Filled.Refresh,
@@ -396,7 +511,8 @@ fun HomeScreen(
     ) {
     LazyColumn(
         state = listState,
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize()
+            .nestedScroll(searchScrollConnection),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 110.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
@@ -415,6 +531,12 @@ fun HomeScreen(
         // list is scrolled, instead of scrolling away and forcing
         // a trip back to the top to search.
         stickyHeader(key = "search") {
+            androidx.compose.animation.AnimatedVisibility(
+                visible = searchVisible || searchFocused ||
+                    query.isNotBlank() || searchAtTop,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -453,7 +575,9 @@ fun HomeScreen(
                     singleLine = true,
                     shape = RoundedCornerShape(28.dp),
                     modifier = Modifier.fillMaxWidth()
+                        .onFocusChanged { searchFocused = it.isFocused }
                 )
+            }
             }
         }
         item(key = "filters") {
@@ -587,72 +711,6 @@ fun HomeScreen(
                         }
                         TextButton(onClick = {
                             selectedAlbum = null
-                            resetListScroll()
-                        }) {
-                            Icon(
-                                Icons.Filled.Close,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text("Clear", maxLines = 1, softWrap = false)
-                        }
-                    }
-                }
-            }
-        }
-        if (selectedFolderKey != null) {
-            val folderSong = songs.firstOrNull {
-                it.folderKey == selectedFolderKey
-            }
-            item(key = "folderBanner") {
-                Card(
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = glassCardColor(
-                            MaterialTheme.colorScheme.secondaryContainer
-                        )
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                        .liquidGlass(RoundedCornerShape(20.dp))
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(
-                            horizontal = 14.dp, vertical = 10.dp
-                        )
-                    ) {
-                        Icon(
-                            Icons.Filled.Folder,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme
-                                .onSecondaryContainer
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = folderSong?.folderName
-                                    ?.ifBlank { "Folder" } ?: "Folder",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme
-                                    .onSecondaryContainer,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${folderSong?.storage ?: ""} · " +
-                                    "${folderSong?.folderPath ?: ""} · " +
-                                    "${visibleSongs.size} songs",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme
-                                    .onSecondaryContainer.copy(alpha = 0.8f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        TextButton(onClick = {
-                            selectedFolderKey = null
                             resetListScroll()
                         }) {
                             Icon(

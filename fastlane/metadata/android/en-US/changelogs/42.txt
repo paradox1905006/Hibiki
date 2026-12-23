@@ -1,0 +1,1 @@
+Search bar hides on scroll down and returns on scroll up. First install asks: choose a folder, allow all audio, or skip. Library source is now at the top of the side menu with expandable Internal/SD folders and a checkmark on the selected folder. New sort icon: name, date, size, remembered.

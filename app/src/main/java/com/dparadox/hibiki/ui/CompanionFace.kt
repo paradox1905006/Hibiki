@@ -174,6 +174,36 @@ val COMPANION_CHARACTERS: List<CompanionCharacter> = listOf(
         R.drawable.companion_ram_pose,
         "Hmph. Welcome, Master",
         poseFocalY = 0.26f
+    ),
+    CompanionCharacter(
+        CompanionChoice.MIKU, "Hatsune Miku", "Miku",
+        "Vocaloid", R.drawable.companion_miku,
+        R.drawable.companion_miku_happy,
+        R.drawable.companion_miku_shy,
+        R.drawable.companion_miku_angry,
+        R.drawable.companion_miku_pose,
+        "Miku Miku ni shite ageru, Master~",
+        poseFocalY = 0.18f
+    ),
+    CompanionCharacter(
+        CompanionChoice.TETO, "Kasane Teto", "Teto",
+        "UTAU", R.drawable.companion_teto,
+        R.drawable.companion_teto_happy,
+        R.drawable.companion_teto_shy,
+        R.drawable.companion_teto_angry,
+        R.drawable.companion_teto_pose,
+        "Baguette and beats, Master!",
+        poseFocalY = 0.18f
+    ),
+    CompanionCharacter(
+        CompanionChoice.NERU, "Akita Neru", "Neru",
+        "Vocaloid", R.drawable.companion_neru,
+        R.drawable.companion_neru_happy,
+        R.drawable.companion_neru_shy,
+        R.drawable.companion_neru_angry,
+        R.drawable.companion_neru_pose,
+        "Hmph, one song, Master.",
+        poseFocalY = 0.18f
     )
 )
 
@@ -188,6 +218,9 @@ fun logoResFor(character: CompanionCharacter): Int = when (character.choice) {
     CompanionChoice.ROXY -> R.drawable.logo_roxy
     CompanionChoice.REM -> R.drawable.logo_rem
     CompanionChoice.RAM -> R.drawable.logo_ram
+    CompanionChoice.MIKU -> R.drawable.logo_miku
+    CompanionChoice.TETO -> R.drawable.logo_teto
+    CompanionChoice.NERU -> R.drawable.logo_neru
     CompanionChoice.AUTO -> R.drawable.hibiki_logo
 }
 

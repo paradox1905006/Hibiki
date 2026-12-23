@@ -25,6 +25,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
@@ -55,6 +58,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -96,7 +100,7 @@ fun HibikiDrawerContent(
     onShowRecent: () -> Unit,
     onSelectPlaylist: (Long) -> Unit,
     onSelectAlbum: (String) -> Unit,
-    onSelectFolder: (String) -> Unit = {},
+    onSelectFolder: (String?) -> Unit = {},
     onPlaylistDeleted: (Long) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -110,6 +114,9 @@ fun HibikiDrawerContent(
     val library by LibrarySettingsStore.settings.collectAsState()
 
     var showCreatePlaylist by remember { mutableStateOf(false) }
+    // Internal / SD sections expand to show their audio folders.
+    var internalExpanded by rememberSaveable { mutableStateOf(true) }
+    var sdExpanded by rememberSaveable { mutableStateOf(false) }
     var playlistToRename by remember { mutableStateOf<Playlist?>(null) }
     var playlistToDelete by remember { mutableStateOf<Playlist?>(null) }
 
@@ -302,6 +309,367 @@ fun HibikiDrawerContent(
             Spacer(Modifier.height(14.dp))
         }
 
+        // ---- Library source (top) --------------------------------------
+        // First thing in the drawer, so a new user finds it without
+        // hunting: All / Internal / SD card / Selected folders.
+        // Tapping Internal or SD card selects that storage and
+        // expands its audio folders; tapping a folder shows only
+        // that folder's songs (checkmark on the selected folder).
+        item(key = "sourcesHeader") {
+            DrawerSectionHeader(title = "Library source")
+        }
+        item(key = "sourceAll") {
+            NavigationDrawerItem(
+                label = { Text("All") },
+                icon = {
+                    Icon(Icons.Filled.LibraryMusic, contentDescription = null)
+                },
+                badge = {
+                    if (library.mode == LibraryMode.ALL &&
+                        selectedFolderKey == null
+                    ) {
+                        Icon(
+                            Icons.Filled.Check,
+                            contentDescription = "Selected",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                },
+                selected = library.mode == LibraryMode.ALL &&
+                    selectedFolderKey == null,
+                onClick = {
+                    LibrarySettingsStore.update(
+                        context, library.copy(mode = LibraryMode.ALL)
+                    )
+                    onSelectFolder(null)
+                },
+                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+            )
+        }
+        for (storage in listOf(Song.SOURCE_INTERNAL, Song.SOURCE_SD)) {
+            val isInternal = storage == Song.SOURCE_INTERNAL
+            val mode = if (isInternal) {
+                LibraryMode.INTERNAL
+            } else {
+                LibraryMode.SD_CARD
+            }
+            val expanded = if (isInternal) internalExpanded else sdExpanded
+            val inStorage = folderGroups.filter { it.storage == storage }
+            item(key = "sourceStorage-$storage") {
+                NavigationDrawerItem(
+                    label = {
+                        Text(
+                            if (isInternal) "Internal" else "SD card"
+                        )
+                    },
+                    icon = {
+                        Icon(
+                            if (isInternal) {
+                                Icons.Filled.Smartphone
+                            } else {
+                                Icons.Filled.SdCard
+                            },
+                            contentDescription = null
+                        )
+                    },
+                    badge = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (inStorage.isNotEmpty()) {
+                                Text("${inStorage.sumOf { it.count }}")
+                                Spacer(Modifier.width(4.dp))
+                            }
+                            // Chevron expands/collapses only, so
+                            // folders are reachable without switching
+                            // the library source; the row itself
+                            // selects the storage.
+                            IconButton(
+                                onClick = {
+                                    if (isInternal) {
+                                        internalExpanded =
+                                            !internalExpanded
+                                    } else {
+                                        sdExpanded = !sdExpanded
+                                    }
+                                },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    if (expanded) {
+                                        Icons.Filled.ExpandLess
+                                    } else {
+                                        Icons.Filled.ExpandMore
+                                    },
+                                    contentDescription = if (expanded) {
+                                        "Collapse folders"
+                                    } else {
+                                        "Show folders"
+                                    }
+                                )
+                            }
+                        }
+                    },
+                    selected = library.mode == mode,
+                    onClick = {
+                        if (library.mode != mode) {
+                            LibrarySettingsStore.update(
+                                context, library.copy(mode = mode)
+                            )
+                            // A folder filter from the other storage
+                            // would trap this list empty.
+                            val selected = folderGroups.firstOrNull {
+                                it.key == selectedFolderKey
+                            }
+                            if (selected != null &&
+                                selected.storage != storage
+                            ) {
+                                onSelectFolder(null)
+                            }
+                            if (isInternal) {
+                                internalExpanded = true
+                            } else {
+                                sdExpanded = true
+                            }
+                        } else if (isInternal) {
+                            internalExpanded = !internalExpanded
+                        } else {
+                            sdExpanded = !sdExpanded
+                        }
+                    },
+                    modifier = Modifier.padding(
+                        NavigationDrawerItemDefaults.ItemPadding
+                    )
+                )
+            }
+            if (expanded) {
+                if (inStorage.isEmpty()) {
+                    item(key = "storageFoldersEmpty-$storage") {
+                        Text(
+                            text = if (library.mode == mode) {
+                                "No song folders here yet."
+                            } else {
+                                "Tap ${if (isInternal) "Internal" else "SD card"} " +
+                                    "to load its folders."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(
+                                start = 44.dp, end = 16.dp,
+                                top = 4.dp, bottom = 6.dp
+                            )
+                        )
+                    }
+                }
+                items(inStorage, key = { "songFolder-${it.key}" }) { folder ->
+                    val isSelected = selectedFolderKey == folder.key &&
+                        selectedPlaylistId == null && selectedAlbum == null
+                    NavigationDrawerItem(
+                        label = {
+                            Column {
+                                Text(
+                                    text = folder.name,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = folder.path,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        },
+                        icon = {
+                            if (isSelected) {
+                                // Material 3 checkmark on the
+                                // selected folder.
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(
+                                            androidx.compose.foundation
+                                                .shape.CircleShape
+                                        )
+                                        .background(
+                                            MaterialTheme.colorScheme.primary
+                                        )
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Check,
+                                        contentDescription = "Selected folder",
+                                        tint = MaterialTheme.colorScheme
+                                            .onPrimary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            } else {
+                                Icon(
+                                    Icons.Filled.Folder,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        },
+                        badge = { Text("${folder.count}") },
+                        selected = isSelected,
+                        onClick = {
+                            // Tap again to clear back to the whole
+                            // storage.
+                            onSelectFolder(
+                                if (isSelected) null else folder.key
+                            )
+                        },
+                        modifier = Modifier.padding(
+                            start = 28.dp, end = 12.dp
+                        )
+                    )
+                }
+            }
+        }
+        item(key = "sourceFolders") {
+            NavigationDrawerItem(
+                label = { Text("Selected folders only") },
+                icon = { Icon(Icons.Filled.Folder, contentDescription = null) },
+                badge = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (library.folderUris.isNotEmpty()) {
+                            Text("${library.folderUris.size}")
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        if (library.mode == LibraryMode.FOLDERS) {
+                            Icon(
+                                Icons.Filled.Check,
+                                contentDescription = "Selected",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                },
+                selected = library.mode == LibraryMode.FOLDERS,
+                onClick = {
+                    LibrarySettingsStore.update(
+                        context, library.copy(mode = LibraryMode.FOLDERS)
+                    )
+                    onSelectFolder(null)
+                },
+                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+            )
+        }
+        items(library.folderUris, key = { "folder-$it" }) { uriString ->
+            val name = remember(uriString) {
+                try {
+                    DocumentFile.fromTreeUri(context, Uri.parse(uriString))
+                        ?.name ?: uriString
+                } catch (e: Exception) {
+                    uriString
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 28.dp, end = 4.dp)
+            ) {
+                Icon(
+                    Icons.Filled.Folder,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = name,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = libraryFolderDisplayPath(uriString),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(onClick = {
+                    try {
+                        context.contentResolver.releasePersistableUriPermission(
+                            Uri.parse(uriString),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    } catch (e: Exception) { /* not persisted */ }
+                    LibrarySettingsStore.update(
+                        context,
+                        library.copy(
+                            folderUris = library.folderUris
+                                .filter { it != uriString }
+                        )
+                    )
+                }) {
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = "Remove folder"
+                    )
+                }
+            }
+        }
+        item(key = "addFolder") {
+            Button(
+                onClick = { folderPicker.launch(null) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Icon(
+                    Icons.Filled.CreateNewFolder,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Add folder")
+            }
+            if (library.folderUris.isNotEmpty()) {
+                TextButton(
+                    onClick = {
+                        library.folderUris.forEach { uriString ->
+                            try {
+                                context.contentResolver
+                                    .releasePersistableUriPermission(
+                                        Uri.parse(uriString),
+                                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    )
+                            } catch (e: Exception) { /* not persisted */ }
+                        }
+                        LibrarySettingsStore.update(
+                            context,
+                            library.copy(
+                                mode = LibraryMode.ALL,
+                                folderUris = emptyList()
+                            )
+                        )
+                        Toast.makeText(
+                            context, "Folder selection cleared",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                ) {
+                    Text("Clear folder selection")
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Only songs from the selected source appear in " +
+                    "your library. \"All\" groups Internal, SD card and " +
+                    "folders with section chips above the song list.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+        }
         // ---- Shortcuts -------------------------------------------------
         item(key = "shortcutAll") {
             NavigationDrawerItem(
@@ -340,97 +708,6 @@ fun HibikiDrawerContent(
                 onClick = onShowRecent,
                 modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
             )
-        }
-
-        // ---- Folders ---------------------------------------------------
-        item(key = "foldersHeader") {
-            DrawerSectionHeader(title = "Folders")
-        }
-        if (folderGroups.isEmpty()) {
-            item(key = "foldersEmpty") {
-                Text(
-                    text = "No song folders yet.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                )
-            }
-        }
-        for (storage in listOf(Song.SOURCE_INTERNAL, Song.SOURCE_SD)) {
-            val inStorage = folderGroups.filter { it.storage == storage }
-            if (inStorage.isNotEmpty()) {
-                item(key = "folderStorage-$storage") {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(
-                            start = 16.dp, end = 16.dp, top = 8.dp, bottom = 2.dp
-                        )
-                    ) {
-                        Icon(
-                            if (storage == Song.SOURCE_INTERNAL) {
-                                Icons.Filled.Smartphone
-                            } else {
-                                Icons.Filled.SdCard
-                            },
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = if (storage == Song.SOURCE_INTERNAL) {
-                                "Internal storage"
-                            } else {
-                                "SD card"
-                            },
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "${inStorage.sumOf { it.count }} songs",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                items(inStorage, key = { "songFolder-${it.key}" }) { folder ->
-                    NavigationDrawerItem(
-                        label = {
-                            Column {
-                                Text(
-                                    text = folder.name,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = folder.path,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        },
-                        icon = {
-                            Icon(
-                                Icons.Filled.Folder,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        },
-                        badge = { Text("${folder.count}") },
-                        selected = selectedFolderKey == folder.key &&
-                            selectedPlaylistId == null && selectedAlbum == null,
-                        onClick = { onSelectFolder(folder.key) },
-                        modifier = Modifier.padding(
-                            NavigationDrawerItemDefaults.ItemPadding
-                        )
-                    )
-                }
-            }
         }
 
         // ---- Albums ----------------------------------------------------
@@ -596,184 +873,7 @@ fun HibikiDrawerContent(
             )
         }
 
-        // ---- Library sources -------------------------------------------
-        item(key = "sourcesHeader") {
-            DrawerSectionHeader(title = "Library source")
-        }
-        item(key = "sourceAll") {
-            NavigationDrawerItem(
-                label = { Text("All") },
-                icon = {
-                    Icon(Icons.Filled.LibraryMusic, contentDescription = null)
-                },
-                selected = library.mode == LibraryMode.ALL,
-                onClick = {
-                    LibrarySettingsStore.update(
-                        context, library.copy(mode = LibraryMode.ALL)
-                    )
-                },
-                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
-            )
-        }
-        item(key = "sourceInternal") {
-            NavigationDrawerItem(
-                label = { Text("Internal") },
-                icon = {
-                    Icon(Icons.Filled.Smartphone, contentDescription = null)
-                },
-                selected = library.mode == LibraryMode.INTERNAL,
-                onClick = {
-                    LibrarySettingsStore.update(
-                        context, library.copy(mode = LibraryMode.INTERNAL)
-                    )
-                },
-                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
-            )
-        }
-        item(key = "sourceSd") {
-            NavigationDrawerItem(
-                label = { Text("SD card") },
-                icon = { Icon(Icons.Filled.SdCard, contentDescription = null) },
-                selected = library.mode == LibraryMode.SD_CARD,
-                onClick = {
-                    LibrarySettingsStore.update(
-                        context, library.copy(mode = LibraryMode.SD_CARD)
-                    )
-                },
-                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
-            )
-        }
-        item(key = "sourceFolders") {
-            NavigationDrawerItem(
-                label = { Text("Selected folders only") },
-                icon = { Icon(Icons.Filled.Folder, contentDescription = null) },
-                badge = {
-                    if (library.folderUris.isNotEmpty()) {
-                        Text("${library.folderUris.size}")
-                    }
-                },
-                selected = library.mode == LibraryMode.FOLDERS,
-                onClick = {
-                    LibrarySettingsStore.update(
-                        context, library.copy(mode = LibraryMode.FOLDERS)
-                    )
-                },
-                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
-            )
-        }
-        items(library.folderUris, key = { "folder-$it" }) { uriString ->
-            val name = remember(uriString) {
-                try {
-                    DocumentFile.fromTreeUri(context, Uri.parse(uriString))
-                        ?.name ?: uriString
-                } catch (e: Exception) {
-                    uriString
-                }
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 28.dp, end = 4.dp)
-            ) {
-                Icon(
-                    Icons.Filled.Folder,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = name,
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = libraryFolderDisplayPath(uriString),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                IconButton(onClick = {
-                    try {
-                        context.contentResolver.releasePersistableUriPermission(
-                            Uri.parse(uriString),
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION
-                        )
-                    } catch (e: Exception) { /* not persisted */ }
-                    LibrarySettingsStore.update(
-                        context,
-                        library.copy(
-                            folderUris = library.folderUris
-                                .filter { it != uriString }
-                        )
-                    )
-                }) {
-                    Icon(
-                        Icons.Filled.Close,
-                        contentDescription = "Remove folder"
-                    )
-                }
-            }
-        }
-        item(key = "addFolder") {
-            Button(
-                onClick = { folderPicker.launch(null) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
-            ) {
-                Icon(
-                    Icons.Filled.CreateNewFolder,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(6.dp))
-                Text("Add folder")
-            }
-            if (library.folderUris.isNotEmpty()) {
-                TextButton(
-                    onClick = {
-                        library.folderUris.forEach { uriString ->
-                            try {
-                                context.contentResolver
-                                    .releasePersistableUriPermission(
-                                        Uri.parse(uriString),
-                                        Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                    )
-                            } catch (e: Exception) { /* not persisted */ }
-                        }
-                        LibrarySettingsStore.update(
-                            context,
-                            library.copy(
-                                mode = LibraryMode.ALL,
-                                folderUris = emptyList()
-                            )
-                        )
-                        Toast.makeText(
-                            context, "Folder selection cleared",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    },
-                    modifier = Modifier.padding(horizontal = 12.dp)
-                ) {
-                    Text("Clear folder selection")
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = "Only songs from the selected source appear in " +
-                    "your library. \"All\" groups Internal, SD card and " +
-                    "folders with section chips above the song list.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp)
-            )
-        }
+
     }
 }
 

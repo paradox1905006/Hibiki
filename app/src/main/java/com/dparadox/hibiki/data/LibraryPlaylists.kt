@@ -10,6 +10,40 @@ import org.json.JSONObject
 /** Where the library list comes from (Settings > Library). */
 enum class LibraryMode { ALL, INTERNAL, SD_CARD, FOLDERS }
 
+/** Music-list sort order (sort icon, top corner). Persisted. */
+enum class LibrarySortOrder(val label: String) {
+    NAME_ASC("Name (A to Z)"),
+    NAME_DESC("Name (Z to A)"),
+    DATE_NEWEST("Date (newest first)"),
+    DATE_OLDEST("Date (oldest first)"),
+    SIZE_LARGEST("Size (largest first)"),
+    SIZE_SMALLEST("Size (smallest first)")
+}
+
+/** Apply [order]; name breaks ties so the list never shuffles. */
+fun List<Song>.sortedForLibrary(order: LibrarySortOrder): List<Song> =
+    when (order) {
+        LibrarySortOrder.NAME_ASC -> sortedBy { it.title.lowercase() }
+        LibrarySortOrder.NAME_DESC ->
+            sortedByDescending { it.title.lowercase() }
+        LibrarySortOrder.DATE_NEWEST -> sortedWith(
+            compareByDescending<Song> { it.dateAddedMs }
+                .thenBy { it.title.lowercase() }
+        )
+        LibrarySortOrder.DATE_OLDEST -> sortedWith(
+            compareBy<Song> { it.dateAddedMs }
+                .thenBy { it.title.lowercase() }
+        )
+        LibrarySortOrder.SIZE_LARGEST -> sortedWith(
+            compareByDescending<Song> { it.sizeBytes }
+                .thenBy { it.title.lowercase() }
+        )
+        LibrarySortOrder.SIZE_SMALLEST -> sortedWith(
+            compareBy<Song> { it.sizeBytes }
+                .thenBy { it.title.lowercase() }
+        )
+    }
+
 /**
  * Human-readable path for a persisted SAF tree URI, e.g.
  * "Internal / Music/Anime" or "SD card / Music". SAF document ids

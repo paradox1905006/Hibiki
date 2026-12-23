@@ -1,0 +1,3 @@
+Miku and Teto launcher logos now fit perfectly like Neru - front face, no cropping. Folder selection no longer shows a Clear banner above the song list; change or clear the folder from the side menu.
+Miku, Teto and Neru background images same images, quality enhanced to 2048x5120 so zoom stays sharp, no color change.
+Up Next now opens at the current song: next songs below, previous songs by scrolling up.

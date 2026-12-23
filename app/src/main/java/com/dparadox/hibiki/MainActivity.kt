@@ -109,6 +109,9 @@ import com.dparadox.hibiki.ui.NowPlayingScreen
 import com.dparadox.hibiki.ui.HIBIKI_TERMS_VERSION
 import com.dparadox.hibiki.ui.SettingsScreen
 import com.dparadox.hibiki.ui.TermsScreen
+import com.dparadox.hibiki.ui.OnboardingScreen
+import android.content.Intent
+import android.net.Uri
 import com.dparadox.hibiki.ui.CompanionCharacter
 import com.dparadox.hibiki.ui.LocalWaifuTheme
 import com.dparadox.hibiki.ui.logoResFor
@@ -287,10 +290,22 @@ private fun HibikiApp(companion: CompanionCharacter) {
         remember { mutableStateOf<Long?>(null) }
     val homeSelectedAlbumState = remember { mutableStateOf<String?>(null) }
     val homeSelectedFolderKeyState =
-        remember { mutableStateOf<String?>(null) }
+        remember { mutableStateOf(prefs.selectedFolderKey()) }
     var lastBackPressMs by remember { mutableStateOf(0L) }
     var termsAccepted by remember {
         mutableStateOf(prefs.acceptedTermsVersion() >= HIBIKI_TERMS_VERSION)
+    }
+    var onboardingDone by remember {
+        mutableStateOf(prefs.onboardingDone())
+    }
+    var permissionSkipped by remember {
+        mutableStateOf(prefs.permissionSkipped())
+    }
+    // Persist the folder filter so "only this folder" survives
+    // process death, until the user clears/changes it.
+    val selectedFolderKey by homeSelectedFolderKeyState
+    LaunchedEffect(selectedFolderKey) {
+        prefs.setSelectedFolderKey(selectedFolderKey)
     }
 
     val audioPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -317,7 +332,11 @@ private fun HibikiApp(companion: CompanionCharacter) {
      * Never auto-runs on resume/re-enter. [announce] shows the
      * resulting count (manual only).
      */
-    fun reloadLibrary(announce: Boolean = false, force: Boolean = false) {
+    fun reloadLibrary(
+        announce: Boolean = false,
+        force: Boolean = false,
+        settingsOverride: com.dparadox.hibiki.data.LibrarySettings? = null
+    ) {
         if (announce) {
             // Manual refresh also drops cached local lyrics, so an
             // externally added/edited/removed .lrc sidecar is seen
@@ -351,7 +370,7 @@ private fun HibikiApp(companion: CompanionCharacter) {
         }
         // Snapshot: prune decisions must use the settings this load
         // actually used, not whatever is selected after the await.
-        val settingsSnapshot = librarySettings
+        val settingsSnapshot = settingsOverride ?: librarySettings
         // Set synchronously, before launching: previously this was
         // set inside the coroutine, so back-to-back triggers all
         // passed the guard and ran overlapping scans that kept
@@ -486,12 +505,51 @@ private fun HibikiApp(companion: CompanionCharacter) {
         if (hasAudioPermission && LibraryCache.loadedAtMs == 0L) {
             reloadLibrary()
         }
+        if (hasAudioPermission) {
+            prefs.setPermissionSkipped(false)
+            permissionSkipped = false
+            if (!onboardingDone) {
+                // "Allow all audio" on the first-install screen.
+                prefs.setOnboardingDone(true)
+                onboardingDone = true
+            }
+        }
+    }
+    // First-install "Choose a folder": SAF grant, no audio
+    // permission needed; only that folder's songs appear.
+    val onboardingFolderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (e: Exception) {
+                // Some providers do not offer persistable grants;
+                // the folder still works for this session.
+            }
+            val chosen = librarySettings.copy(
+                mode = com.dparadox.hibiki.data.LibraryMode.FOLDERS,
+                folderUris = (librarySettings.folderUris + uri.toString()).distinct()
+            )
+            LibrarySettingsStore.update(context, chosen)
+            prefs.setOnboardingDone(true)
+            onboardingDone = true
+            // Explicit snapshot: the settings state has not
+            // recomposed yet, so a plain reload would scan the
+            // old source.
+            reloadLibrary(force = true, settingsOverride = chosen)
+        }
     }
 
-    LaunchedEffect(termsAccepted) {
+    LaunchedEffect(termsAccepted, onboardingDone) {
         controller.connect()
-        if (!termsAccepted) return@LaunchedEffect
-        if (hasAudioPermission) {
+        if (!termsAccepted || !onboardingDone) return@LaunchedEffect
+        if (hasAudioPermission ||
+            librarySettings.mode ==
+            com.dparadox.hibiki.data.LibraryMode.FOLDERS
+        ) {
             // Auto-refresh FULLY OFF: any cached library (memory
             // or disk) is shown as-is on cold start / re-enter,
             // even after process death. Scan only when no cache
@@ -501,7 +559,8 @@ private fun HibikiApp(companion: CompanionCharacter) {
             if (LibraryCache.loadedAtMs == 0L) {
                 reloadLibrary()
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            if (hasAudioPermission &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(
                     context, Manifest.permission.POST_NOTIFICATIONS
                 ) != PackageManager.PERMISSION_GRANTED
@@ -510,7 +569,7 @@ private fun HibikiApp(companion: CompanionCharacter) {
                     arrayOf(Manifest.permission.POST_NOTIFICATIONS)
                 )
             }
-        } else {
+        } else if (!permissionSkipped) {
             val wanted = mutableListOf(audioPermission)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 wanted.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -523,6 +582,10 @@ private fun HibikiApp(companion: CompanionCharacter) {
     // Guarded by loadedAtMs, so this can never become an
     // auto-refresh on ordinary resume/re-enter.
     LaunchedEffect(hasAudioPermission, termsAccepted) {
+        if (hasAudioPermission && permissionSkipped) {
+            prefs.setPermissionSkipped(false)
+            permissionSkipped = false
+        }
         if (hasAudioPermission && termsAccepted &&
             LibraryCache.loadedAtMs == 0L
         ) {
@@ -645,7 +708,24 @@ private fun HibikiApp(companion: CompanionCharacter) {
                     librarySettings.mode ==
                     com.dparadox.hibiki.data.LibraryMode.ALL) &&
                     previous.folderUris != librarySettings.folderUris))
-        if (effectiveChange && hasAudioPermission && termsAccepted) {
+        if (effectiveChange && termsAccepted && onboardingDone &&
+            !hasAudioPermission &&
+            librarySettings.mode !=
+            com.dparadox.hibiki.data.LibraryMode.FOLDERS
+        ) {
+            // Skipped / folder-only user chose All, Internal or
+            // SD: that needs audio permission, so ask for it
+            // instead of leaving an empty library with no way in.
+            val wanted = mutableListOf(audioPermission)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                wanted.add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            permissionLauncher.launch(wanted.toTypedArray())
+        } else if (effectiveChange && termsAccepted && onboardingDone &&
+            (hasAudioPermission ||
+                librarySettings.mode ==
+                com.dparadox.hibiki.data.LibraryMode.FOLDERS)
+        ) {
             reloadLibrary()
         } else if (previous != null && !effectiveChange) {
             // Non-effective edit (e.g. folder list while in
@@ -667,7 +747,7 @@ private fun HibikiApp(companion: CompanionCharacter) {
     // first; on the list, first back hints, second within 2s exits.
     BackHandler {
         when {
-            !termsAccepted ->
+            !termsAccepted || !onboardingDone ->
                 (context as? android.app.Activity)?.finish()
             showNowPlaying -> showNowPlaying = false
             showSettings -> {
@@ -697,7 +777,42 @@ private fun HibikiApp(companion: CompanionCharacter) {
         return
     }
 
-    if (!hasAudioPermission) {
+    if (!onboardingDone) {
+        OnboardingScreen(
+            onChooseFolder = { onboardingFolderPicker.launch(null) },
+            onAllowAllAudio = {
+                LibrarySettingsStore.update(
+                    context,
+                    librarySettings.copy(
+                        mode = com.dparadox.hibiki.data.LibraryMode.ALL
+                    )
+                )
+                val wanted = mutableListOf(audioPermission)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    wanted.add(Manifest.permission.POST_NOTIFICATIONS)
+                }
+                permissionLauncher.launch(wanted.toTypedArray())
+            },
+            onSkip = {
+                prefs.setOnboardingDone(true)
+                onboardingDone = true
+                prefs.setPermissionSkipped(true)
+                permissionSkipped = true
+            }
+        )
+        return
+    }
+
+    // Folder-only libraries need no audio permission, and a user
+    // who skipped onboarding enters the app (empty library, with
+    // the side menu / Settings to choose a source later) instead
+    // of being trapped on the permission screen.
+    val folderOnlyLibrary = librarySettings.mode ==
+        com.dparadox.hibiki.data.LibraryMode.FOLDERS &&
+        librarySettings.folderUris.isNotEmpty()
+    if (!hasAudioPermission && !folderOnlyLibrary &&
+        !permissionSkipped
+    ) {
         PermissionScreen(
             onGrant = {
                 val wanted = mutableListOf(audioPermission)
@@ -705,6 +820,11 @@ private fun HibikiApp(companion: CompanionCharacter) {
                     wanted.add(Manifest.permission.POST_NOTIFICATIONS)
                 }
                 permissionLauncher.launch(wanted.toTypedArray())
+            },
+            onChooseFolder = { onboardingFolderPicker.launch(null) },
+            onSkip = {
+                prefs.setPermissionSkipped(true)
+                permissionSkipped = true
             }
         )
         return
@@ -999,7 +1119,27 @@ private fun HibikiApp(companion: CompanionCharacter) {
                                 onToggleFavorite = { song -> toggleFavorite(song) },
                                 isRefreshing = isRefreshingLibrary,
                                 onRefresh = {
-                                    reloadLibrary(announce = true)
+                                    if (!hasAudioPermission &&
+                                        librarySettings.mode !=
+                                        com.dparadox.hibiki.data
+                                            .LibraryMode.FOLDERS
+                                    ) {
+                                        val wanted =
+                                            mutableListOf(audioPermission)
+                                        if (Build.VERSION.SDK_INT >=
+                                            Build.VERSION_CODES.TIRAMISU
+                                        ) {
+                                            wanted.add(
+                                                Manifest.permission
+                                                    .POST_NOTIFICATIONS
+                                            )
+                                        }
+                                        permissionLauncher.launch(
+                                            wanted.toTypedArray()
+                                        )
+                                    } else {
+                                        reloadLibrary(announce = true)
+                                    }
                                 },
                                 libraryMode = librarySettings.mode,
                                 listState = homeListState,
@@ -1123,7 +1263,11 @@ private fun MiniPlayer(
 }
 
 @Composable
-private fun PermissionScreen(onGrant: () -> Unit) {
+private fun PermissionScreen(
+    onGrant: () -> Unit,
+    onChooseFolder: () -> Unit = {},
+    onSkip: () -> Unit = {}
+) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1155,7 +1299,14 @@ private fun PermissionScreen(onGrant: () -> Unit) {
         )
         Spacer(Modifier.height(24.dp))
         Button(onClick = onGrant) {
-            Text("Allow music access")
+            Text("Allow all audio")
+        }
+        Spacer(Modifier.height(10.dp))
+        TextButton(onClick = onChooseFolder) {
+            Text("Choose a folder instead")
+        }
+        TextButton(onClick = onSkip) {
+            Text("Skip for now")
         }
     }
 }

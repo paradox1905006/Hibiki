@@ -9,4 +9,7 @@
     <color name="ic_launcher_bg_roxy">#FDFDFC</color>
     <color name="ic_launcher_bg_rem">#AFD7F4</color>
     <color name="ic_launcher_bg_ram">#FCD1D9</color>
+    <color name="ic_launcher_bg_miku">#A0E8E0</color>
+    <color name="ic_launcher_bg_teto">#FFC1C4</color>
+    <color name="ic_launcher_bg_neru">#FFF2AB</color>
 </resources>

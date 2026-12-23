@@ -34,7 +34,11 @@ data class Song(
      * folder must collapse to one row in ALL mode. Loaders fill
      * this with "storage|relative/path/file.ext"; blank = use URI.
      */
-    val filePathKey: String = ""
+    val filePathKey: String = "",
+    /** When the file was added/modified, epoch ms; 0 = unknown. */
+    val dateAddedMs: Long = 0L,
+    /** File size in bytes; 0 = unknown. */
+    val sizeBytes: Long = 0L
 ) {
     /** Stable key grouping songs by containing folder + storage. */
     val folderKey: String
@@ -144,6 +148,9 @@ object MusicRepository {
             MediaStore.Audio.Media.ALBUM,
             MediaStore.Audio.Media.ALBUM_ID,
             MediaStore.Audio.Media.DURATION,
+            MediaStore.Audio.Media.DATE_ADDED,
+            MediaStore.Audio.Media.DATE_MODIFIED,
+            MediaStore.Audio.Media.SIZE,
             @Suppress("DEPRECATION") MediaStore.Audio.Media.DATA
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -168,6 +175,9 @@ object MusicRepository {
                 val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
                 val albumIdCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID)
                 val durationCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                val dateAddedCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_ADDED)
+                val dateModifiedCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_MODIFIED)
+                val sizeCol = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
                 val dataCol = cursor.getColumnIndex(
                     @Suppress("DEPRECATION") MediaStore.Audio.Media.DATA
                 )
@@ -227,6 +237,14 @@ object MusicRepository {
                             storage = source,
                             folderName = folderName,
                             folderPath = folderPath,
+                            // DATE_ADDED/MODIFIED are epoch seconds.
+                            dateAddedMs = maxOf(
+                                if (dateAddedCol >= 0) cursor.getLong(dateAddedCol) else 0L,
+                                if (dateModifiedCol >= 0) cursor.getLong(dateModifiedCol) else 0L
+                            ) * 1000L,
+                            sizeBytes = if (sizeCol >= 0) {
+                                cursor.getLong(sizeCol).coerceAtLeast(0L)
+                            } else 0L,
                             filePathKey = dataPath?.let { path ->
                                 val rel = path
                                     .removePrefix("/storage/emulated/0/")
@@ -436,6 +454,8 @@ object MusicRepository {
             storage = storage,
             folderName = folderPath.substringAfterLast('/'),
             folderPath = folderPath,
+            dateAddedMs = try { file.lastModified() } catch (e: Exception) { 0L },
+            sizeBytes = try { file.length().coerceAtLeast(0L) } catch (e: Exception) { 0L },
             filePathKey = run {
                 // Document id: "primary:Music/Anime/x.mp3" (internal)
                 // or "<volume-id>:Music/x.mp3" (SD card).
@@ -529,6 +549,7 @@ class HibikiPrefs(context: Context) {
                 o.put("uri", song.uri.toString()); o.put("source", song.source)
                 o.put("storage", song.storage); o.put("folderName", song.folderName)
                 o.put("folderPath", song.folderPath); o.put("fpk", song.filePathKey)
+                o.put("date", song.dateAddedMs); o.put("size", song.sizeBytes)
                 array.put(o)
             }
             val root = JSONObject()
@@ -582,7 +603,9 @@ class HibikiPrefs(context: Context) {
                     storage = o.optString("storage").ifBlank { Song.SOURCE_INTERNAL },
                     folderName = o.optString("folderName"),
                     folderPath = o.optString("folderPath"),
-                    filePathKey = o.optString("fpk")
+                    filePathKey = o.optString("fpk"),
+                    dateAddedMs = o.optLong("date", 0L).coerceAtLeast(0L),
+                    sizeBytes = o.optLong("size", 0L).coerceAtLeast(0L)
                 )
             }
             // Empty list is a valid cache (all songs deleted, then
@@ -750,6 +773,46 @@ class HibikiPrefs(context: Context) {
     fun acceptedTermsVersion(): Int = prefs.getInt(KEY_TERMS_VERSION, 0)
     fun setAcceptedTermsVersion(version: Int) {
         prefs.edit().putInt(KEY_TERMS_VERSION, version).apply()
+    }
+
+    /**
+     * First-install music-source choice done. Existing users (terms
+     * already accepted before this existed) count as done, so the
+     * onboarding never appears on an update.
+     */
+    fun onboardingDone(): Boolean =
+        if (prefs.contains(KEY_ONBOARDING_DONE)) {
+            prefs.getBoolean(KEY_ONBOARDING_DONE, false)
+        } else {
+            acceptedTermsVersion() > 0
+        }
+    fun setOnboardingDone(done: Boolean) {
+        prefs.edit().putBoolean(KEY_ONBOARDING_DONE, done).apply()
+    }
+
+    /** User skipped audio permission; do not trap them on it. */
+    fun permissionSkipped(): Boolean =
+        prefs.getBoolean(KEY_PERMISSION_SKIPPED, false)
+    fun setPermissionSkipped(skipped: Boolean) {
+        prefs.edit().putBoolean(KEY_PERMISSION_SKIPPED, skipped).apply()
+    }
+
+    /** Library sort order; stays until the user changes it. */
+    fun librarySortOrder(): LibrarySortOrder = runCatching {
+        LibrarySortOrder.valueOf(
+            prefs.getString(KEY_LIBRARY_SORT, LibrarySortOrder.NAME_ASC.name)
+                ?: LibrarySortOrder.NAME_ASC.name
+        )
+    }.getOrDefault(LibrarySortOrder.NAME_ASC)
+    fun setLibrarySortOrder(order: LibrarySortOrder) {
+        prefs.edit().putString(KEY_LIBRARY_SORT, order.name).apply()
+    }
+
+    /** Folder (folderKey) the library is filtered to, if any. */
+    fun selectedFolderKey(): String? =
+        prefs.getString(KEY_SELECTED_FOLDER, null)?.takeIf { it.isNotBlank() }
+    fun setSelectedFolderKey(key: String?) {
+        prefs.edit().putString(KEY_SELECTED_FOLDER, key ?: "").apply()
     }
 
     /**
@@ -923,6 +986,10 @@ class HibikiPrefs(context: Context) {
         private const val KEY_PLAYLISTS = "playlists_json"
         private const val KEY_EQ_USER_PRESETS = "eq_user_presets"
         private const val KEY_TERMS_VERSION = "terms_version_accepted"
+        private const val KEY_ONBOARDING_DONE = "onboarding_done"
+        private const val KEY_PERMISSION_SKIPPED = "permission_skipped"
+        private const val KEY_LIBRARY_SORT = "library_sort_order"
+        private const val KEY_SELECTED_FOLDER = "selected_folder_key"
         private const val KEY_COMPANION = "companion_choice"
         private const val KEY_WAIFU_THEME = "waifu_theme_enabled"
         private const val KEY_WAIFU_BG_OPACITY = "waifu_bg_opacity"

@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
@@ -170,7 +171,22 @@ fun NowPlayingScreen(
                         modifier = Modifier.padding(vertical = 24.dp)
                     )
                 } else {
-                    LazyColumn(modifier = Modifier.height(
+                    // YouTube Music style: open scrolled to the
+                    // current song, next songs below it, previous
+                    // songs above (scroll up). The state is created
+                    // fresh each time the sheet opens, so the
+                    // initial index is the song playing right now;
+                    // it does not yank the list while browsing if
+                    // the track changes with the sheet open.
+                    val queueListState = rememberLazyListState(
+                        initialFirstVisibleItemIndex =
+                            playerState.currentIndex.coerceIn(
+                                0, playerState.queue.lastIndex
+                            )
+                    )
+                    LazyColumn(
+                        state = queueListState,
+                        modifier = Modifier.height(
                                 minOf(
                                     420,
                                     (LocalConfiguration.current

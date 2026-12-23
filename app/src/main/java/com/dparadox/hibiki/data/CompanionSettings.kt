@@ -18,7 +18,10 @@ enum class CompanionChoice {
     MARIN,
     ROXY,
     REM,
-    RAM
+    RAM,
+    MIKU,
+    TETO,
+    NERU
 }
 
 /** Process-wide companion choice, backed by [HibikiPrefs]. */
