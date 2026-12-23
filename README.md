@@ -5,7 +5,7 @@
 An offline-first Android music player with a built-in equalizer and a calm
 bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
 
-**Version 0.5.20** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
+**Version 0.5.21** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
 
 ## Screenshots
 
@@ -62,7 +62,8 @@ bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
   on device. Now Playing adds ±10s skip, an **Up Next queue** sheet
   (tap to jump, remove items), a three-dot menu (Play next / Add to
   queue / Favorite / Song info / Equalizer / **sleep timer**
-  15/30/45/60 min) and queue editing through the Media3 timeline.
+  5/10/15 min, Custom, or end of this song) and queue editing
+  through the Media3 timeline.
 - **Back behavior**: back from Now Playing, Settings or Equalizer
   returns to the music list first; on the list, the first back shows
   "Press back once more to exit" and a second back within 2 seconds

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.21
+- Search bar is now sticky: scrolling a bit past the hero pins it to the top, so it stays visible however deep the library is scrolled instead of forcing a trip back to the top to search. Typing keeps results right below the pinned bar
+- Playing a song found through search now queues the full library context in order, so the songs below it are Up Next (previously only the searched song(s) queued and playback ended). Popup Play uses the same queue
+- Popup menus now always open in the same fixed place, centered in the visible area between the status/navigation bars, whichever song or button opened them (previously anchored to each row's 3-dot button, so the panel jumped around the screen). Height cap is the same for every opener; item list scrolls inside it
+- Song popup menu no longer cut off at the bottom: card is clamped between the status/navigation bars, height-capped to the visible area, item list scrolls inside the cap, and dialog-origin offset is corrected (3rd song 3-dot menu fix)
+
 ## 0.5.20
 - EQ verified against allEQ and the author's allEQ preset export, mismatches fixed: x5, Waifu X, cop, Bankai X, Hoco HC2 Bass and Hoco HC2 Loud Safe now carry the exact exported band gains (full precision), bass boost % and preamp, with virtualizer/loudness at 0 like allEQ (they previously added a little of both, and x5/cop/Loud Safe were missing). Imported .alleq presets no longer get invented virtualizer/loudness either. Manual preamp range widened to allEQ's -12 to +12 dB (0.5 dB steps)
 - Manual Preamp slider in the equalizer Effects section (-12 to +12 dB in 0.5 dB steps, value shown), like allEQ's preamp fader. Presets already carried their own preamp (e.g. Bankai X -3 dB); now it can also be adjusted by hand. Moving it becomes an unsaved Custom edit with the usual Save/Discard flow, and it persists with saved Custom/user presets and export/import

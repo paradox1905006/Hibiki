@@ -1,0 +1,2 @@
+Song popup menu fix: 3-dot menu no longer cut off at the bottom of the screen; it fits between the system bars and scrolls inside. Popup menus now always open centered in the same fixed place, whichever song or button opened them.
+ Search bar now sticks to the top when scrolling, and playing a searched song queues the following library songs as Up Next.

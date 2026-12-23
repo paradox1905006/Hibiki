@@ -39,6 +39,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -75,14 +78,11 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
-import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -682,87 +682,25 @@ data class HibikiMenuItem(
 )
 
 /**
- * Positions [HibikiPopupMenu] below its anchor when there is room,
- * flips it above the anchor when there is not (song rows near the
- * bottom of the list), aligns the card's end edge with the anchor,
- * and clamps the card inside the window with an 8 dp margin on
- * every side so the panel is never cut off by a screen edge.
- *
- * [shadowPaddingPx] is the transparent padding around the card
- * that keeps its shadow from being clipped. It is compensated
- * here, so the visible card (not the padded box) sits [gapPx]
- * from the anchor and flush with its end edge; the clamp
- * likewise applies to the card, letting the transparent padding
- * reach the window edge (margin == padding, so the padded box
- * itself never needs to go off-window).
- */
-private class HibikiPopupPositionProvider(
-    private val marginPx: Int,
-    private val gapPx: Int,
-    private val shadowPaddingPx: Int
-) : PopupPositionProvider {
-    override fun calculatePosition(
-        anchorBounds: IntRect,
-        windowSize: IntSize,
-        layoutDirection: LayoutDirection,
-        popupContentSize: IntSize
-    ): IntOffset {
-        val minX = marginPx - shadowPaddingPx
-        val maxX = maxOf(
-            minX,
-            windowSize.width - marginPx - popupContentSize.width +
-                shadowPaddingPx
-        )
-        val x = (anchorBounds.right - popupContentSize.width +
-            shadowPaddingPx).coerceIn(minX, maxX)
-        val belowY = anchorBounds.bottom + gapPx - shadowPaddingPx
-        val aboveY = anchorBounds.top - gapPx -
-            popupContentSize.height + shadowPaddingPx
-        // Fit checks are about the visible card, i.e. the padded
-        // window shrunk by the shadow padding on each side.
-        val fitsBelow = belowY + popupContentSize.height -
-            shadowPaddingPx <= windowSize.height - marginPx
-        val fitsAbove = aboveY + shadowPaddingPx >= marginPx
-        val spaceBelow = windowSize.height - marginPx -
-            (anchorBounds.bottom + gapPx)
-        val spaceAbove = anchorBounds.top - gapPx - marginPx
-        val y = when {
-            fitsBelow -> belowY
-            fitsAbove -> aboveY
-            // Neither side fits fully: take the roomier side; the
-            // card height is capped to that space and scrolls.
-            spaceAbove > spaceBelow -> aboveY
-            else -> belowY
-        }
-        val minY = marginPx - shadowPaddingPx
-        val maxY = maxOf(
-            minY,
-            windowSize.height - marginPx - popupContentSize.height +
-                shadowPaddingPx
-        )
-        return IntOffset(x, y.coerceIn(minY, maxY))
-    }
-}
-
-/**
  * Redesigned popup menu (approved prototype): theme-tinted
  * translucent panel, large curved corners, accent border and
  * accent icon chips. A custom Dialog + Card is used instead of
  * DropdownMenu so the panel really matches the character theme
  * instead of rendering as a plain black boxy menu.
  *
- * The panel flips above its anchor near the bottom of the window,
- * is clamped to an 8 dp window margin, is at most 300 dp wide (and
- * never wider than its container minus 32 dp), and its height is
- * capped to the space on the roomier side of the anchor inside
- * the actual window/container (split-screen safe), not the full
- * screen height. The header stays fixed while only the item list
- * scrolls, and a small padding around the card keeps most of its
- * shadow from being clipped; that padding is compensated in the
- * position provider so it does not offset the visible card from
- * the anchor. Disabled rows dim their chip and label; destructive
- * rows use the error color. Must be composed inside the anchor's
- * Box (next to the button that opens it), like DropdownMenu.
+ * The panel always opens in the same fixed place: centered
+ * horizontally and vertically in the visible area between the
+ * status and navigation bars, whichever song / button opened it
+ * (anchoring it to each row's 3-dot button made it jump around
+ * the screen). It is at most 300 dp wide (and never wider than
+ * its container minus 32 dp), and its height is capped to the
+ * visible area inside the actual window/container
+ * (split-screen safe), not the full screen height. The header
+ * stays fixed while only the item list scrolls, and a small
+ * padding around the card keeps most of its shadow from being
+ * clipped. Disabled rows dim their chip and label; destructive
+ * rows use the error color. Must be composed inside a Box (next
+ * to the button that opens it), like DropdownMenu.
  *
  * Real backdrop blur: this is a full-screen Dialog (not a Popup)
  * whose window gets FLAG_BLUR_BEHIND + blurBehindRadius and a dim
@@ -779,16 +717,14 @@ private class HibikiPopupPositionProvider(
  * card, with no blur.
  *
  * Positioning inside the dialog: the content is one full-screen
- * custom Layout that measures the card first, then places it with
- * the same flip/clamp math the old Popup position provider used,
- * so there is no first-frame jump. This relies on the dialog
- * window sharing the activity window's coordinate origin: the
- * activity is edge-to-edge and the dialog sets
- * decorFitsSystemWindows = false + MATCH_PARENT size, so anchor
- * bounds measured with positionInWindow in the activity line up
- * with dialog content coordinates (also in split-screen, where
- * both windows are confined to the same task bounds). Taps on the
- * scrim dismiss; taps on the card are consumed so they do not.
+ * custom Layout that measures the card first, then places it
+ * centered in the dialog window's visible area in the same
+ * layout pass, so there is no first-frame jump and no dependence
+ * on which row/button opened it. The dialog sets
+ * decorFitsSystemWindows = false + MATCH_PARENT size, so in
+ * split-screen it is confined to the same task bounds and the
+ * card centers inside that. Taps on the scrim dismiss; taps on
+ * the card are consumed so they do not.
  */
 @Composable
 fun BoxScope.HibikiPopupMenu(
@@ -799,29 +735,20 @@ fun BoxScope.HibikiPopupMenu(
 ) {
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
-    // Anchor bounds in window coordinates, tracked even while the
-    // menu is closed so the height cap is known on the first frame
-    // it opens. The probe overlays the anchor (the icon button this
-    // menu is composed next to) and draws / intercepts nothing.
-    var anchorBounds by remember { mutableStateOf<IntRect?>(null) }
     // Bounds of the root container (the activity window content)
-    // in window coordinates, tracked the same way. The height cap
-    // below uses this instead of the full screen height, so the
-    // popup also fits in split-screen / multi-window, where the
-    // screen height is taller than the app's window.
+    // in window coordinates, tracked even while the menu is
+    // closed so the size caps are known on the first frame it
+    // opens. The probe overlays the button this menu is composed
+    // next to and draws / intercepts nothing. The caps below use
+    // this instead of the full screen size, so the popup also
+    // fits in split-screen / multi-window, where the screen is
+    // taller than the app's window. The card's position does not
+    // depend on the button at all: it is always centered.
     var containerBounds by remember { mutableStateOf<IntRect?>(null) }
     Box(
         modifier = Modifier
             .matchParentSize()
             .onGloballyPositioned { coordinates ->
-                val pos = coordinates.positionInWindow()
-                val bounds = IntRect(
-                    left = pos.x.toInt(),
-                    top = pos.y.toInt(),
-                    right = pos.x.toInt() + coordinates.size.width,
-                    bottom = pos.y.toInt() + coordinates.size.height
-                )
-                if (bounds != anchorBounds) anchorBounds = bounds
                 var root = coordinates
                 while (root.parentLayoutCoordinates != null) {
                     root = root.parentLayoutCoordinates!!
@@ -841,16 +768,19 @@ fun BoxScope.HibikiPopupMenu(
     if (!expanded) return
 
     val marginPx = with(density) { 8.dp.roundToPx() }
-    val gapPx = with(density) { 4.dp.roundToPx() }
-    // Small shadow padding (was 16 dp, which visibly offset the
-    // card from its anchor). The position provider compensates
-    // for it, and the slightly lower elevation below keeps the
-    // shadow inside this padding in most cases.
+    // The dialog is edge-to-edge, so its window extends under the
+    // status/navigation bars. Center the card in the visible area
+    // between them (plus the 8 dp margin), so it never runs past
+    // an edge / under the gesture bar and looked cut off.
+    val topMarginPx = WindowInsets.statusBars.getTop(density) + marginPx
+    val bottomMarginPx =
+        WindowInsets.navigationBars.getBottom(density) + marginPx
+    // Small shadow padding around the card; the slightly lower
+    // elevation below keeps the shadow inside this padding in
+    // most cases. It is symmetric, so centering the padded box
+    // centers the visible card too.
     val shadowPadding = 8.dp
     val shadowPaddingPx = with(density) { shadowPadding.roundToPx() }
-    val positionProvider = remember(marginPx, gapPx, shadowPaddingPx) {
-        HibikiPopupPositionProvider(marginPx, gapPx, shadowPaddingPx)
-    }
     val container = containerBounds
     // Width: 300 dp, but never wider than the container (falling
     // back to the screen before first measure) minus 32 dp.
@@ -863,31 +793,21 @@ fun BoxScope.HibikiPopupMenu(
         300.dp,
         (containerWidthDp - 32.dp).coerceAtLeast(200.dp)
     )
-    // Height cap: the roomier side of the anchor (below vs above)
+    // Height cap: the visible area between the system bars
     // inside the container, minus the shadow padding around the
-    // card; falls back to a screen-relative cap before the anchor
-    // and container have been measured.
-    val anchor = anchorBounds
-    val availablePx = if (anchor != null && container != null) {
-        maxOf(
-            container.bottom - marginPx - (anchor.bottom + gapPx),
-            anchor.top - gapPx - marginPx - container.top
-        )
+    // card; falls back to the screen height before the container
+    // has been measured. The same cap for every opener, so the
+    // card size and place never depend on which row was tapped.
+    // The item list scrolls inside this cap instead of the card
+    // running off the bottom of the screen.
+    val visibleHeightPx = if (container != null) {
+        container.height - topMarginPx - bottomMarginPx
     } else {
-        val windowHeightPx = with(density) {
-            configuration.screenHeightDp.dp.roundToPx()
-        }
-        if (anchor != null) {
-            maxOf(
-                windowHeightPx - marginPx - (anchor.bottom + gapPx),
-                anchor.top - gapPx - marginPx
-            )
-        } else {
-            windowHeightPx - 2 * marginPx
-        }
+        with(density) { configuration.screenHeightDp.dp.roundToPx() } -
+            topMarginPx - bottomMarginPx
     }
     val cardMaxHeight = with(density) {
-        (availablePx - shadowPadding.roundToPx() * 2).toDp()
+        (visibleHeightPx - shadowPaddingPx * 2).toDp()
     }.coerceIn(160.dp, 560.dp)
 
     val context = LocalContext.current
@@ -920,8 +840,9 @@ fun BoxScope.HibikiPopupMenu(
             // detector below handles tap-outside-to-dismiss.
             dismissOnClickOutside = true,
             usePlatformDefaultWidth = false,
-            // Share the edge-to-edge activity window's origin so
-            // anchor bounds line up with dialog coordinates.
+            // Edge-to-edge like the activity, so centering in
+            // the dialog window centers on the visible area
+            // between the system bars.
             decorFitsSystemWindows = false
         )
     ) {
@@ -1031,6 +952,12 @@ fun BoxScope.HibikiPopupMenu(
                                 }
                                 Column(
                                     modifier = Modifier
+                                        // Weight so this scroll area
+                                        // shrinks to the card height
+                                        // cap (header stays fixed)
+                                        // instead of pushing the card
+                                        // past the bottom edge.
+                                        .weight(1f, fill = false)
                                         .verticalScroll(rememberScrollState())
                                         .padding(
                                             start = 10.dp, end = 10.dp,
@@ -1157,32 +1084,33 @@ fun BoxScope.HibikiPopupMenu(
             val placeable = measurables.first().measure(
                 Constraints(
                     maxWidth = windowSize.width,
-                    maxHeight = windowSize.height
+                    // Never measure taller than the visible area
+                    // between the system bars (+ shadow padding),
+                    // so the centered card always fits.
+                    maxHeight = maxOf(
+                        0,
+                        windowSize.height - topMarginPx -
+                            bottomMarginPx + shadowPaddingPx * 2
+                    )
                 )
             )
-            // Anchor should always be measured (the probe is
-            // composed even while closed); fall back to the top
-            // end corner rather than crashing if it is not.
-            val anchorForPosition = anchorBounds ?: IntRect(
-                left = windowSize.width,
-                top = 0,
-                right = windowSize.width,
-                bottom = 0
-            )
-            // Same flip / clamp / end-alignment math as the old
-            // Popup, now placing the measured card inside the
-            // full-screen dialog in a single layout pass.
-            val offset = positionProvider.calculatePosition(
-                anchorBounds = anchorForPosition,
-                windowSize = windowSize,
-                layoutDirection = layoutDirection,
-                popupContentSize = IntSize(
-                    placeable.width,
-                    placeable.height
-                )
-            )
+            // Always the same fixed place: centered horizontally
+            // in the dialog window and vertically in the visible
+            // area between the system bars, whichever song /
+            // button opened the menu. The padded box is centered,
+            // and the padding is symmetric, so the visible card
+            // is centered too. The measure cap above guarantees
+            // the card fits the visible height, so this never
+            // needs clamping; coerceAtLeast is only a guard.
+            val visibleHeight = windowSize.height -
+                topMarginPx - bottomMarginPx
+            val x = ((windowSize.width - placeable.width) / 2)
+                .coerceAtLeast(0)
+            val y = (topMarginPx +
+                (visibleHeight - placeable.height) / 2)
+                .coerceAtLeast(0)
             layout(windowSize.width, windowSize.height) {
-                placeable.place(offset.x, offset.y)
+                placeable.place(x, y)
             }
         }
     }

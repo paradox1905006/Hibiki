@@ -248,11 +248,13 @@ class PlaybackService : MediaSessionService() {
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
-                    // A song actually loaded: earlier errors are no
-                    // longer consecutive. (An error skip to another
-                    // broken song never reaches READY, so the cap
-                    // still stops an all-broken queue.)
-                    consecutivePlayerErrors = 0
+                    // READY only means prepared, not played: a
+                    // broken song can reach READY and then error,
+                    // so READY must not reset the error-skip cap
+                    // (that let READY-then-error queues loop past
+                    // the cap forever). Actual playback
+                    // (onIsPlayingChanged) and natural advance
+                    // (AUTO/REPEAT transition) reset it instead.
                     EqualizerManager.attach(player.audioSessionId)
                 }
                 if (playbackState == Player.STATE_ENDED &&
@@ -315,6 +317,12 @@ class PlaybackService : MediaSessionService() {
                     // suddenly start audible playback.
                     if (wasPlaying) player.play() else player.pause()
                 } else {
+                    // No skip, so no media-item transition is
+                    // coming to clear this: a stale flag would
+                    // make the next manual transition look like
+                    // an error skip (sleep timer re-armed instead
+                    // of cancelled). Clear it here.
+                    errorSkipInProgress = false
                     player.pause()
                 }
                 HibikiWidgets.refreshAll(this@PlaybackService)

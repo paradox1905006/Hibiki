@@ -154,9 +154,14 @@ object MusicRepository {
             "${MediaStore.Audio.Media.DURATION} > 0"
         val sortOrder = "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE ASC"
         try {
-            context.contentResolver.query(
+            val queriedCursor = context.contentResolver.query(
                 collection, projection.toTypedArray(), selection, null, sortOrder
-            )?.use { cursor ->
+            )
+            // A null cursor is a failed query, not an empty
+            // library: mark the scan non-authoritative so the
+            // caller keeps the old list/cache instead of pruning.
+            if (queriedCursor == null) ok = false
+            queriedCursor?.use { cursor ->
                 val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
                 val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
                 val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
@@ -277,17 +282,23 @@ object MusicRepository {
         val songs = mutableListOf<Song>()
         var ok = true
         for (uriString in folderUris) {
-            if (songs.size >= MAX_FOLDER_SONGS) break
+            if (songs.size >= MAX_FOLDER_SONGS) {
+                // Count cap reached with folders still unscanned:
+                // truncated, so not authoritative.
+                ok = false
+                break
+            }
             try {
                 val tree = DocumentFile.fromTreeUri(context, Uri.parse(uriString))
                 if (tree == null || !tree.exists()) { ok = false; continue }
                 val folderName = tree.name?.takeIf { it.isNotBlank() } ?: "Folder"
-                collectFolderSongs(
-                    context, tree, folderName,
-                    storage = classifyTreeUri(uriString),
-                    relativePath = folderName,
-                    depth = 0, out = songs
-                )
+                if (!collectFolderSongs(
+                        context, tree, folderName,
+                        storage = classifyTreeUri(uriString),
+                        relativePath = folderName,
+                        depth = 0, out = songs
+                    )
+                ) ok = false
             } catch (e: Exception) {
                 ok = false
             }
@@ -315,6 +326,13 @@ object MusicRepository {
         }
     }
 
+    /**
+     * Returns true only when the whole subtree was scanned.
+     * False (scan not authoritative, caller keeps the old list)
+     * when listing a folder fails or the depth/count cap
+     * truncates the scan, so a partial folder scan can never
+     * prune songs it simply did not reach.
+     */
     private fun collectFolderSongs(
         context: Context,
         dir: DocumentFile,
@@ -323,25 +341,29 @@ object MusicRepository {
         relativePath: String,
         depth: Int,
         out: MutableList<Song>
-    ) {
-        if (depth > MAX_FOLDER_DEPTH || out.size >= MAX_FOLDER_SONGS) return
+    ): Boolean {
+        if (depth > MAX_FOLDER_DEPTH || out.size >= MAX_FOLDER_SONGS) {
+            return false
+        }
         val children = try {
             dir.listFiles()
         } catch (e: Exception) {
-            return
+            return false
         }
+        var complete = true
         for (child in children) {
-            if (out.size >= MAX_FOLDER_SONGS) return
+            if (out.size >= MAX_FOLDER_SONGS) return false
             try {
                 when {
                     child.isDirectory -> {
                         val childName = child.name?.takeIf { it.isNotBlank() }
                             ?: "Folder"
-                        collectFolderSongs(
-                            context, child, sourceName, storage,
-                            relativePath = "$relativePath/$childName",
-                            depth = depth + 1, out = out
-                        )
+                        if (!collectFolderSongs(
+                                context, child, sourceName, storage,
+                                relativePath = "$relativePath/$childName",
+                                depth = depth + 1, out = out
+                            )
+                        ) complete = false
                     }
                     child.isFile && isAudioFile(child) ->
                         out.add(
@@ -354,6 +376,7 @@ object MusicRepository {
                 // Unreadable entry: skip.
             }
         }
+        return complete
     }
 
     private fun isAudioFile(file: DocumentFile): Boolean {

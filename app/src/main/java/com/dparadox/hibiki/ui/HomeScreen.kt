@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import android.widget.Toast
@@ -107,7 +108,7 @@ import kotlinx.coroutines.launch
 
 enum class LibraryFilter { ALL, FAVORITES, RECENT }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun HomeScreen(
     songs: List<Song>,
@@ -185,8 +186,13 @@ fun HomeScreen(
         }
     }
 
-    val visibleSongs = remember(
-        songs, favorites, recents, query, filter, sourceFilter,
+    // Full ordered context BEFORE the search query is applied
+    // (filter / source / album / folder still apply). Playing a
+    // search result queues from THIS list, so the songs below it
+    // in the full library order are Up Next instead of playback
+    // ending after the single searched song.
+    val queueSongs = remember(
+        songs, favorites, recents, filter, sourceFilter,
         selectedAlbum, selectedFolderKey, libraryMode
     ) {
         val base = when (filter) {
@@ -200,10 +206,12 @@ fun HomeScreen(
         val byAlbum = if (selectedAlbum != null) {
             bySource.filter { it.album == selectedAlbum }
         } else bySource
-        val byFolder = if (selectedFolderKey != null) {
+        if (selectedFolderKey != null) {
             byAlbum.filter { it.folderKey == selectedFolderKey }
         } else byAlbum
-        if (query.isBlank()) byFolder else byFolder.filter {
+    }
+    val visibleSongs = remember(queueSongs, query) {
+        if (query.isBlank()) queueSongs else queueSongs.filter {
             it.title.contains(query, ignoreCase = true) ||
                 it.artist.contains(query, ignoreCase = true) ||
                 it.album.contains(query, ignoreCase = true)
@@ -242,6 +250,8 @@ fun HomeScreen(
                     selectedFolderKey = selectedFolderKey,
                     onShowAll = {
                         filter = LibraryFilter.ALL
+                        query = ""
+                        sourceFilter = null
                         selectedPlaylistId = null
                         selectedAlbum = null
                         selectedFolderKey = null
@@ -276,6 +286,7 @@ fun HomeScreen(
                         closeDrawer()
                     },
                     onSelectAlbum = { album ->
+                        query = ""
                         selectedAlbum = album
                         selectedFolderKey = null
                         selectedPlaylistId = null
@@ -285,6 +296,7 @@ fun HomeScreen(
                         closeDrawer()
                     },
                     onSelectFolder = { folderKey ->
+                        query = ""
                         selectedFolderKey = folderKey
                         selectedAlbum = null
                         selectedPlaylistId = null
@@ -398,21 +410,51 @@ fun HomeScreen(
                 onOpenEqualizer = onOpenEqualizer
             )
         }
-        item(key = "search") {
-            OutlinedTextField(
-                value = query,
-                onValueChange = {
-                    if (it != query) {
-                        query = it
-                        resetListScroll()
-                    }
-                },
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search") },
-                placeholder = { Text("Search songs, artists, albums") },
-                singleLine = true,
-                shape = RoundedCornerShape(28.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
+        // Sticky: once scrolled a bit (past the hero) the search
+        // bar pins to the top and stays visible however deep the
+        // list is scrolled, instead of scrolling away and forcing
+        // a trip back to the top to search.
+        stickyHeader(key = "search") {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        MaterialTheme.colorScheme.surface
+                            .copy(alpha = 0.94f),
+                        RoundedCornerShape(28.dp)
+                    )
+                    .padding(vertical = 4.dp)
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = {
+                        if (it != query) {
+                            val wasSearching = query.isNotBlank()
+                            query = it
+                            if (it.isNotBlank()) {
+                                // Keep the sticky bar at the top with
+                                // results right below it (index 1 =
+                                // search, after the hero at 0) instead
+                                // of jumping back over the hero.
+                                scope.launch {
+                                    listState.scrollToItem(1)
+                                }
+                            } else if (wasSearching) {
+                                // Clearing the search restores the
+                                // full list from the top, hero first,
+                                // instead of leaving the list parked
+                                // at the sticky search bar.
+                                resetListScroll()
+                            }
+                        }
+                    },
+                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search") },
+                    placeholder = { Text("Search songs, artists, albums") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(28.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
         }
         item(key = "filters") {
             Row(
@@ -664,7 +706,15 @@ fun HomeScreen(
                 isPlaying = playerState.isPlaying && song.id == playerState.currentSongId,
                 isFavorite = song.id in favorites,
                 onClick = {
-                    onSongClick(visibleSongs, visibleSongs.indexOf(song))
+                    // Queue the full pre-search context (see
+                    // queueSongs): songs below this one in the
+                    // library order become Up Next, even when it
+                    // was found through search. Popup "Play"
+                    // uses this same onClick.
+                    onSongClick(
+                        queueSongs,
+                        queueSongs.indexOfFirst { it.id == song.id }
+                    )
                 },
                 onPlayNext = { onPlayNext(song) },
                 onAddToQueue = { onAddToQueue(song) },
