@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.material.icons.filled.SurroundSound
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
@@ -258,8 +259,8 @@ fun EqualizerScreen(
             title = { Text("Reset Custom preset?") },
             text = {
                 Text(
-                    "All bands go back to flat and bass, virtualizer " +
-                        "and loudness turn off. This replaces your " +
+                    "All bands go back to flat, bass, virtualizer " +
+                        "and loudness turn off, and preamp returns to 0 dB. This replaces your " +
                         "saved Custom preset" +
                         if (eqState.hasUnsavedCustom) {
                             " and throws away the unsaved edits."
@@ -293,8 +294,8 @@ fun EqualizerScreen(
             text = {
                 Column {
                     Text(
-                        "Save the current bands, bass, virtualizer and " +
-                            "loudness as your own preset.",
+                        "Save the current bands, preamp, bass, virtualizer " +
+                            "and loudness as your own preset.",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Spacer(Modifier.height(12.dp))
@@ -541,10 +542,14 @@ fun EqualizerScreen(
         )
         Spacer(Modifier.height(10.dp))
 
+        PreampSlider(
+            valueDb = eqState.preAmpDb,
+            onChange = { EqualizerManager.setPreAmpDb(it) }
+        )
         EffectSlider(
             icon = Icons.Filled.Speaker,
             title = "Bass boost",
-            subtitle = "Extra low-end weight, up to +12 dB",
+            subtitle = "Extra low-end weight, up to +8 dB",
             value = eqState.bassStrength,
             onChange = { EqualizerManager.setBassStrength(it) }
         )
@@ -558,14 +563,14 @@ fun EqualizerScreen(
         EffectSlider(
             icon = Icons.Filled.VolumeUp,
             title = "Loudness",
-            subtitle = "Overall gain with soft limiting, up to +10 dB",
+            subtitle = "Overall gain with brickwall limiting, up to +10 dB",
             value = eqState.loudnessGain,
             onChange = { EqualizerManager.setLoudnessGain(it) }
         )
 
         Spacer(Modifier.height(24.dp))
         Text(
-            text = "Tip: every preset also tunes bass, virtualizer and " +
+            text = "Tip: every preset also tunes preamp, bass, virtualizer and " +
                 "loudness for you. Drag a dot on the curve, or move any " +
                 "effect, and it becomes Custom without saving - leaving " +
                 "the equalizer asks whether to save or discard it.",
@@ -898,6 +903,99 @@ private fun EffectSlider(
             Slider(value = value, onValueChange = onChange, valueRange = 0f..1f)
         }
     }
+}
+
+/**
+ * Manual preamp fader like allEQ's: -12..+12 dB input gain in
+ * 0.5 dB steps (preset preamps are 0.5 dB multiples, so the
+ * slider can land exactly back on a preset's value). Negative
+ * values are headroom for boosted bands; positive values push
+ * into the brickwall limiter. Editing it is an unsaved Custom
+ * edit, same as the other effects.
+ */
+@Composable
+private fun PreampSlider(
+    valueDb: Float,
+    onChange: (Float) -> Unit
+) {
+    val minDb = EqualizerManager.PREAMP_MIN_DB
+    val maxDb = EqualizerManager.PREAMP_MAX_DB
+    val shownDb = valueDb.coerceIn(minDb, maxDb)
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 10.dp)
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Filled.Tune,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Preamp",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Input gain before the EQ, -12 to +12 dB. " +
+                            "Negative gives boosted bands headroom.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Text(
+                    text = formatDb(shownDb),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            Slider(
+                value = shownDb,
+                onValueChange = onChange,
+                valueRange = minDb..maxDb,
+                // 24 dB range in 0.5 dB steps = 47 inner stops,
+                // same range/step as allEQ's preamp fader.
+                steps = 47,
+                modifier = Modifier.semantics {
+                    contentDescription = "Preamp ${formatDb(shownDb)}"
+                }
+            )
+            Row(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "-12 dB",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = "0 dB",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = "+12 dB",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+/** "+2.0 dB" / "-3.0 dB" / "0.0 dB", allEQ-style. */
+private fun formatDb(db: Float): String {
+    val sign = if (db > 0f) "+" else ""
+    return sign + String.format(Locale.US, "%.1f", db) + " dB"
 }
 
 private fun formatFreq(hz: Int): String = when {

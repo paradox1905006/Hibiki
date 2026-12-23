@@ -67,24 +67,31 @@ bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
   returns to the music list first; on the list, the first back shows
   "Press back once more to exit" and a second back within 2 seconds
   exits.
-- **Built-in equalizer** (inspired by allEQ): Hibiki's own 10-band
-  DSP EQ (31 Hz - 16 kHz) inside the player's PCM pipeline, so it is
+- **Built-in equalizer** (allEQ chain, credited below): the
+  equalizer curve, bass-shelf ceiling, vocal preservation and
+  brickwall limiter follow allEQ's DynamicsEngine same to same,
+  running as a 10-band DSP EQ (31 Hz - 16 kHz) inside the player's
+  PCM pipeline instead of Android DynamicsProcessing, so it is
   audible on every device - some phones silently ignore Android's
   audiofx session effects. Band sliders **always show** with Hz and
   dB. Preloaded presets - Flat, **Anime OST** (openings/OST),
-  **Waifu X** (kawaii/Japanese cute songs, sweet vocals),
-  **Bankai X** (strong bass),
-  **Hoco HC2 Bass**, Bass, Vocal, Pop, Rock, Hip Hop,
+  **x5**, **Waifu X** (kawaii/Japanese cute songs, sweet vocals),
+  **cop**, **Bankai X** (strong bass),
+  **Hoco HC2 Bass**, **Hoco HC2 Loud Safe**, Bass, Vocal, Pop, Rock, Hip Hop,
   EDM, Jazz, Lo-fi, Night - each shows a short description of what
-  it is for, and selecting one also auto-tunes bass boost,
-  virtualizer and loudness to match. Moving any band or effect
+  it is for, and selecting one also auto-tunes preamp, bass boost,
+  virtualizer and loudness to match. A manual **preamp slider**
+  (-12 to +12 dB, like allEQ's) sits with the effects; moving it
+  away from a preset becomes an unsaved Custom edit. Moving any band or effect
   switches to Custom (saved automatically); you can also **save
   your own named presets** and delete them. **Preset export/import
   as JSON** (bands + effects + description) through the system file
   picker, and **allEQ `.alleq` preset packs can be imported**
-  directly. Waifu X, Bankai X and Hoco HC2 Bass use the exact
-  values from the author's allEQ export with moderate bass, so
-  they stay clean on earphones and Bluetooth speakers.
+  directly. x5, Waifu X, cop, Bankai X, Hoco HC2 Bass and Hoco HC2
+  Loud Safe are the author's own allEQ export same to same
+  (bands, bass boost %, preamp; no added virtualizer/loudness,
+  because allEQ presets have none), so they give the same
+  result as in allEQ on earphones and Bluetooth speakers.
   The Equalizer tab is EQ-only.
 - **Settings screen** (gear icon, top corner): everything else lives
   there, in sections - **Companion** (character selector, above),
@@ -197,12 +204,18 @@ still installs for testing. Never commit your keystore or passwords.
 
 ## Credits
 
-Hibiki is fresh code written for D.Paradox, inspired by two open-source
-projects (inspiration only, no code copied):
+Hibiki is written for D.Paradox and builds on two open-source
+projects:
 
 - **Lune** — Compose music player: structure, animation feel and
-  signing-fallback ideas.
-- **allEQ** — 10-band equalizer: audiofx equalizer approach and presets.
+  signing-fallback ideas (inspiration only).
+- **allEQ** (GPL-3.0) — the equalizer system: the effective-curve
+  calculation (bass shelf folded into the bands with its +15 dB
+  ceiling, vocal-preservation boost) and the brickwall limiter
+  parameters (threshold -1.5 dBFS, ratio 15:1, attack 1.5 ms,
+  release 35 ms) are adapted from allEQ's DynamicsEngine, and
+  x5 / Waifu X / cop / Bankai X / Hoco HC2 Bass / Hoco HC2
+  Loud Safe use the author's own allEQ preset values. Thank you, allEQ.
 
 ## License
 

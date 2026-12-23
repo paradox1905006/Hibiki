@@ -234,6 +234,11 @@ class FftAudioProcessor(context: Context) : BaseAudioProcessor() {
         // Mirror the half-spectrum around the centre. Slight
         // neighbour blending keeps it a smooth wave, not steps.
         val volScale = currentVolumeScale(now)
+        if (volScale == 0f) {
+            smoothed.fill(0f)
+            VisualizerBus.clear()
+            return
+        }
         for (i in 0 until bars) {
             val distFromCentre = kotlin.math.abs(i - (bars - 1) / 2.0)
             // dist 0.5 (centre pair) -> bass, max dist -> treble.

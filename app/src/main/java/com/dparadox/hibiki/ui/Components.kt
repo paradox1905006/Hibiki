@@ -440,6 +440,7 @@ fun AlbumArtUri(
     cornerRadius: Dp = 24.dp,
     modifier: Modifier = Modifier,
     companionFallback: Boolean = false,
+    companionInteractive: Boolean = false,
     hasArtwork: Boolean = artworkUri != null
 ) {
     val context = LocalContext.current
@@ -500,7 +501,7 @@ fun AlbumArtUri(
         } else if (companionFallback && loadFinished) {
             // No thumbnail (or undecodable artwork URI): companion
             // face like the player, never the plain music note.
-            CompanionArtFallback(size = size, interactive = false)
+            CompanionArtFallback(size = size, interactive = companionInteractive)
         } else {
             Icon(
                 imageVector = Icons.Filled.MusicNote,

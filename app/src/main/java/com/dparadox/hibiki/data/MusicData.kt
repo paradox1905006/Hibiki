@@ -83,11 +83,16 @@ object MusicRepository {
      * INTERNAL / SD_CARD filter MediaStore by volume; FOLDERS scans
      * only the chosen SAF folder trees.
      */
+    /** [authoritative]=false when a source failed (permission/revoked
+     * folder): caller must keep old list/cache, never prune. */
+    data class ScanResult(val songs: List<Song>, val authoritative: Boolean)
+
     suspend fun loadSongs(
         context: Context,
         settings: LibrarySettings = LibrarySettings()
-    ): List<Song> = withContext(Dispatchers.IO) {
+    ): ScanResult = withContext(Dispatchers.IO) {
         val songs = mutableListOf<Song>()
+        var authoritative = true
         // Defence in depth: FOLDERS with no chosen folder scans All,
         // never an empty library (LibrarySettingsStore also
         // normalizes this state before it is persisted).
@@ -96,29 +101,40 @@ object MusicRepository {
         ) LibraryMode.ALL else settings.mode
         when (effectiveMode) {
             LibraryMode.ALL -> {
-                songs += loadMediaStoreSongs(context, volumeFilter = null)
-                songs += loadFolderSongs(context, settings.folderUris)
+                val ms = loadMediaStoreSongs(context, volumeFilter = null)
+                val fo = loadFolderSongs(context, settings.folderUris)
+                songs += ms.first; songs += fo.first
+                authoritative = ms.second && fo.second
             }
-            LibraryMode.INTERNAL ->
-                songs += loadMediaStoreSongs(context, Song.SOURCE_INTERNAL)
-            LibraryMode.SD_CARD ->
-                songs += loadMediaStoreSongs(context, Song.SOURCE_SD)
-            LibraryMode.FOLDERS ->
-                songs += loadFolderSongs(context, settings.folderUris)
+            LibraryMode.INTERNAL -> {
+                val r = loadMediaStoreSongs(context, Song.SOURCE_INTERNAL)
+                songs += r.first; authoritative = r.second
+            }
+            LibraryMode.SD_CARD -> {
+                val r = loadMediaStoreSongs(context, Song.SOURCE_SD)
+                songs += r.first; authoritative = r.second
+            }
+            LibraryMode.FOLDERS -> {
+                val r = loadFolderSongs(context, settings.folderUris)
+                songs += r.first; authoritative = r.second
+            }
         }
         // De-duplicate (a folder may overlap MediaStore: same file,
         // different URI schemes) and sort. MediaStore rows come
         // first, so the copy with album art wins.
-        songs.distinctBy {
-            it.filePathKey.ifBlank { it.uri.toString() }
-        }
-            .sortedBy { it.title.lowercase() }
+        ScanResult(
+            songs.distinctBy {
+                it.filePathKey.ifBlank { it.uri.toString() }
+            }.sortedBy { it.title.lowercase() },
+            authoritative
+        )
     }
 
     private fun loadMediaStoreSongs(
         context: Context,
         volumeFilter: String?
-    ): List<Song> {
+    ): Pair<List<Song>, Boolean> {
+        var ok = true
         val songs = mutableListOf<Song>()
         val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
         val projection = mutableListOf(
@@ -224,9 +240,9 @@ object MusicRepository {
                 }
             }
         } catch (e: SecurityException) {
-            // Permission not granted yet; caller shows the permission screen.
+            ok = false
         }
-        return songs
+        return songs to ok
     }
 
     /**
@@ -255,13 +271,16 @@ object MusicRepository {
     }
 
     /** Recursively scan chosen SAF folder trees for audio files. */
-    private fun loadFolderSongs(context: Context, folderUris: List<String>): List<Song> {
+    private fun loadFolderSongs(
+        context: Context, folderUris: List<String>
+    ): Pair<List<Song>, Boolean> {
         val songs = mutableListOf<Song>()
+        var ok = true
         for (uriString in folderUris) {
             if (songs.size >= MAX_FOLDER_SONGS) break
             try {
                 val tree = DocumentFile.fromTreeUri(context, Uri.parse(uriString))
-                    ?: continue
+                if (tree == null || !tree.exists()) { ok = false; continue }
                 val folderName = tree.name?.takeIf { it.isNotBlank() } ?: "Folder"
                 collectFolderSongs(
                     context, tree, folderName,
@@ -270,10 +289,10 @@ object MusicRepository {
                     depth = 0, out = songs
                 )
             } catch (e: Exception) {
-                // Permission revoked / folder removed: skip it quietly.
+                ok = false
             }
         }
-        return songs
+        return songs to ok
     }
 
     /**

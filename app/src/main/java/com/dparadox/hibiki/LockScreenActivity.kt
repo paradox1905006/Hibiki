@@ -574,6 +574,9 @@ private fun LockScreenContent(
                         size = artSize,
                         cornerRadius = 32.dp,
                         companionFallback = true,
+                        // Tap her face to cycle expression, same
+                        // as Now Playing.
+                        companionInteractive = true,
                         // albumId <= 0 songs report hasArtwork =
                         // false: companion face immediately, same
                         // as the player, no bogus artwork decode.

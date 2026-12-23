@@ -360,9 +360,19 @@ private fun HibikiApp(companion: CompanionCharacter) {
         libraryScanSettings = settingsSnapshot
         scope.launch {
             try {
-                val fresh = MusicRepository.loadSongs(
+                val scan = MusicRepository.loadSongs(
                     context, settingsSnapshot
                 )
+                if (!scan.authoritative) {
+                    // Partial/failed scan: keep old list, disk
+                    // cache, favorites and playlists untouched.
+                    if (announce) Toast.makeText(
+                        context, "Library refresh failed",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@launch
+                }
+                val fresh = scan.songs
                 // Old list stayed visible for the whole scan; only
                 // now are missing songs removed from it. Playback
                 // and the queue are never touched by a refresh.
@@ -613,7 +623,9 @@ private fun HibikiApp(companion: CompanionCharacter) {
     // source/folders in Settings - not on first composition and
     // never on resume/re-enter.
     var previousLibrarySettings by remember {
-        mutableStateOf<com.dparadox.hibiki.data.LibrarySettings?>(null)
+        mutableStateOf<com.dparadox.hibiki.data.LibrarySettings?>(
+            LibraryCache.settings
+        )
     }
     LaunchedEffect(librarySettings) {
         val previous = previousLibrarySettings

@@ -10,13 +10,9 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
-import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.math.sqrt
-import kotlin.math.tanh
 
 /**
  * Hibiki's own DSP equalizer, running inside ExoPlayer's PCM pipeline
@@ -33,16 +29,32 @@ import kotlin.math.tanh
  * to do nothing while presets (bands + bass + loudness changing
  * together) were clearly audible.
  *
- * Chain per channel:
+ * Chain per channel (allEQ's DynamicsEngine chain, adapted to
+ * the PCM pipeline - see README credits; allEQ itself runs it
+ * in Android DynamicsProcessing on the audio session, but
+ * session effects were inaudible on the user's phone, so the
+ * same curve and limiter run here where they are guaranteed
+ * audible):
  *   10 peaking biquads (RBJ cookbook, Q = sqrt(2) ~= one octave)
- *   at 31/62/125/250/500/1k/2k/4k/8k/16k Hz, -15..+15 dB each
- *   + 1 low-shelf biquad at 100 Hz for bass boost (0..+12.5 dB)
+ *   at 31/62/125/250/500/1k/2k/4k/8k/16k Hz carrying the
+ *   effective gains from EqualizerManager (user curve + allEQ
+ *   bass shelf with its +15 dB ceiling + vocal preservation)
  *   -> stereo mid/side widening for the virtualizer (side gain
  *      1.0..1.9, mid/center untouched; stereo only)
- *   -> preset preamp + headroom (-0.25 * max positive boost,
- *      capped at -3 dB so manual bass is not compensated away)
- *      + loudness gain
- *   -> soft clipper (linear up to 0.7, tanh knee, asymptote 0.95)
+ *   -> preset preamp (allEQ's input gain) + loudness gain,
+ *      with NO extra headroom compensation, exactly like
+ *      allEQ's DPE path
+ *   -> lookahead brickwall limiter with allEQ's parameters
+ *      (threshold -1.5 dBFS, ratio 15:1, attack 1.5 ms,
+ *      release 35 ms), stereo-linked.
+ *
+ * The old chain stacked a separate +12.5 dB bass shelf on top
+ * of the bands, compensated only -0.25 * maxBoost, and caught
+ * the result with a tanh soft clipper: Bankai X's low end hit
+ * the clipper ~+11 dB over full scale, so it saturated
+ * constantly and tore vocals and bass. A limiter instead
+ * turns the whole signal down cleanly for the peak, which is
+ * why the same preset sounds clean in allEQ.
  *
  * Gain changes are ramped with a ~50 ms time constant per buffer so
  * dragging a slider does not zipper/click. When every band, bass and
@@ -65,7 +77,6 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
 
     // Target values from EqualizerManager (updated on version change).
     private val targetGainsDb = FloatArray(BAND_COUNT)
-    private var targetBassDb = 0f
     private var targetLoudnessDb = 0f
     private var targetPreAmpDb = 0f
     private var targetVirtualizer = 0f
@@ -73,7 +84,6 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
 
     // Smoothed (currently audible) values, ramped toward targets.
     private val currentGainsDb = FloatArray(BAND_COUNT)
-    private var currentBassDb = 0f
     private var currentLoudnessDb = 0f
     private var currentPreAmpDb = 0f
     private var currentVirtualizer = 0f
@@ -81,6 +91,15 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
     // One frame of samples, reused; mid/side widening needs both
     // stereo channels of a frame before either is written out.
     private val frameSamples = DoubleArray(MAX_CHANNELS)
+
+    // Lookahead limiter state: a short delay ring (attack time)
+    // so gain reduction is already in place when a peak exits,
+    // plus the smoothed stereo-linked limiter gain.
+    private val delayRing = DoubleArray(MAX_LOOKAHEAD_FRAMES * MAX_CHANNELS)
+    private var delayWrite = 0
+    private var lookaheadFrames = 66
+    private var limiterGain = 1.0
+    private val desiredRing = DoubleArray(MAX_LOOKAHEAD_FRAMES) { 1.0 }
 
     // Biquad coefficients, FILTER_COUNT * 5 doubles: b0,b1,b2,a1,a2
     // (a0 normalized to 1). Shared by all channels.
@@ -108,6 +127,8 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
             coefficientsDirty = true
         }
         channelCount = inputAudioFormat.channelCount
+        lookaheadFrames = (sampleRate * LIMITER_ATTACK_MS / 1000.0)
+            .roundToInt().coerceIn(1, MAX_LOOKAHEAD_FRAMES)
         val needed = channelCount * FILTER_COUNT * 4
         if (filterState.size != needed) {
             filterState = DoubleArray(needed)
@@ -131,37 +152,30 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
         refreshTargets()
         val settled = rampTowardTargets(frames)
 
-        if (settled && isFlat(targetGainsDb, targetBassDb, targetLoudnessDb) &&
+        if (settled && isFlat(targetGainsDb, targetLoudnessDb) &&
             abs(targetPreAmpDb) < SNAP_DB && targetVirtualizer < 0.001f
         ) {
             // Bit-exact passthrough: flat EQ must not touch the audio.
             // Clear state once so a later boost starts from silence.
             if (filterState.any { it != 0.0 }) filterState.fill(0.0)
+            clearLimiter()
             val out = replaceOutputBuffer(remaining)
             out.put(inputBuffer)
             out.flip()
             return
         }
 
-        val filtersActive = !isFlat(currentGainsDb, currentBassDb, 0f)
+        val filtersActive = !isFlat(currentGainsDb, 0f)
         if (filtersActive && coefficientsDirty) {
             computeCoefficients()
             coefficientsDirty = false
         }
 
-        // Preamp headroom from the smoothed boosts (so it ramps with
-        // them), plus the user's loudness gain on top. Loudness is
-        // deliberately not compensated away; the soft clipper below
-        // is its limiter. The compensation factor/cap are gentler
-        // than the old -0.35 * maxBoost: that ate a third of every
-        // manual bass increase as broadband turn-down, which made
-        // manual sliders feel weak next to presets. The soft
-        // clipper remains the
-        // anti-clipping limiter for the extra level.
-        var maxBoostDb = max(0f, currentBassDb)
-        for (g in currentGainsDb) if (g > maxBoostDb) maxBoostDb = g
-        val headroomDb = min(0.25f * maxBoostDb, 3f)
-        val totalGainDb = currentPreAmpDb - headroomDb + currentLoudnessDb
+        // allEQ gain staging: preamp is the input gain and there
+        // is no makeup/headroom compensation in its DPE path -
+        // the limiter below is the only ceiling. Loudness (a
+        // Hibiki extra) rides into the same limiter.
+        val totalGainDb = currentPreAmpDb + currentLoudnessDb
         val gain = 10.0.pow(totalGainDb / 20.0)
         // Virtualizer side gain: preset strengths (0.1..0.4) give a
         // gentle 1.06..1.30 widening; manual full strength reaches
@@ -169,6 +183,9 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
         // touched, so vocals stay put and only the stereo edges
         // move outward.
         val sideGain = 1.0 + 0.9 * currentVirtualizer.toDouble().pow(1.2)
+        // Limiter envelope coefficients for this sample rate.
+        val attackCoeff = exp(-3.0 / (sampleRate * LIMITER_ATTACK_MS / 1000.0))
+        val releaseCoeff = exp(-1.0 / (sampleRate * LIMITER_RELEASE_MS / 1000.0))
 
         inputBuffer.order(ByteOrder.LITTLE_ENDIAN)
         val output = replaceOutputBuffer(remaining)
@@ -182,10 +199,9 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
                     frameSamples[ch] = sample
                 }
                 applyWidening(sideGain)
+                applyLimiter(gain, attackCoeff, releaseCoeff)
                 for (ch in 0 until channelCount) {
-                    output.putFloat(
-                        softClip(frameSamples[ch] * gain).toFloat()
-                    )
+                    output.putFloat(frameSamples[ch].toFloat())
                 }
             }
         } else {
@@ -196,10 +212,10 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
                     frameSamples[ch] = sample
                 }
                 applyWidening(sideGain)
+                applyLimiter(gain, attackCoeff, releaseCoeff)
                 for (ch in 0 until channelCount) {
-                    val clipped = softClip(frameSamples[ch] * gain)
                     output.putShort(
-                        (clipped * 32768.0).roundToInt()
+                        (frameSamples[ch] * 32768.0).roundToInt()
                             .coerceIn(-32768, 32767).toShort()
                     )
                 }
@@ -214,12 +230,76 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
         // Seek / discontinuity: drop filter history to avoid a thump
         // from the previous position. Smoothed gains are kept.
         filterState.fill(0.0)
+        clearLimiter()
     }
 
     override fun onReset() {
         filterState.fill(0.0)
+        clearLimiter()
         coefficientsDirty = true
         seenVersion = -1L
+    }
+
+    private fun clearLimiter() {
+        delayRing.fill(0.0)
+        desiredRing.fill(1.0)
+        limiterGain = 1.0
+        delayWrite = 0
+    }
+
+    /**
+     * allEQ's brickwall limiter (DynamicsEngine.buildLimiter:
+     * threshold -1.5 dBFS, ratio 15:1, attack 1.5 ms, release
+     * 35 ms), stereo-linked with a 1.5 ms lookahead delay so
+     * the gain is already reduced when the peak comes out.
+     * Scales [frameSamples] by [gain], pushes the frame into
+     * the delay ring and writes the delayed, limited frame back
+     * into [frameSamples]. A final +/-0.98 ceiling catches any
+     * residual overshoot; it should essentially never engage.
+     */
+    private fun applyLimiter(
+        gain: Double,
+        attackCoeff: Double,
+        releaseCoeff: Double
+    ) {
+        var peak = 0.0
+        for (ch in 0 until channelCount) {
+            frameSamples[ch] *= gain
+            val a = abs(frameSamples[ch])
+            if (a > peak) peak = a
+        }
+        val ratioGain = if (peak <= LIMITER_THRESHOLD) 1.0 else {
+            (LIMITER_THRESHOLD +
+                (peak - LIMITER_THRESHOLD) / LIMITER_RATIO) / peak
+        }
+        val desired = if (peak > 0.0) {
+            minOf(ratioGain, CEILING / peak)
+        } else 1.0
+        desiredRing[delayWrite] = desired
+        var windowTarget = 1.0
+        for (k in 0..lookaheadFrames) {
+            val d = desiredRing[
+                (delayWrite - k).mod(MAX_LOOKAHEAD_FRAMES)
+            ]
+            if (d < windowTarget) windowTarget = d
+        }
+        val coeff = if (windowTarget < limiterGain) {
+            attackCoeff
+        } else releaseCoeff
+        limiterGain = windowTarget +
+            (limiterGain - windowTarget) * coeff
+
+        val base = delayWrite * MAX_CHANNELS
+        val readIndex =
+            (delayWrite - lookaheadFrames).mod(MAX_LOOKAHEAD_FRAMES)
+        val readBase = readIndex * MAX_CHANNELS
+        for (ch in 0 until channelCount) {
+            val delayed = delayRing[readBase + ch]
+            delayRing[base + ch] = frameSamples[ch]
+            frameSamples[ch] =
+                (delayed * limiterGain).coerceIn(-CEILING, CEILING)
+        }
+        delayWrite = (delayWrite + 1).mod(MAX_LOOKAHEAD_FRAMES)
     }
 
     /** Mid/side stereo widening in place on [frameSamples]. */
@@ -237,7 +317,6 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
         if (snapshot.version == seenVersion) return
         seenVersion = snapshot.version
         snapshot.gainsDb.copyInto(targetGainsDb)
-        targetBassDb = snapshot.bassDb
         targetLoudnessDb = snapshot.loudnessDb
         targetPreAmpDb = snapshot.preAmpDb
         targetVirtualizer = snapshot.virtualizerStrength
@@ -255,9 +334,6 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
             if (abs(delta) > maxDelta) maxDelta = abs(delta)
             currentGainsDb[i] += (delta * alpha).toFloat()
         }
-        val bassDelta = targetBassDb - currentBassDb
-        if (abs(bassDelta) > maxDelta) maxDelta = abs(bassDelta)
-        currentBassDb += (bassDelta * alpha).toFloat()
         val loudDelta = targetLoudnessDb - currentLoudnessDb
         if (abs(loudDelta) > maxDelta) maxDelta = abs(loudDelta)
         currentLoudnessDb += (loudDelta * alpha).toFloat()
@@ -273,7 +349,6 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
         if (maxDelta * alpha > 0.001) coefficientsDirty = true
         if (maxDelta < SNAP_DB && abs(virtDelta) < 0.001f) {
             targetGainsDb.copyInto(currentGainsDb)
-            currentBassDb = targetBassDb
             currentLoudnessDb = targetLoudnessDb
             currentPreAmpDb = targetPreAmpDb
             currentVirtualizer = targetVirtualizer
@@ -282,8 +357,8 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
         return false
     }
 
-    private fun isFlat(gainsDb: FloatArray, bassDb: Float, loudnessDb: Float): Boolean {
-        if (abs(bassDb) >= SNAP_DB || abs(loudnessDb) >= SNAP_DB) return false
+    private fun isFlat(gainsDb: FloatArray, loudnessDb: Float): Boolean {
+        if (abs(loudnessDb) >= SNAP_DB) return false
         for (g in gainsDb) if (abs(g) >= SNAP_DB) return false
         return true
     }
@@ -319,11 +394,6 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
                 gainDb = currentGainsDb[band].toDouble()
             )
         }
-        lowShelf(
-            index = BAND_COUNT,
-            freqHz = BASS_SHELF_HZ,
-            gainDb = currentBassDb.toDouble()
-        )
     }
 
     private fun peaking(index: Int, freqHz: Double, gainDb: Double) {
@@ -341,23 +411,6 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
         store(index, b0, b1, b2, a0, a1, a2)
     }
 
-    private fun lowShelf(index: Int, freqHz: Double, gainDb: Double) {
-        val f = freqHz.coerceIn(10.0, sampleRate * 0.45)
-        val a = 10.0.pow(gainDb / 40.0)
-        val w = 2.0 * PI * f / sampleRate
-        val cosW = cos(w)
-        // Shelf slope S = 1.
-        val alpha = sin(w) / 2.0 * sqrt(a + 1.0 / a)
-        val twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
-        val b0 = a * ((a + 1.0) - (a - 1.0) * cosW + twoSqrtAAlpha)
-        val b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cosW)
-        val b2 = a * ((a + 1.0) - (a - 1.0) * cosW - twoSqrtAAlpha)
-        val a0 = (a + 1.0) + (a - 1.0) * cosW + twoSqrtAAlpha
-        val a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cosW)
-        val a2 = (a + 1.0) + (a - 1.0) * cosW - twoSqrtAAlpha
-        store(index, b0, b1, b2, a0, a1, a2)
-    }
-
     private fun store(
         index: Int,
         b0: Double, b1: Double, b2: Double,
@@ -371,24 +424,20 @@ class DspEqAudioProcessor : BaseAudioProcessor() {
         coefficients[c + 4] = a2 / a0
     }
 
-    /**
-     * Linear up to 0.7, then a tanh knee approaching 0.95. Slope is
-     * continuous at the knee, so boosted peaks saturate gently
-     * instead of hard-clipping.
-     */
-    private fun softClip(x: Double): Double {
-        val ax = abs(x)
-        if (ax <= 0.7) return x
-        val shaped = 0.7 + 0.25 * tanh((ax - 0.7) / 0.25)
-        return if (x < 0.0) -shaped else shaped
-    }
-
     private companion object {
         const val BAND_COUNT = EqualizerManager.BAND_COUNT
-        const val FILTER_COUNT = BAND_COUNT + 1 // + bass shelf
+        const val FILTER_COUNT = BAND_COUNT
         const val MAX_CHANNELS = 8
         const val Q = 1.4142135623730951 // sqrt(2), ~1 octave
-        const val BASS_SHELF_HZ = 100.0
         const val SNAP_DB = 0.01f
+        // allEQ DynamicsEngine limiter parameters, same to same.
+        const val LIMITER_THRESHOLD_DB = -1.5
+        val LIMITER_THRESHOLD = 10.0.pow(LIMITER_THRESHOLD_DB / 20.0)
+        const val LIMITER_RATIO = 15.0
+        const val LIMITER_ATTACK_MS = 1.5
+        const val LIMITER_RELEASE_MS = 35.0
+        const val CEILING = 0.98
+        // 1.5 ms at 192 kHz is 288 frames; headroom included.
+        const val MAX_LOOKAHEAD_FRAMES = 512
     }
 }

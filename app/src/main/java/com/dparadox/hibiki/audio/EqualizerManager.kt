@@ -43,18 +43,24 @@ object EqualizerManager {
     const val MIN_LEVEL_MB = -1500
     const val MAX_LEVEL_MB = 1500
     const val MAX_GAIN_DB = 15f
-    // Manual-effect ceilings. The old caps (+8 dB bass shelf,
-    // +6 dB loudness, linear) felt weak by hand: a preset changes
-    // bands + effects + preamp all at once, while one manual slider
-    // only moved its own slice and the DSP headroom compensation
-    // ate part of it. publishSnapshot() now maps the 0f..1f slider
-    // values through curves anchored near the old linear values in
-    // the range presets actually use (bass <= 0.55, loudness
-    // <= 0.15), so preset values and their effect stay essentially
-    // as tuned, while the manual-only upper range keeps growing to
-    // these ceilings instead of flattening out.
-    const val MAX_BASS_DB = 12.5f
+    // Bass boost follows allEQ's DynamicsEngine.buildCurve()
+    // exactly (see publishSnapshot): a low shelf folded into the
+    // band curve, full depth up to 62 Hz fading out by 250 Hz,
+    // 8 dB at 100%, and capped so band + shelf never exceeds
+    // +15 dB. The old Hibiki shelf (+12.5 dB at 100 Hz stacked
+    // on top of the bands) pushed Bankai X's low end ~+16 dB
+    // into a tanh soft clipper, which tore vocals and bass.
+    const val BASS_SHELF_MAX_DB = 8f
+    const val BASS_SHELF_CEILING_DB = 15f
+    // Loudness is Hibiki's own extra gain (allEQ has none in its
+    // DPE path); it runs into the same limiter, so it stays clean.
     const val MAX_LOUDNESS_DB = 10f
+    // Manual preamp slider range, like allEQ's preamp fader.
+    // Presets carry their own preamp (usually negative headroom);
+    // the slider edits the same value, so dragging it away from
+    // a preset becomes an unsaved Custom edit like any effect.
+    const val PREAMP_MIN_DB = -12f
+    const val PREAMP_MAX_DB = 12f
 
     data class EqState(
         // DSP EQ is always available; kept for UI/API compatibility.
@@ -65,7 +71,7 @@ object EqualizerManager {
         val maxLevelMb: Int = MAX_LEVEL_MB,
         val bandFractions: List<Float> = List(BAND_COUNT) { 0f },
         val presetName: String = "Flat",
-        val bassStrength: Float = 0f,        // 0f..1f, curved to 0..+12.5 dB shelf
+        val bassStrength: Float = 0f,        // 0f..1f, allEQ shelf folded into bands
         val virtualizerStrength: Float = 0f, // 0f..1f, DSP stereo widening
         val loudnessGain: Float = 0f,        // 0f..1f, curved to 0..+10 dB DSP gain
         /**
@@ -106,8 +112,9 @@ object EqualizerManager {
      * [gainsDb] must never be mutated after publishing.
      */
     class DspSnapshot(
+        // Effective band gains: user curve + allEQ bass shelf +
+        // vocal preservation, already folded together.
         val gainsDb: FloatArray,
-        val bassDb: Float,
         val loudnessDb: Float,
         val preAmpDb: Float,
         val virtualizerStrength: Float,
@@ -118,13 +125,17 @@ object EqualizerManager {
      * Preloaded presets. Band values are fractions of +/-15 dB
      * (31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16k Hz). Gains stay
      * sane (<= ~0.65 = +9.8 dB) except Bankai X's deliberate extreme
-     * low end; the DSP preamp headroom + soft limiter handle peaks.
+     * low end; the allEQ limiter handles peaks.
      * Effects: bass/virtualizer/loudness are 0f..1f and are applied
      * automatically when the preset is selected.
      */
-    // Waifu X, Bankai X and Hoco HC2 Bass use the user's own allEQ
-    // preset values same-to-same (band gains in dB, bassBoost %,
-    // preAmp dB). Every preset is tuned moderate and musical for
+    // x5, Waifu X, cop, Bankai X, Hoco HC2 Bass and Hoco HC2
+    // Loud Safe are the user's own allEQ export
+    // (allEQ_Presets_Backup.alleq) same-to-same: band gains in
+    // dB (fractions below are dB / 15 at full precision, not
+    // rounded), bassBoost % and preAmp dB. allEQ presets have
+    // no virtualizer/loudness, so those stay 0 here - adding
+    // any would change the sound away from allEQ's. Every preset is tuned moderate and musical for
     // both earphones and Bluetooth speakers: no 100% bass boost,
     // no extreme sub-bass, negative preamp for headroom so the
     // sound stays clean instead of tearing.
@@ -146,28 +157,52 @@ object EqualizerManager {
             preAmpDb = -3f
         ),
         EqPreset(
+            name = "x5",
+            // dB: [5.15625, 4.3125, 2.4375, -1.96875, -2.625, 0, 2.0625, 3.84375, 2.8125, 3.375]
+            bands = listOf(0.34375f, 0.2875f, 0.1625f, -0.13125f, -0.175f, 0.000f, 0.1375f, 0.25625f, 0.1875f, 0.225f),
+            bass = 0.4f, virtualizer = 0f, loudness = 0f,
+            description = "Your allEQ tuning, same to same.",
+            preAmpDb = -1f
+        ),
+        EqPreset(
             name = "Waifu X",
             // dB: [4.125, 3.375, 2.625, 1.5, 0.75, 1.594, 3.094, 5.719, 7.5, 5.813]
-            bands = listOf(0.275f, 0.225f, 0.175f, 0.100f, 0.050f, 0.106f, 0.206f, 0.381f, 0.500f, 0.388f),
-            bass = 0.25f, virtualizer = 0.2f, loudness = 0.05f,
+            bands = listOf(0.275f, 0.225f, 0.175f, 0.100f, 0.050f, 0.10625f, 0.20625f, 0.38125f, 0.500f, 0.3875f),
+            bass = 0.25f, virtualizer = 0f, loudness = 0f,
             description = "For kawaii & Japanese cute songs - sweet vocals, soft bass, no harshness. Your allEQ tuning, same to same.",
+            preAmpDb = -2f
+        ),
+        EqPreset(
+            name = "cop",
+            // dB: [6.75, 5.4375, 3.9375, 1.96875, 0.75, -1.59375, -2.15625, 4.59375, 5.4375, 2.90625]
+            bands = listOf(0.450f, 0.3625f, 0.2625f, 0.13125f, 0.050f, -0.10625f, -0.14375f, 0.30625f, 0.3625f, 0.19375f),
+            bass = 0.51f, virtualizer = 0f, loudness = 0f,
+            description = "Your allEQ tuning, same to same.",
             preAmpDb = -2f
         ),
         EqPreset(
             name = "Bankai X",
             // dB: [8.344, 7.875, 5.25, 2.438, 0.75, -2.063, -3.469, 2.625, 3.563, 1.5]
-            bands = listOf(0.556f, 0.525f, 0.350f, 0.163f, 0.050f, -0.138f, -0.231f, 0.175f, 0.238f, 0.100f),
-            bass = 0.55f, virtualizer = 0.15f, loudness = 0.05f,
+            bands = listOf(0.55625f, 0.525f, 0.350f, 0.1625f, 0.050f, -0.1375f, -0.23125f, 0.175f, 0.2375f, 0.100f),
+            bass = 0.55f, virtualizer = 0f, loudness = 0f,
             description = "Strong clean bass - deep rumble without tearing the speaker. Your allEQ tuning, same to same.",
             preAmpDb = -3f
         ),
         EqPreset(
             name = "Hoco HC2 Bass",
             // dB: [3, 7, 6, 3, 1, -1, -2, 2, 3, 1]
-            bands = listOf(0.200f, 0.467f, 0.400f, 0.200f, 0.067f, -0.067f, -0.133f, 0.133f, 0.200f, 0.067f),
-            bass = 0.4f, virtualizer = 0.1f, loudness = 0.05f,
+            bands = listOf(0.200f, 0.4666667f, 0.400f, 0.200f, 0.0666667f, -0.0666667f, -0.1333333f, 0.1333333f, 0.200f, 0.0666667f),
+            bass = 0.4f, virtualizer = 0f, loudness = 0f,
             description = "Bass-boosted preset tuned for Hoco HC2 small drivers: strong 62-125Hz punch without wasting headroom on 31Hz, clear vocals and crisp highs",
             preAmpDb = -4f
+        ),
+        EqPreset(
+            name = "Hoco HC2 Loud Safe",
+            // dB: [0, 4, 4, 2, 0, -1, -2, 1, 2, 0]
+            bands = listOf(0.000f, 0.2666667f, 0.2666667f, 0.1333333f, 0.000f, -0.0666667f, -0.1333333f, 0.0666667f, 0.1333333f, 0.000f),
+            bass = 0.15f, virtualizer = 0f, loudness = 0f,
+            description = "For 90-100% volume on Hoco HC2: gentler 62-125Hz punch so the passive radiator still moves, no 31Hz boost, lower bass boost and more pre-amp headroom with limiter on to protect the small drivers",
+            preAmpDb = -6f
         ),
         EqPreset(
             name = "Bass",
@@ -320,7 +355,6 @@ object EqualizerManager {
     @Volatile
     private var snapshot = DspSnapshot(
         gainsDb = FloatArray(BAND_COUNT),
-        bassDb = 0f,
         loudnessDb = 0f,
         preAmpDb = 0f,
         virtualizerStrength = 0f,
@@ -390,10 +424,25 @@ object EqualizerManager {
                 (BUILT_IN_PRESETS + userPresets).firstOrNull { it.name == preset }?.preAmpDb ?: 0f
             )
         )
-        val fx = if (preset == CUSTOM) {
-            savedCustomEffects(sharedFx)
-        } else {
-            sharedFx
+        // A selected built-in/user preset carries its own effect
+        // values; the shared keys only mirror them. Taking the
+        // preset's values (not the possibly stale shared keys)
+        // means a preset definition update - e.g. Waifu/Bankai
+        // virtualizer+loudness going to allEQ's exact 0 - takes
+        // effect on the next launch without re-tapping the
+        // preset. Unsaved manual edits are never persisted, so
+        // nothing of the user's is lost by this.
+        val selectedPreset = (BUILT_IN_PRESETS + userPresets)
+            .firstOrNull { it.name == preset }
+        val fx = when {
+            preset == CUSTOM -> savedCustomEffects(sharedFx)
+            selectedPreset != null -> FxValues(
+                bass = selectedPreset.bass,
+                virtualizer = selectedPreset.virtualizer,
+                loudness = selectedPreset.loudness,
+                preAmpDb = selectedPreset.preAmpDb
+            )
+            else -> sharedFx
         }
         _state.value = EqState(
             attached = true,
@@ -402,7 +451,7 @@ object EqualizerManager {
             bassStrength = fx.bass.saneIn(0f, 1f),
             virtualizerStrength = fx.virtualizer.saneIn(0f, 1f),
             loudnessGain = fx.loudness.saneIn(0f, 1f),
-            preAmpDb = fx.preAmpDb.saneIn(-12f, 6f),
+            preAmpDb = fx.preAmpDb.saneIn(PREAMP_MIN_DB, PREAMP_MAX_DB),
             presetDescription = descriptionFor(preset, userPresets),
             userPresets = userPresets
         )
@@ -612,7 +661,7 @@ object EqualizerManager {
                     description = obj.optString("description")
                         .ifBlank { "Your saved preset." },
                     preAmpDb = obj.optDouble("preAmpDb", 0.0)
-                        .toFloat().saneIn(-12f, 6f),
+                        .toFloat().saneIn(PREAMP_MIN_DB, PREAMP_MAX_DB),
                     builtIn = false
                 )
             }
@@ -741,7 +790,7 @@ object EqualizerManager {
             ).toFloat().saneIn(0f, 1f)
             val preAmp = root.optDouble(
                 "preAmpDb", _state.value.preAmpDb.toDouble()
-            ).toFloat().saneIn(-12f, 6f)
+            ).toFloat().saneIn(PREAMP_MIN_DB, PREAMP_MAX_DB)
             prefs?.setEffectValue(HibikiPrefs.KEY_PREAMP, preAmp)
             prefs?.setEffectValue(HibikiPrefs.KEY_BASS, bass)
             prefs?.setEffectValue(HibikiPrefs.KEY_VIRTUALIZER, virt)
@@ -834,12 +883,14 @@ object EqualizerManager {
                 bands = fractions,
                 bass = (obj.optDouble("bassBoostPercent", 0.0) / 100.0)
                     .toFloat().saneIn(0f, 1f),
-                virtualizer = 0.15f,
-                loudness = 0.05f,
+                // allEQ presets carry no virtualizer/loudness;
+                // inventing values here would change the sound.
+                virtualizer = 0f,
+                loudness = 0f,
                 description = obj.optString("description").trim()
                     .ifBlank { "Imported from allEQ." },
                 preAmpDb = obj.optDouble("preAmpDb", 0.0)
-                    .toFloat().saneIn(-12f, 6f),
+                    .toFloat().saneIn(PREAMP_MIN_DB, PREAMP_MAX_DB),
                 builtIn = false
             )
         }
@@ -930,6 +981,22 @@ object EqualizerManager {
     fun setLoudnessGain(value: Float) {
         applyManualEdit(
             _state.value.copy(loudnessGain = value.saneIn(0f, 1f))
+        )
+    }
+
+    /**
+     * Manual preamp edit (-12..+12 dB), the same input gain the
+     * presets carry. Goes through [applyManualEdit], so it is
+     * audible at once, switches to unsaved Custom, and is only
+     * persisted on Save (saveUnsavedCustom / saveUserPreset
+     * already store preAmpDb); Discard restores the preset's
+     * preamp and Reset Custom zeroes it.
+     */
+    fun setPreAmpDb(db: Float) {
+        applyManualEdit(
+            _state.value.copy(
+                preAmpDb = db.saneIn(PREAMP_MIN_DB, PREAMP_MAX_DB)
+            )
         )
     }
 
@@ -1076,23 +1143,55 @@ object EqualizerManager {
 
     private fun publishSnapshot() {
         val s = _state.value
-        val gains = FloatArray(BAND_COUNT) { i ->
+        val userGains = FloatArray(BAND_COUNT) { i ->
             (s.bandFractions.getOrElse(i) { 0f }).saneIn(-1f, 1f) * MAX_GAIN_DB
         }
-        // Anchored response curves (see MAX_BASS_DB): in the
-        // preset range these match the old linear mapping closely
-        // (bass 0.35 -> +2.9 dB vs +2.8 before; loudness 0.10 ->
-        // +0.45 dB vs +0.6 before), while manual values beyond the
-        // preset range grow much stronger (bass 0.75 -> +8.4 dB,
-        // 1.0 -> +12.5 dB; loudness 0.5 -> +3.9 dB, 1.0 -> +10 dB)
-        // so every part of a manual drag is clearly audible.
-        val bass = s.bassStrength.saneIn(0f, 1f)
+        val bassPercent = s.bassStrength.saneIn(0f, 1f)
         val loudness = s.loudnessGain.saneIn(0f, 1f)
+
+        // Effective curve copied from allEQ's
+        // DynamicsEngine.buildCurve() (GPL-3.0, credited in the
+        // README): bass boost is a low shelf folded into the
+        // bands (full depth to 62 Hz, 0.6 at 125 Hz, 0.2 at
+        // 250 Hz, 8 dB at 100%) that only fills headroom up to
+        // the +15 dB ceiling, so band +15 with bass 100% stays
+        // +15 instead of stacking into the limiter. When the
+        // low end is pushed, a vocal-preservation boost (25% of
+        // the bass push, max +2 dB) lifts 800 Hz - 3 kHz so
+        // vocals stay clear instead of being buried and torn.
+        val totalBassActive = maxOf(
+            userGains.take(3).maxOrNull() ?: 0f,
+            bassPercent * 6f
+        )
+        val vocalPreservation = if (totalBassActive > 1.5f) {
+            (totalBassActive * 0.25f).coerceAtMost(2.0f)
+        } else {
+            0f
+        }
+        val gains = FloatArray(BAND_COUNT) { i ->
+            val freqHz = CENTER_FREQS_HZ[i]
+            val shelfDepth = when {
+                freqHz <= 62 -> 1f
+                freqHz <= 125 -> 0.6f
+                freqHz <= 250 -> 0.2f
+                else -> 0f
+            }
+            val shelf = bassPercent * BASS_SHELF_MAX_DB * shelfDepth
+            val extraBass = shelf.coerceAtMost(
+                (BASS_SHELF_CEILING_DB - userGains[i]).coerceAtLeast(0f)
+            )
+            val speechBoost =
+                if (freqHz in 800..3000) vocalPreservation else 0f
+            (userGains[i] + extraBass + speechBoost)
+                .coerceIn(-20f, 20f)
+        }
         snapshot = DspSnapshot(
             gainsDb = gains,
-            bassDb = MAX_BASS_DB * bass.pow(1.4f),
+            // Anchored curve: preset range (<= 0.15) stays gentle,
+            // manual upper range grows to +10 dB. The limiter in
+            // DspEqAudioProcessor is its ceiling, like allEQ's.
             loudnessDb = MAX_LOUDNESS_DB * loudness.pow(1.35f),
-            preAmpDb = s.preAmpDb.saneIn(-12f, 6f),
+            preAmpDb = s.preAmpDb.saneIn(PREAMP_MIN_DB, PREAMP_MAX_DB),
             virtualizerStrength = s.virtualizerStrength.saneIn(0f, 1f),
             version = versionCounter.incrementAndGet()
         )

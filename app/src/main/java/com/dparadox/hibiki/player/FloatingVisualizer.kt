@@ -292,7 +292,8 @@ private class FloatingWaveView(context: Context) : View(context) {
             waifuVisualizerColorArgb(choice, light)?.toInt()
         } else null
         val baseColor = when {
-            waifuColor != null -> waifuColor
+            WaifuThemeStore.state.value.enabled ->
+                waifuColor ?: settings.staticColorArgb.toInt()
             settings.colorMode == VisualizerColorMode.RGB -> {
                 val hue = ((System.currentTimeMillis() / 25L) % 360L).toFloat()
                 AndroidColor.HSVToColor(floatArrayOf(hue, 0.72f, 1f))

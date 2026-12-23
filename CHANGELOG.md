@@ -1,6 +1,10 @@
 # Changelog
 
 ## 0.5.20
+- EQ verified against allEQ and the author's allEQ preset export, mismatches fixed: x5, Waifu X, cop, Bankai X, Hoco HC2 Bass and Hoco HC2 Loud Safe now carry the exact exported band gains (full precision), bass boost % and preamp, with virtualizer/loudness at 0 like allEQ (they previously added a little of both, and x5/cop/Loud Safe were missing). Imported .alleq presets no longer get invented virtualizer/loudness either. Manual preamp range widened to allEQ's -12 to +12 dB (0.5 dB steps)
+- Manual Preamp slider in the equalizer Effects section (-12 to +12 dB in 0.5 dB steps, value shown), like allEQ's preamp fader. Presets already carried their own preamp (e.g. Bankai X -3 dB); now it can also be adjusted by hand. Moving it becomes an unsaved Custom edit with the usual Save/Discard flow, and it persists with saved Custom/user presets and export/import
+- Equalizer now uses allEQ's chain same to same (credited in README): bass shelf folded into the band curve with allEQ's +15 dB ceiling, vocal-preservation boost, preamp-only gain staging, and allEQ's brickwall limiter (threshold -1.5 dBFS, ratio 15:1, attack 1.5 ms, release 35 ms) with lookahead, running in the PCM pipeline. Fixes torn/cracked vocals and bass on Bankai X: the old separate bass shelf stacked ~+16 dB of low end into a tanh soft clipper that saturated constantly
+- Auto-refresh fully off: library list persists on disk, cold start shows the cached list instantly; rescan only by manual refresh button or full pull-to-refresh (150dp threshold)
 - Final pre-build audit: QS tile contentDescription guarded for API 26-28
 - SD card ejected no longer prunes SD playlist/favorite/recent entries; mounted-but-empty SD still prunes stale entries
 - Player error skip only resumes playback if it was playing (paused restore stays paused)
