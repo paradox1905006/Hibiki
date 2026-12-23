@@ -55,7 +55,9 @@ import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.pullToRefresh
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -367,10 +369,18 @@ fun HomeScreen(
         }
     // Pull down on the library (or tap the refresh button above)
     // to rescan: deleted folders/files disappear, new songs appear.
-    PullToRefreshBox(
-        isRefreshing = isRefreshing,
-        onRefresh = onRefresh,
+    // Threshold is a FULL pull (150dp, like Google apps): a short
+    // or half pull only shows the indicator partway and releasing
+    // it does NOT refresh. Auto-refresh is fully off elsewhere.
+    val pullState = rememberPullToRefreshState()
+    Box(
         modifier = Modifier.weight(1f).fillMaxWidth()
+            .pullToRefresh(
+                state = pullState,
+                isRefreshing = isRefreshing,
+                onRefresh = onRefresh,
+                threshold = 150.dp
+            )
     ) {
     LazyColumn(
         state = listState,
@@ -669,6 +679,11 @@ fun HomeScreen(
             )
         }
     }
+    PullToRefreshDefaults.Indicator(
+        state = pullState,
+        isRefreshing = isRefreshing,
+        modifier = Modifier.align(Alignment.TopCenter)
+    )
     }
     }
     }
@@ -1085,10 +1100,15 @@ private fun PlaylistDetail(
         )
     }
 
-    PullToRefreshBox(
-        isRefreshing = isRefreshing,
-        onRefresh = onRefresh,
+    val playlistPullState = rememberPullToRefreshState()
+    Box(
         modifier = modifier.fillMaxSize()
+            .pullToRefresh(
+                state = playlistPullState,
+                isRefreshing = isRefreshing,
+                onRefresh = onRefresh,
+                threshold = 150.dp
+            )
     ) {
     LazyColumn(
         state = listState,
@@ -1217,6 +1237,11 @@ private fun PlaylistDetail(
             }
         }
     }
+    PullToRefreshDefaults.Indicator(
+        state = playlistPullState,
+        isRefreshing = isRefreshing,
+        modifier = Modifier.align(Alignment.TopCenter)
+    )
     }
 }
 

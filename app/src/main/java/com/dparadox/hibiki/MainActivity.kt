@@ -132,6 +132,21 @@ private object LibraryCache {
     var songs: List<Song> = emptyList()
     var settings: com.dparadox.hibiki.data.LibrarySettings? = null
     var loadedAtMs: Long = 0L
+
+    /**
+     * Load the disk-persisted library before first composition so
+     * a cold start (process killed in background, 5-10 min away,
+     * task swipe) shows the cached list instantly and NEVER
+     * auto-rescans. Only a never-scanned install (no cache file)
+     * scans once to build the cache.
+     */
+    fun loadFromDisk(context: android.content.Context) {
+        if (loadedAtMs != 0L) return
+        val cached = HibikiPrefs(context).loadLibraryCache() ?: return
+        songs = cached.songs
+        settings = cached.settings
+        loadedAtMs = cached.loadedAtMs
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -145,6 +160,7 @@ class MainActivity : ComponentActivity() {
         CompanionStore.init(this)
         WaifuThemeStore.init(this)
         PlaylistStore.init(this)
+        LibraryCache.loadFromDisk(this)
         FloatingVisualizer.init(this)
         setContent {
             val theme by ThemeSettingsStore.settings.collectAsState()
@@ -356,6 +372,13 @@ private fun HibikiApp(companion: CompanionCharacter) {
                 LibraryCache.songs = fresh
                 LibraryCache.settings = settingsSnapshot
                 LibraryCache.loadedAtMs = lastLibraryScanAtMs
+                // Persist for cold start: no auto-rescan ever again
+                // until the user manually refreshes.
+                withContext(Dispatchers.IO) {
+                    prefs.saveLibraryCache(
+                        fresh, settingsSnapshot, lastLibraryScanAtMs
+                    )
+                }
                 // Playlist stale entries: probe existence on IO in
                 // every mode (not only ALL / not playing, which
                 // left deleted entries forever). Favorites/recents
@@ -448,33 +471,25 @@ private fun HibikiApp(companion: CompanionCharacter) {
         hasAudioPermission = result[audioPermission] == true ||
             ContextCompat.checkSelfPermission(context, audioPermission) ==
             PackageManager.PERMISSION_GRANTED
-        if (hasAudioPermission) reloadLibrary()
+        // First grant with no cache ever: one scan to build it.
+        // Re-grant with a cache present must not auto-refresh.
+        if (hasAudioPermission && LibraryCache.loadedAtMs == 0L) {
+            reloadLibrary()
+        }
     }
 
     LaunchedEffect(termsAccepted) {
         controller.connect()
         if (!termsAccepted) return@LaunchedEffect
         if (hasAudioPermission) {
-            // Cold start only: if a previous activity in this
-            // process already loaded the library for the same
-            // source settings, reuse it - no rescan on re-enter.
-            val cached = LibraryCache.settings
-            val sameEffectiveSource = cached != null &&
-                cached.mode == librarySettings.mode &&
-                // ALL also scans chosen folders, so a folder-list
-                // change is effective there too (not only FOLDERS).
-                ((librarySettings.mode !=
-                    com.dparadox.hibiki.data.LibraryMode.FOLDERS &&
-                    librarySettings.mode !=
-                    com.dparadox.hibiki.data.LibraryMode.ALL) ||
-                    cached.folderUris == librarySettings.folderUris)
-            if (LibraryCache.loadedAtMs == 0L || !sameEffectiveSource) {
+            // Auto-refresh FULLY OFF: any cached library (memory
+            // or disk) is shown as-is on cold start / re-enter,
+            // even after process death. Scan only when no cache
+            // has ever been built (first install / cleared data).
+            // Manual pull/button refresh and a Settings source
+            // change the user makes are the only rescans.
+            if (LibraryCache.loadedAtMs == 0L) {
                 reloadLibrary()
-            } else {
-                // Folder-list edits in Internal/SD-only mode do not
-                // change the scanned list; sync the cache so a
-                // later re-enter does not rescan over them.
-                LibraryCache.settings = librarySettings
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(

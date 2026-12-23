@@ -457,8 +457,99 @@ data class PersistedQueue(
 }
 
 /** Small SharedPreferences store: favorites, recents, EQ preset. */
+data class PersistedLibrary(
+    val songs: List<Song>,
+    val settings: LibrarySettings,
+    val loadedAtMs: Long
+)
+
 class HibikiPrefs(context: Context) {
+    private val appContext = context.applicationContext
     private val prefs = context.getSharedPreferences("hibiki_prefs", Context.MODE_PRIVATE)
+
+    /**
+     * Persisted library list (disk cache). Auto-refresh is fully
+     * OFF: cold start / process death shows this list instantly
+     * with no rescan. Only manual pull/button refresh (or a
+     * library-source change the user makes in Settings) rescans
+     * and rewrites this file. Written atomically via tmp+rename.
+     */
+    fun saveLibraryCache(
+        songs: List<Song>, settings: LibrarySettings, loadedAtMs: Long
+    ) {
+        try {
+            val array = JSONArray()
+            for (song in songs) {
+                val o = JSONObject()
+                o.put("id", song.id); o.put("title", song.title)
+                o.put("artist", song.artist); o.put("album", song.album)
+                o.put("albumId", song.albumId); o.put("dur", song.durationMs)
+                o.put("uri", song.uri.toString()); o.put("source", song.source)
+                o.put("storage", song.storage); o.put("folderName", song.folderName)
+                o.put("folderPath", song.folderPath); o.put("fpk", song.filePathKey)
+                array.put(o)
+            }
+            val root = JSONObject()
+            root.put("v", 1); root.put("loadedAt", loadedAtMs)
+            root.put("mode", settings.mode.name)
+            root.put("folders", JSONArray(settings.folderUris))
+            root.put("songs", array)
+            val dir = appContext.filesDir
+            val tmp = File(dir, "library_cache.json.tmp")
+            tmp.writeText(root.toString())
+            val dest = File(dir, "library_cache.json")
+            if (!tmp.renameTo(dest)) {
+                dest.writeText(root.toString()); tmp.delete()
+            }
+        } catch (e: Exception) {
+            // Cache write failure must never break a refresh; the
+            // in-memory list is already shown.
+        }
+    }
+
+    /** Disk-cached library, or null if never scanned / unreadable. */
+    fun loadLibraryCache(): PersistedLibrary? {
+        return try {
+            val file = File(appContext.filesDir, "library_cache.json")
+            if (!file.exists()) return null
+            val root = JSONObject(file.readText())
+            val loadedAt = root.optLong("loadedAt", 0L)
+            if (loadedAt <= 0L) return null
+            val mode = runCatching {
+                LibraryMode.valueOf(root.optString("mode", LibraryMode.ALL.name))
+            }.getOrDefault(LibraryMode.ALL)
+            val foldersJson = root.optJSONArray("folders")
+            val folders = if (foldersJson == null) emptyList() else
+                (0 until foldersJson.length()).mapNotNull {
+                    foldersJson.optString(it).takeIf { f -> f.isNotBlank() }
+                }
+            val array = root.optJSONArray("songs") ?: return null
+            val songs = (0 until array.length()).mapNotNull { i ->
+                val o = array.optJSONObject(i) ?: return@mapNotNull null
+                val uri = o.optString("uri")
+                if (uri.isBlank()) return@mapNotNull null
+                Song(
+                    id = o.optLong("id", 0L),
+                    title = o.optString("title").ifBlank { "Unknown title" },
+                    artist = o.optString("artist").ifBlank { "Unknown artist" },
+                    album = o.optString("album"),
+                    albumId = o.optLong("albumId", 0L),
+                    durationMs = o.optLong("dur", 0L).coerceAtLeast(0L),
+                    uri = Uri.parse(uri),
+                    source = o.optString("source").ifBlank { Song.SOURCE_INTERNAL },
+                    storage = o.optString("storage").ifBlank { Song.SOURCE_INTERNAL },
+                    folderName = o.optString("folderName"),
+                    folderPath = o.optString("folderPath"),
+                    filePathKey = o.optString("fpk")
+                )
+            }
+            // Empty list is a valid cache (all songs deleted, then
+            // manual refresh): still no auto-rescan on cold start.
+            PersistedLibrary(songs, LibrarySettings(mode, folders), loadedAt)
+        } catch (e: Exception) {
+            null
+        }
+    }
 
     fun favorites(): Set<Long> =
         prefs.getStringSet(KEY_FAVORITES, emptySet())
