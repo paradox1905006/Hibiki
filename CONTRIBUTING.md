@@ -2,8 +2,9 @@
 
 Thanks for your interest in Hibiki.
 
-- Hibiki is a fully offline app: please do not add network features,
-  accounts, analytics or tracking.
+- Hibiki's device library needs no account and plays without internet,
+  and the optional Online section is the one network feature.
+  Please do not add accounts, analytics or tracking beyond it.
 - Keep the app UI in English and free of emojis.
 - Release builds must keep R8 enabled and V1 + V2 + V3 signing.
 - Never commit a keystore, `keystore.properties` or any password.

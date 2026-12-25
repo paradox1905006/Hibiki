@@ -3,6 +3,7 @@ package com.dparadox.hibiki.player
 import android.content.Context
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import com.dparadox.hibiki.data.HibikiPrefs
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class QueueItem(
     val songId: Long?,
@@ -55,7 +57,11 @@ data class PlayerUiState(
     /** Epoch ms when the sleep timer pauses playback, null = off. */
     val sleepTimerEndsAtMs: Long? = null,
     /** Sleep timer mode: pause when the current song ends. */
-    val sleepAtEndOfSong: Boolean = false
+    val sleepAtEndOfSong: Boolean = false,
+    val speed: Float = 1f,
+    val pitchSemitones: Int = 0,
+    val reverse: Boolean = false,
+    val reversePreparing: Boolean = false
 )
 
 /**
@@ -93,14 +99,34 @@ class PlayerController(private val context: Context) {
         PlayerUiState(
             sleepTimerEndsAtMs = prefs.sleepEndsAtMs()
                 .takeIf { it > System.currentTimeMillis() },
-            sleepAtEndOfSong = prefs.sleepAtEndOfSong()
+            sleepAtEndOfSong = prefs.sleepAtEndOfSong(),
+            speed = speedPrefs().getFloat("playback_speed", 1f),
+            pitchSemitones = speedPrefs().getInt("pitch_semitones", 0)
         )
     )
+    private fun speedPrefs() = context.getSharedPreferences(
+        "hibiki_prefs", Context.MODE_PRIVATE
+    )
+    private var reverseOriginal: MediaItem? = null
+    private var reverseIndex: Int = -1
+    private var reverseJob: Job? = null
     val state: StateFlow<PlayerUiState> = _state
 
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) = refresh()
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            // Auto-advance out of reversed song: restore its slot.
+            if (_state.value.reverse && reverseOriginal != null &&
+                mediaItem?.mediaId != reverseOriginal?.mediaId) {
+                val c = controller
+                val orig = reverseOriginal
+                if (c != null && orig != null &&
+                    reverseIndex in 0 until c.mediaItemCount) {
+                    try { c.replaceMediaItem(reverseIndex, orig) } catch (e: Exception) { }
+                }
+                reverseOriginal = null; reverseIndex = -1
+                _state.value = _state.value.copy(reverse = false)
+            }
             // Sleep timer transitions are handled in PlaybackService;
             // here we only record recents and re-sync state from prefs.
             val id = mediaItem?.mediaId?.toLongOrNull()
@@ -179,6 +205,7 @@ class PlayerController(private val context: Context) {
                     // resume the same song instead of doing nothing.
                     restorePersistedQueue(built)
                 }
+                applyPlaybackParameters(built)
                 refresh()
                 startTicker()
             } catch (e: Exception) {
@@ -251,7 +278,19 @@ class PlayerController(private val context: Context) {
     ) {
         val c = controller
         if (c != null && c.isConnected) {
-            action(c)
+            // 0.5.41: a MediaController call throws
+            // IllegalStateException when the session drops between
+            // the isConnected check and the call (service restart,
+            // process recreation) — that used to escape the play
+            // path uncaught and kill the app on the next tap.
+            // Queue the action and reconnect instead.
+            try {
+                action(c)
+            } catch (e: Exception) {
+                pendingActions.add(PendingAction(kind, action))
+                ensureConnected()
+                return
+            }
             refresh()
         } else {
             pendingActions.add(PendingAction(kind, action))
@@ -259,9 +298,18 @@ class PlayerController(private val context: Context) {
         }
     }
 
-    fun playQueue(songs: List<Song>, startIndex: Int) {
-        if (songs.isEmpty()) return
+    /** The current song id right now, for the playOnlineTrack stay-guard. */
+    fun currentSongIdNow(): Long? = try {
+        controller?.currentMediaItem?.mediaId?.toLongOrNull()
+            ?: _state.value.currentSongId
+    } catch (e: Exception) {
+        // Disconnected mid-read: fall back to the last known id.
+        _state.value.currentSongId
+    }
+
+    fun playQueue(songs: List<Song>, startIndex: Int) {        if (songs.isEmpty()) return
         runOrQueue(PendingKind.PLAY_QUEUE) { c ->
+            clearReverseForQueueChange(c)
             val items = songs.map { mediaItemFor(it) }
             c.setMediaItems(
                 items, startIndex.coerceIn(0, items.lastIndex), 0L
@@ -294,11 +342,12 @@ class PlayerController(private val context: Context) {
     }
 
     fun next() {
-        runOrQueue { it.seekToNextMediaItem() }
+        runOrQueue { c -> clearReverseForQueueChange(c); c.seekToNextMediaItem() }
     }
 
     fun previous() {
         runOrQueue { c ->
+            clearReverseForQueueChange(c)
             // Restart the song if we are well into it, like most players.
             if (c.currentPosition > 3000) {
                 c.seekTo(0)
@@ -309,7 +358,12 @@ class PlayerController(private val context: Context) {
     }
 
     fun seekTo(positionMs: Long) {
-        runOrQueue { it.seekTo(positionMs) }
+        runOrQueue { c ->
+            val dur = c.duration.takeIf { it > 0 } ?: 0L
+            val target = if (_state.value.reverse && dur > 0)
+                (dur - positionMs).coerceIn(0L, dur) else positionMs
+            c.seekTo(target)
+        }
     }
 
     /** Fast-forward / rewind by a relative amount (e.g. +/-10s). */
@@ -318,8 +372,9 @@ class PlayerController(private val context: Context) {
         // then, so a queued seek-by does not jump to a stale spot.
         runOrQueue { c ->
             val duration = c.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
+            val delta = if (_state.value.reverse) -deltaMs else deltaMs
             c.seekTo(
-                (c.currentPosition + deltaMs).coerceIn(0L, duration)
+                (c.currentPosition + delta).coerceIn(0L, duration)
             )
         }
     }
@@ -342,7 +397,12 @@ class PlayerController(private val context: Context) {
                 // metadata then honestly reports no artwork, so the
                 // lock screen / notification / widgets fall back to
                 // the companion face instead of a bogus albumart/0.
-                .setArtworkUri(song.albumArtUri)
+                // Online songs carry their YTM thumbnail on
+                // Song.thumbnailUrl instead (albumId is 0 for
+                // them): pass that through as the artwork URI, so
+                // the lock screen / notification get the song's
+                // real art in SHOW mode instead of the face.
+                .setArtworkUri(song.remoteArtworkUri)
                 .build()
         )
         .build()
@@ -378,8 +438,25 @@ class PlayerController(private val context: Context) {
         }
     }
 
+    /**
+     * Swap one queue entry for another song with the same id
+     * (same metadata, new URI). Used to re-resolve an expired
+     * Online stream URL: replacing the current item restarts it
+     * from 0, so callers only replace the NEXT item (or the
+     * current one before it starts playing). Out-of-range
+     * indexes are ignored, never crash.
+     */
+    fun replaceQueueItem(index: Int, song: Song) {
+        runOrQueue { c ->
+            if (index in 0 until c.mediaItemCount) {
+                c.replaceMediaItem(index, mediaItemFor(song))
+            }
+        }
+    }
+
     fun jumpToQueueIndex(index: Int) {
         runOrQueue { c ->
+            clearReverseForQueueChange(c)
             if (index in 0 until c.mediaItemCount) {
                 c.seekTo(index, 0L)
                 c.play()
@@ -454,6 +531,109 @@ class PlayerController(private val context: Context) {
         )
     }
 
+
+    private fun applyPlaybackParameters(c: MediaController) {
+        val speed = _state.value.speed.coerceIn(0.25f, 4f)
+        val pitch = Math.pow(2.0, _state.value.pitchSemitones / 12.0).toFloat()
+        try { c.playbackParameters = PlaybackParameters(speed, pitch) }
+        catch (e: Exception) { }
+    }
+    fun setSpeed(speed: Float) {
+        val v = speed.coerceIn(0.25f, 4f)
+        speedPrefs().edit().putFloat("playback_speed", v).apply()
+        _state.value = _state.value.copy(speed = v)
+        controller?.let { applyPlaybackParameters(it) }
+    }
+    fun setPitchSemitones(semitones: Int) {
+        val v = semitones.coerceIn(-12, 12)
+        speedPrefs().edit().putInt("pitch_semitones", v).apply()
+        _state.value = _state.value.copy(pitchSemitones = v)
+        controller?.let { applyPlaybackParameters(it) }
+    }
+    /** Reverse current song only; restoring returns to mirrored position. */
+    fun toggleReverse() {
+        val c = controller ?: return
+        if (_state.value.reversePreparing) return
+        if (_state.value.reverse) { restoreReverse(c); return }
+        val index = c.currentMediaItemIndex
+        val item = c.currentMediaItem ?: return
+        val uri = item.localConfiguration?.uri ?: return
+        val wasPlaying = c.isPlaying
+        val position = c.currentPosition
+        val duration = c.duration.takeIf { it > 0 } ?: 0L
+        if (duration > 12 * 60_000L) {
+            android.widget.Toast.makeText(context,
+                "Reverse is limited to songs under 12 minutes",
+                android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        _state.value = _state.value.copy(reversePreparing = true)
+        reverseJob = scope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    ReverseAudio.makeReversedWav(
+                        context.applicationContext, uri,
+                        item.mediaId.filter { it.isDigit() }.ifBlank { "song" }
+                    )
+                }
+                val ctrl = controller ?: return@launch
+                // Song changed while preparing: do not hijack it.
+                if (ctrl.currentMediaItemIndex != index ||
+                    ctrl.currentMediaItem?.mediaId != item.mediaId) return@launch
+                reverseOriginal = item
+                reverseIndex = index
+                val extras = android.os.Bundle().apply {
+                    putString("hibiki_original_uri", uri.toString())
+                }
+                val reversed = item.buildUpon()
+                    .setUri(android.net.Uri.fromFile(file))
+                    .setMediaMetadata(
+                        item.mediaMetadata.buildUpon().setExtras(extras).build()
+                    ).build()
+                ctrl.replaceMediaItem(index, reversed)
+                ctrl.prepare()
+                if (duration > 0) ctrl.seekTo(index, (duration - position).coerceAtLeast(0L))
+                if (wasPlaying) ctrl.play() else ctrl.pause()
+                applyPlaybackParameters(ctrl)
+                _state.value = _state.value.copy(reverse = true)
+                refresh()
+            } catch (e: Exception) {
+                android.widget.Toast.makeText(
+                    context, "Reverse failed for this song",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+            } finally {
+                _state.value = _state.value.copy(reversePreparing = false)
+            }
+        }
+    }
+    private fun restoreReverse(c: MediaController) {
+        val original = reverseOriginal ?: run {
+            _state.value = _state.value.copy(reverse = false); return
+        }
+        val index = reverseIndex
+        if (index in 0 until c.mediaItemCount &&
+            c.getMediaItemAt(index).mediaId == original.mediaId) {
+            val duration = c.duration.takeIf { it > 0 } ?: 0L
+            val position = c.currentPosition
+            val wasPlaying = c.isPlaying
+            c.replaceMediaItem(index, original)
+            c.prepare()
+            if (duration > 0) c.seekTo(index, (duration - position).coerceAtLeast(0L))
+            if (wasPlaying) c.play() else c.pause()
+            applyPlaybackParameters(c)
+        }
+        reverseOriginal = null; reverseIndex = -1
+        _state.value = _state.value.copy(reverse = false)
+        refresh()
+    }
+    /** Queue-changing commands first restore the original item. */
+    private fun clearReverseForQueueChange(c: MediaController) {
+        if (_state.value.reverse) restoreReverse(c)
+        reverseJob?.cancel()
+        _state.value = _state.value.copy(reversePreparing = false)
+    }
+
     fun toggleShuffle() {
         runOrQueue { c ->
             c.shuffleModeEnabled = !c.shuffleModeEnabled
@@ -480,55 +660,45 @@ class PlayerController(private val context: Context) {
         }
     }
 
+    private fun mappedPosition(c: MediaController): Long {
+        val raw = c.currentPosition.coerceAtLeast(0L)
+        val dur = c.duration.takeIf { it > 0 } ?: return raw
+        return if (_state.value.reverse) (dur - raw).coerceIn(0L, dur) else raw
+    }
     private fun refreshPosition() {
         val c = controller ?: return
-        _state.value = _state.value.copy(
-            connected = c.isConnected,
-            positionMs = c.currentPosition.coerceAtLeast(0L),
-            durationMs = c.duration.takeIf { it > 0 } ?: _state.value.durationMs,
-            isPlaying = c.isPlaying,
-            // The service may have fired / disarmed the sleep timer
-            // in prefs; the ticker keeps UI state in sync with it.
-            sleepTimerEndsAtMs = prefs.sleepEndsAtMs()
-                .takeIf { it > System.currentTimeMillis() },
-            sleepAtEndOfSong = prefs.sleepAtEndOfSong()
-        )
+        // 0.5.41: MediaController getters throw
+        // IllegalStateException when the session drops mid-read;
+        // the 250 ms ticker must never take the app down with it.
+        try {
+            _state.value = _state.value.copy(
+                connected = c.isConnected,
+                positionMs = mappedPosition(c),
+                durationMs = c.duration.takeIf { it > 0 } ?: _state.value.durationMs,
+                isPlaying = c.isPlaying,
+                // The service may have fired / disarmed the sleep timer
+                // in prefs; the ticker keeps UI state in sync with it.
+                sleepTimerEndsAtMs = prefs.sleepEndsAtMs()
+                    .takeIf { it > System.currentTimeMillis() },
+                sleepAtEndOfSong = prefs.sleepAtEndOfSong()
+            )
+        } catch (e: Exception) {
+            // Controller gone: the next tick / reconnect refreshes.
+        }
     }
 
     private fun refresh() {
         val c = controller ?: return
-        _state.value = _state.value.copy(
-            // Truth, not optimism: a disconnected controller must
-            // not report connected (commands queue + reconnect).
-            connected = c.isConnected,
-            currentSongId = c.currentMediaItem?.mediaId?.toLongOrNull(),
-            isPlaying = c.isPlaying,
-            positionMs = c.currentPosition.coerceAtLeast(0L),
-            durationMs = c.duration.takeIf { it > 0 } ?: 0L,
-            shuffleEnabled = c.shuffleModeEnabled,
-            repeatMode = c.repeatMode,
-            title = c.mediaMetadata.title?.toString(),
-            artist = c.mediaMetadata.artist?.toString(),
-            album = c.mediaMetadata.albumTitle?.toString(),
-            currentUri = c.currentMediaItem?.localConfiguration?.uri,
-            // Folder / playlist songs have no album-art URI, but
-            // their embedded cover is reachable as a thumbnail of
-            // the audio URI itself (lock screen / queue decode it
-            // that way; a song with no cover falls back to the
-            // companion face after the failed thumbnail load).
-            // Metadata artworkUri stays null for them, so the
-            // media notification never tries to decode the audio
-            // file as an image.
-            artworkUri = sanitizeArtworkUri(c.mediaMetadata.artworkUri)
-                ?: c.currentMediaItem?.localConfiguration?.uri,
-            hasArtwork = (sanitizeArtworkUri(
-                c.mediaMetadata.artworkUri
-            ) ?: c.currentMediaItem?.localConfiguration?.uri) != null,
-            sleepTimerEndsAtMs = prefs.sleepEndsAtMs()
-                .takeIf { it > System.currentTimeMillis() },
-            sleepAtEndOfSong = prefs.sleepAtEndOfSong(),
-            queue = (0 until c.mediaItemCount).map { i ->
-                val item = c.getMediaItemAt(i)
+        // 0.5.41: the queue snapshot below reads mediaItemCount
+        // then getMediaItemAt(i) per item; if the timeline shifts
+        // between the two reads (queue replaced while a transition
+        // is in flight — exactly what a second tap does), a stale
+        // index throws IndexOutOfBoundsException. A bad item is
+        // skipped instead of crashing the app.
+        val queueItems: List<QueueItem> = try {
+            (0 until c.mediaItemCount).mapNotNull { i ->
+                val item = runCatching { c.getMediaItemAt(i) }.getOrNull()
+                    ?: return@mapNotNull null
                 val itemArtwork =
                     sanitizeArtworkUri(item.mediaMetadata.artworkUri)
                         ?: item.localConfiguration?.uri
@@ -539,9 +709,54 @@ class PlayerController(private val context: Context) {
                     artworkUri = itemArtwork,
                     hasArtwork = itemArtwork != null
                 )
-            },
-            currentIndex = c.currentMediaItemIndex
-        )
+            }
+        } catch (e: Exception) {
+            _state.value.queue
+        }
+        // The remaining getters below can also throw when the
+        // session drops mid-refresh; a failed refresh keeps the
+        // last good state instead of crashing the app.
+        try {
+            _state.value = _state.value.copy(
+                // Truth, not optimism: a disconnected controller must
+                // not report connected (commands queue + reconnect).
+                connected = c.isConnected,
+                currentSongId = c.currentMediaItem?.mediaId?.toLongOrNull(),
+                isPlaying = c.isPlaying,
+                positionMs = mappedPosition(c),
+                durationMs = c.duration.takeIf { it > 0 } ?: 0L,
+                speed = c.playbackParameters.speed,
+                shuffleEnabled = c.shuffleModeEnabled,
+                repeatMode = c.repeatMode,
+                title = c.mediaMetadata.title?.toString(),
+                artist = c.mediaMetadata.artist?.toString(),
+                album = c.mediaMetadata.albumTitle?.toString(),
+                currentUri = if (_state.value.reverse)
+                    reverseOriginal?.localConfiguration?.uri
+                        ?: c.currentMediaItem?.localConfiguration?.uri
+                    else c.currentMediaItem?.localConfiguration?.uri,
+                // Folder / playlist songs have no album-art URI, but
+                // their embedded cover is reachable as a thumbnail of
+                // the audio URI itself (lock screen / queue decode it
+                // that way; a song with no cover falls back to the
+                // companion face after the failed thumbnail load).
+                // Metadata artworkUri stays null for them, so the
+                // media notification never tries to decode the audio
+                // file as an image.
+                artworkUri = sanitizeArtworkUri(c.mediaMetadata.artworkUri)
+                    ?: c.currentMediaItem?.localConfiguration?.uri,
+                hasArtwork = (sanitizeArtworkUri(
+                    c.mediaMetadata.artworkUri
+                ) ?: c.currentMediaItem?.localConfiguration?.uri) != null,
+                sleepTimerEndsAtMs = prefs.sleepEndsAtMs()
+                    .takeIf { it > System.currentTimeMillis() },
+                sleepAtEndOfSong = prefs.sleepAtEndOfSong(),
+                queue = queueItems,
+                currentIndex = c.currentMediaItemIndex
+            )
+        } catch (e: Exception) {
+            // Controller gone mid-refresh: keep the last good state.
+        }
     }
 
     /**

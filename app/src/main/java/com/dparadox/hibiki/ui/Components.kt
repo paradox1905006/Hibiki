@@ -95,11 +95,18 @@ import com.dparadox.hibiki.data.VisualizerSettingsStore
 import com.dparadox.hibiki.data.VisualizerStyle
 import com.dparadox.hibiki.player.VisualizerBus
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
  * Album art with a soft Material 3 placeholder when a song has none.
- * With [companionFallback], a song without thumbnail shows the
+ * Which art shows is the shared [ThumbnailMode] (see
+ * ThumbnailMode.kt): SHOW_THUMBNAIL shows the song's own art,
+ * CHARACTER_FACE shows the waifu face, HIDDEN shows nothing at
+ * all (transparent). With [companionFallback], a song without thumbnail shows the
  * selected companion character's face instead of the plain note icon
  * (real album art always wins when present). With
  * [companionInteractive] (Now Playing), tapping that face cycles her
@@ -116,17 +123,30 @@ fun AlbumArt(
     companionInteractive: Boolean = false
 ) {
     val context = LocalContext.current
-    // Key by id + URI + albumId, not id alone: the same id can
-    // reappear with a different URI / album (playlist entry vs
-    // library row, folder song), and id-only keys showed the
-    // previous song's art (or face) for the new one.
-    val artKey = song?.let { "${it.id}|${it.uri}|${it.albumId}" }
+    // The art mode is one shared setting (see ThumbnailMode.kt):
+    // SHOW_THUMBNAIL shows the song's own art, CHARACTER_FACE
+    // shows the waifu face, HIDDEN shows nothing at all (fully
+    // transparent, so the background picture stays visible).
+    // Reading it here — instead of a boolean remembered once —
+    // is what makes the mode apply in the mini-player too: any
+    // write in the Now Playing menu re-emits the flow and every
+    // AlbumArt recomposes with the new mode.
+    val artMode = rememberThumbnailMode()
+    val artKey = song?.let { "${it.id}|${it.uri}|${it.albumId}|${it.thumbnailUrl}" }
     var bitmap by remember(artKey) { mutableStateOf<Bitmap?>(null) }
     // Distinguishes "still loading" from "song truly has no art", so
     // the companion face never flashes before real art arrives.
     var loadFinished by remember(artKey) { mutableStateOf(false) }
 
-    LaunchedEffect(artKey) {
+    LaunchedEffect(artKey, artMode) {
+        bitmap = null
+        loadFinished = false
+        // Only the thumbnail mode needs the art decoded; the
+        // face and hidden modes never touch the disk for it.
+        if (artMode != ThumbnailMode.SHOW_THUMBNAIL) {
+            loadFinished = true
+            return@LaunchedEffect
+        }
         bitmap = null
         loadFinished = false
         val current = song ?: run {
@@ -134,39 +154,60 @@ fun AlbumArt(
             return@LaunchedEffect
         }
         val loaded = withContext(Dispatchers.IO) {
-            // albumArtUri is null when albumId <= 0 (no real album
-            // art). loadThumbnail(song.uri) above still finds
-            // embedded covers for folder / playlist songs; only the
-            // bogus ".../albumart/0" stream attempt is skipped, so a
-            // song with truly no art reaches the companion face
-            // fallback instead of a provider placeholder.
-            val albumArtUri = current.albumArtUri
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    context.contentResolver.loadThumbnail(current.uri, Size(256, 256), null)
-                } else if (albumArtUri != null) {
-                    context.contentResolver.openInputStream(albumArtUri)?.use {
-                        BitmapFactory.decodeStream(it)
-                    }
-                } else {
-                    null
-                }
-            } catch (e: Exception) {
-                try {
-                    if (albumArtUri != null) {
-                        context.contentResolver.openInputStream(albumArtUri)?.use {
-                            BitmapFactory.decodeStream(it)
-                        }
-                    } else {
+            // Remote thumbnail first (online songs): the YTM
+            // thumbnail URL carried on Song.thumbnailUrl. This
+            // is the song's ORIGINAL art — albumId is 0 for
+            // online songs, so the embedded/MediaStore paths
+            // below can never find it, and the old code fell
+            // back to the companion face in SHOW mode.
+            val remote = current.thumbnailUrl
+                ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                ?.let { url ->
+                    var connection: HttpURLConnection? = null
+                    try {
+                        connection = URL(url).openConnection() as HttpURLConnection
+                        connection.connectTimeout = 8_000
+                        connection.readTimeout = 8_000
+                        BitmapFactory.decodeStream(connection.inputStream)
+                    } catch (e: Exception) {
                         null
+                    } finally {
+                        connection?.disconnect()
                     }
-                } catch (e2: Exception) {
-                    null
                 }
-            }
+            if (remote != null) return@withContext remote
+            // Own embedded cover first: MediaStore loadThumbnail
+            // can return another track's/album's thumbnail for
+            // folder songs, which showed the wrong song's art.
+            val embedded = try {
+                val retriever = android.media.MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(context, current.uri)
+                    retriever.embeddedPicture?.let {
+                        BitmapFactory.decodeByteArray(it, 0, it.size)
+                    }
+                } finally {
+                    try { retriever.release() } catch (e: Exception) { }
+                }
+            } catch (e: Exception) { null }
+            // No album-level fallback: untagged songs in one folder
+            // share an albumId, so it shows another song's art.
+            embedded
         }
+        // Stale-load guard: a slow load for the previous song must
+        // never overwrite the current song's art.
+        coroutineContext.ensureActive()
         bitmap = loaded
         loadFinished = true
+    }
+
+    // HIDDEN: nothing at all — no gradient card, no icon, no
+    // face. A bare transparent box of the same size, so the
+    // background waifu picture shows through and the layout
+    // around it does not move.
+    if (artMode == ThumbnailMode.HIDDEN) {
+        Box(modifier = modifier.size(size))
+        return
     }
 
     val shape = RoundedCornerShape(cornerRadius)
@@ -185,7 +226,12 @@ fun AlbumArt(
         contentAlignment = Alignment.Center
     ) {
         val bmp = bitmap
-        if (bmp != null) {
+        if (artMode == ThumbnailMode.CHARACTER_FACE && song != null) {
+            // Character face mode: the current waifu theme's
+            // face, tappable to cycle her expression (when the
+            // caller asked for an interactive face).
+            CompanionArtFallback(size = size, interactive = companionInteractive)
+        } else if (bmp != null) {
             Image(
                 bitmap = bmp.asImageBitmap(),
                 contentDescription = song?.album ?: "Album art",
@@ -217,7 +263,7 @@ fun AlbumArt(
  * and crossfade, same as the greeting face.
  */
 @Composable
-private fun CompanionArtFallback(size: Dp, interactive: Boolean) {
+fun CompanionArtFallback(size: Dp, interactive: Boolean) {
     val companion = rememberCurrentCompanion()
     val timeExpression = rememberTimeExpression()
     var tapExpression by remember(timeExpression, companion.choice) {
@@ -454,7 +500,41 @@ fun AlbumArtUri(
             loadFinished = true
             return@LaunchedEffect
         }
-        bitmap = withContext(Dispatchers.IO) {
+        val loadedUriBitmap = withContext(Dispatchers.IO) {
+            // Remote image URL (online song's YTM thumbnail,
+            // passed through as the media metadata artworkUri):
+            // fetch it over HTTP. The retriever / ContentResolver
+            // paths below cannot decode an http(s) URI, so
+            // without this the lock screen fell back to the
+            // companion face in SHOW mode even though the URL
+            // was right there.
+            val scheme = uri.scheme
+            if (scheme == "http" || scheme == "https") {
+                var connection: HttpURLConnection? = null
+                try {
+                    connection = URL(uri.toString()).openConnection() as HttpURLConnection
+                    connection.connectTimeout = 8_000
+                    connection.readTimeout = 8_000
+                    return@withContext BitmapFactory.decodeStream(connection.inputStream)
+                } catch (e: Exception) {
+                    return@withContext null
+                } finally {
+                    connection?.disconnect()
+                }
+            }
+            // Audio URI: embedded cover of this exact file first.
+            val embedded = try {
+                val retriever = android.media.MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(context, uri)
+                    retriever.embeddedPicture?.let {
+                        BitmapFactory.decodeByteArray(it, 0, it.size)
+                    }
+                } finally {
+                    try { retriever.release() } catch (e: Exception) { }
+                }
+            } catch (e: Exception) { null }
+            if (embedded != null) return@withContext embedded
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     context.contentResolver.loadThumbnail(uri, Size(512, 512), null)
@@ -473,6 +553,8 @@ fun AlbumArtUri(
                 }
             }
         }
+        coroutineContext.ensureActive()
+        bitmap = loadedUriBitmap
         loadFinished = true
     }
     val shape = RoundedCornerShape(cornerRadius)
@@ -947,8 +1029,26 @@ fun BoxScope.HibikiPopupMenu(
                             Column {
                                 // Header stays outside the scroll area so the
                                 // song title / metadata never scroll away.
+                                // 0.5.39: the header is wrapped in its own
+                                // padded box — it used to sit flush
+                                // against the card's top edge with no
+                                // padding at all, so a plain-text header
+                                // (the account menu's "Sign-in rejected
+                                // — try again") had its first line
+                                // clipped by the card edge / rounded
+                                // corner. The padding adapts the header
+                                // height and the text wraps inside it.
                                 if (header != null) {
-                                    header()
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(
+                                                start = 16.dp, end = 16.dp,
+                                                top = 16.dp, bottom = 4.dp
+                                            )
+                                    ) {
+                                        header()
+                                    }
                                 }
                                 Column(
                                     modifier = Modifier

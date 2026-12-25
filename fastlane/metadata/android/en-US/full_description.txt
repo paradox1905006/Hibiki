@@ -1,9 +1,13 @@
-Hibiki is a fully offline Android music player. No internet
-permission, no accounts, no tracking - your music stays on your phone.
+Hibiki is an Android music player with a device library
+and an optional Online (YouTube Music) section. Your device library
+needs no account and plays without internet — and Online adds YouTube
+Music browsing, playlists and downloads when you sign in.
 
 Features:
 - Offline library from your device storage, with search, favorites,
   recent songs, albums, folders and offline playlists
+- Optional Online section: YouTube Music home, search, playlists,
+  likes and audio downloads, with the same equalizer and visualizer
 - Background playback with media notification and lock-screen controls
 - Built-in 10-band equalizer (31 Hz - 16 kHz) with tuned presets such
   as Anime OST, Waifu X, Bankai X and Hoco HC2 Bass, custom presets,

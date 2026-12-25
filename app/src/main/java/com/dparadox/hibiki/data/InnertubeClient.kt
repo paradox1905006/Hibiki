@@ -1,0 +1,2696 @@
+// Hibiki — GPL-3.0. Minimal YouTube Music (Innertube) client.
+//
+// This is a clean-room port of the *protocol* Metrolist uses
+// (GPL-3.0, https://github.com/MetrolistGroup/Metrolist), not a
+// copy of its code: Metrolist's API layer is the external JitPack
+// artifact `com.github.MetrolistGroup.innertubex:innertubex`
+// (pinned commit 1956379e0a4518760b667e673e5ab60460314842), whose
+// source is not in this workspace. Hibiki instead talks to the
+// same public Innertube endpoints directly with HttpURLConnection
+// + org.json (both already in the Android framework), following
+// the patterns in Metrolist's YouTubeRepository:
+//   - WEB_REMIX client, session snapshot (cookie + visitorData)
+//   - SAPISIDHASH auth for signed-in calls
+//   - likeVideo / subscribeChannel / playlist edits gated on a
+//     SAPISID cookie
+//
+// KNOWN LIMITS (do not claim otherwise):
+// - No PO-token attestation and no SABR streaming (Metrolist's
+//   PageBoundPoTokenMinter / SabrPlaybackStreams). streamUrl()
+//   only returns formats YouTube serves with a direct `url`
+//   (usually itag 140 AAC / 251 Opus). Tracks served only with a
+//   ciphered signature (signatureCipher) return null — playback
+//   of those needs the signature decipher, which is NOT
+//   implemented here. CORRECTION (2026-12-24, live-verified
+//   with the exact app request): the 0.5.30 sts fix was real
+//   but PARTIAL. Without signatureTimestamp the player returns
+//   UNPLAYABLE with zero formats (the bug 0.5.30 fixed — one
+//   lucky track with a direct itag-140 URL then played). But
+//   many tracks genuinely return ONLY ciphered formats even
+//   WITH the current sts: official YTM songs usually have a
+//   direct URL, while channel-upload videos and podcast
+//   episodes usually do not on WEB_REMIX (probed: "ER DRIFT",
+//   "Avash" episode — 4 audio formats, 0 direct, all
+//   ciphered). See the CIPHERED STREAMS note below for how
+//   0.5.33 solves this with the ANDROID client fallback.
+// - CIPHERED STREAMS — SOLVED 0.5.33 (live-probed 2026-12-24):
+//   WEB_REMIX returns only ciphered formats for many tracks
+//   (channel-upload videos, podcast episodes), but the ANDROID
+//   player client (clientVersion 20.10.38, androidSdkVersion 34)
+//   returns DIRECT audio URLs for the SAME videoIds — probed
+//   live for ER DRIFT, the Avash episode and a direct track:
+//   6/6, 6/6 and 2/2 audio formats direct (itags 139/140/249/
+//   251/599/600), and a Range GET on a returned URL answered
+//   HTTP 206 audio/mp4. streamUrlDetailed() therefore falls
+//   back to the ANDROID client whenever WEB_REMIX answers
+//   CIPHERED_ONLY. No signature decipher and no PO token are
+//   needed for this path, and no new dependency was added.
+//   (Older ANDROID versions, e.g. 19.09.37 + sdk 30, answer
+//   HTTP 400 — the exact client version above is required.)
+// - Home (2026-12-24, live-verified): the first home page for a
+//   signed-out / new / low-history account is playlist and album
+//   CARDS, not tracks — home() keeps them as tappable tiles, tries
+//   one continuation, and falls back to Top songs (FEmusic_charts)
+//   when the home feed has no songs. A signed-in request answered
+//   as signed-out (logged_in=0) is detected and reported instead
+//   of silently showing the guest feed. Visitor data is refreshed
+//   from every browse/search responseContext (guest session).
+// - Region: YouTube Music may be unavailable in some regions
+//   (same caveat as Metrolist's README).
+// - Mutation responses are checked for a body error / a
+//   non-SUCCEEDED status (checkInnertubeSuccess), not just HTTP
+//   200. Playlist edits use browse/edit_playlist with
+//   ACTION_ADD_VIDEO / ACTION_REMOVE_VIDEO (ytmusicapi
+//   edit_playlist protocol, verified against ytmusicapi and
+//   Metrolist's YouTubePlaylistEdits patterns). Like status is
+//   NOT fetched from the server (no cheap per-track endpoint
+//   for WEB_REMIX): the UI shows the locally persisted state,
+//   written only after a successful call.
+//
+// 0.5.39 — MAXIMUM METROLIST PORT (user's explicit demand,
+// 2026-12-24 21:31): the online engine now follows Metrolist
+// as closely as Hibiki can without the external InnertubeX
+// binary — LoginScreen + navigation (0.5.38), AuthManager's
+// validation shape (account menu, sessionIndex as authUser,
+// SAPISID preference order), DefaultStreamResolver's strategy
+// (parallel race, stream cache, single-flight dedup, failed
+// client exclusion + failure reporting from the player), and
+// YouTubeAccountParser's account-header parse. What is still
+// NOT ported, honestly: the InnertubeX extractor itself (SABR
+// streaming, PO-token attestation, signature decipher live in
+// that external JitPack binary, whose source is not in this
+// workspace), the account picker / accounts list, the
+// delegated (brand-page) session PageId, TV mode, and token
+// login. Hibiki's own player requests below are the stand-in
+// for the extractor, and they are live-probed, not copied.
+package com.dparadox.hibiki.data
+
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+
+/** One playable YouTube Music track, as shown in a shelf / search. */
+data class OnlineTrack(
+    val videoId: String,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val durationMs: Long,
+    val thumbnailUrl: String?,
+    /** Artist channel id (browseId), when the row carried one. */
+    val channelId: String? = null,
+    /** Playlist-item id, only for rows inside a playlist. */
+    val setVideoId: String? = null
+) {
+    /** A local Song that ExoPlayer can play from a resolved stream URL. */
+    fun toSong(streamUrl: String): Song {
+        // Id comes from OnlineId: disjoint from the SAF folder
+        // range and the MediaStore range, and the same for the
+        // downloaded copy of this videoId (see OnlineLibrary.kt).
+        val id = OnlineId.idFor(videoId)
+        return Song(
+            id = id,
+            title = title,
+            artist = artist,
+            album = album,
+            albumId = 0L,
+            durationMs = durationMs,
+            uri = android.net.Uri.parse(streamUrl),
+            source = "YouTube Music",
+            storage = "Online",
+            // Carry the YTM thumbnail through: albumId is 0 for
+            // online songs, so without this the playing Song has
+            // no art at all and SHOW_THUMBNAIL falls back to the
+            // companion face (0.5.36 audit fail).
+            thumbnailUrl = thumbnailUrl
+        )
+    }
+}
+
+/** One subscribed artist in the signed-in user's library. */
+data class OnlineArtist(
+    val browseId: String,
+    val name: String,
+    /** Subscriber count text as YouTube shows it ("" when absent). */
+    val subscriberCount: String,
+    val thumbnailUrl: String?
+)
+
+/** The signed-in account's library (0.5.33): Liked Music is a playlist with id "LM". */
+data class OnlineLibraryResult(
+    /** False when there is no signed-in session (guest) — the UI must prompt to sign in. */
+    val signedIn: Boolean,
+    val playlists: List<OnlinePlaylist>,
+    val artists: List<OnlineArtist>,
+    val detail: String
+) {
+    /** Liked Music auto-playlist, always first when signed in. */
+    val likedMusic: OnlinePlaylist =
+        OnlinePlaylist(id = "LM", title = "Liked Music", trackCount = 0, thumbnailUrl = null)
+}
+
+/** One home/search shelf: a titled row of tracks. */
+data class OnlineShelf(
+    val title: String,
+    val tracks: List<OnlineTrack>,
+    /** Playlist / album / artist / mix cards on the shelf (tap to open). */
+    val tiles: List<OnlineBrowseTile> = emptyList()
+)
+
+enum class BrowseTileKind { PLAYLIST, ALBUM, ARTIST, MIX, OTHER }
+
+/** A tappable playlist / album / artist / mix card from a home shelf. */
+data class OnlineBrowseTile(
+    val browseId: String,
+    val params: String?,
+    val title: String,
+    val subtitle: String,
+    val thumbnailUrl: String?,
+    val kind: BrowseTileKind
+)
+
+/**
+ * Why a home load ended the way it did. Shown to the user (the
+ * [HomeLoadResult.detail] line), never a bare "couldn't load".
+ */
+enum class HomeProblem {
+    NONE,
+    /** No network / timed out / DNS — the request never reached YouTube. */
+    TRANSPORT,
+    /** YouTube answered with a non-200 HTTP status. */
+    HTTP_ERROR,
+    /**
+     * The app is signed in but YouTube answered as signed-out
+     * (GFEEDBACK logged_in=0). YouTube silently treats a stale /
+     * rejected session as anonymous instead of erroring, so this
+     * must be detected from the response, not from HTTP status.
+     */
+    SIGNED_OUT_RESPONSE,
+    /** The feed answered 200 but contained no playable tracks at all. */
+    EMPTY_NO_TRACKS,
+    /** The feed answered 200 with only playlist/album cards, no tracks. */
+    EMPTY_CARDS_ONLY
+}
+
+/** Full result of a home load: shelves plus the diagnosis. */
+data class HomeLoadResult(
+    val shelves: List<OnlineShelf>,
+    val problem: HomeProblem,
+    /** Short technical reason, safe to show (no cookies / tokens). */
+    val detail: String,
+    /** GFEEDBACK logged_in from the response, null when unknown. */
+    val loggedIn: Boolean?,
+    /** Fresh visitorData from responseContext, "" when none. */
+    val visitorData: String,
+    val httpStatus: Int,
+    /** True when the shelves came from the Top-songs fallback feed. */
+    val usedChartsFallback: Boolean = false
+)
+
+/** Full result of a search: tracks plus the diagnosis. */
+data class SearchLoadResult(
+    val tracks: List<OnlineTrack>,
+    val problem: HomeProblem,
+    val detail: String,
+    val visitorData: String,
+    val httpStatus: Int
+)
+
+/** A resolved playable audio stream. */
+data class OnlineStream(
+    val url: String,
+    val mimeType: String,
+    val itag: Int,
+    val bitrate: Long,
+    /** AAC (audio/mp4) variant from the same answer, used for downloads. */
+    val m4a: OnlineStream? = null
+)
+
+/** Why a stream resolve ended the way it did — shown to the user, never a bare null. */
+enum class StreamProblem {
+    NONE,
+    /** No network / timed out / DNS. */
+    TRANSPORT,
+    /** YouTube answered with a non-200 HTTP status. */
+    HTTP_ERROR,
+    /** playabilityStatus was not OK (e.g. LOGIN_REQUIRED, UNPLAYABLE) — reason included. */
+    NOT_PLAYABLE,
+    /** Formats exist but every audio format is ciphered (no direct URL). */
+    CIPHERED_ONLY,
+    /** Playable response, but no audio format at all. */
+    NO_AUDIO_FORMAT
+}
+
+data class StreamResult(
+    val stream: OnlineStream?,
+    val problem: StreamProblem,
+    /** Short technical reason, safe to show (no cookies / tokens). */
+    val detail: String,
+    /**
+     * True when playabilityStatus was LOGIN_REQUIRED. The chain
+     * in streamUrlDetailed treats this as retryable (a bad /
+     * stale visitorData looks exactly like this for the
+     * VISIONOS client), NOT as "the user must sign in".
+     */
+    val loginRequired: Boolean = false
+)
+
+enum class OnlineLike { LIKED, DISLIKED, NONE }
+
+/**
+ * Minimal Innertube client for the YouTube Music web client
+ * (WEB_REMIX). All calls are POSTs to
+ * https://music.youtube.com/youtubei/v1/<endpoint>?key=<API_KEY>
+ * with a `context.client` block. Every function returns null /
+ * false on any failure (HTTP error, bad JSON, missing fields) and
+ * never throws to callers.
+ */
+object InnertubeClient {
+    // Public WEB_REMIX (YouTube Music web) API key, the same one
+    // public Innertube clients use. It is not a secret and is not
+    // tied to any account.
+    private const val API_KEY = "[REDACTED-SECRET]"
+    private const val BASE_URL = "https://music.youtube.com/youtubei/v1/"
+    private const val CLIENT_VERSION = "1.20260120.01.00"
+    private const val USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
+    private fun contextJson(auth: OnlineAuthState): JSONObject {
+        val client = JSONObject()
+            .put("clientName", "WEB_REMIX")
+            .put("clientVersion", CLIENT_VERSION)
+            .put("hl", "en")
+            .put("gl", "US")
+        if (auth.visitorData.isNotBlank()) {
+            client.put("visitorData", auth.visitorData)
+        }
+        val user = JSONObject()
+        // 0.5.40: the request body has NO "dataSyncId" field —
+        // the account identity goes in "user.onBehalfOfUser"
+        // (InterTune Context.User: lockedSafetyMode +
+        // onBehalfOfUser, set to the dataSyncId only when the
+        // client supports login). The old code sent
+        // "dataSyncId", which YouTube ignores as an unknown
+        // field — so signed-in requests carried NO account
+        // identity in the body at all.
+        if (auth.signedIn && auth.dataSyncId.isNotBlank()) {
+            user.put("onBehalfOfUser", auth.dataSyncId)
+        }
+        val context = JSONObject().put("client", client)
+        if (user.length() > 0) context.put("user", user)
+        return JSONObject().put("context", context)
+    }
+
+    /**
+     * ANDROID player client context (0.5.33 ciphered fallback).
+     * Live-probed 2026-12-24: this exact client (version
+     * 20.10.38, androidSdkVersion 34, Pixel 8) returns direct
+     * audio URLs for videoIds WEB_REMIX serves only ciphered.
+     * Older versions (19.09.37 + sdk 30) answer HTTP 400, so
+     * these values must not be "updated" casually. The SAPISID
+     * cookie / SAPISIDHASH header are added by postDetailed()
+     * exactly as for WEB_REMIX, so signed-in calls work the
+     * same way (signed-in ANDROID playback itself was not
+     * live-probed here — no account session was available).
+     */
+    private fun androidContextJson(auth: OnlineAuthState): JSONObject {
+        val client = JSONObject()
+            .put("clientName", "ANDROID")
+            .put("clientVersion", "20.10.38")
+            .put("androidSdkVersion", 34)
+            .put("deviceMake", "Google")
+            .put("deviceModel", "Pixel 8")
+            .put("osName", "Android")
+            .put("osVersion", "14")
+            .put("hl", "en")
+            .put("gl", "US")
+        if (auth.visitorData.isNotBlank()) {
+            client.put("visitorData", auth.visitorData)
+        }
+        val user = JSONObject()
+        // 0.5.40: onBehalfOfUser, not dataSyncId (see
+        // contextJson above).
+        if (auth.signedIn && auth.dataSyncId.isNotBlank()) {
+            user.put("onBehalfOfUser", auth.dataSyncId)
+        }
+        val context = JSONObject().put("client", client)
+        if (user.length() > 0) context.put("user", user)
+        return JSONObject().put("context", context)
+    }
+
+    /**
+     * VISIONOS player client context (0.5.34 — the InterTune
+     * lesson, from https://github.com/ItzSkyeYT/InterTune,
+     * GPL-3.0, innertube YouTubeClient.kt + docs/403.md, read
+     * on the web 2026-12-24; protocol pattern only, no code
+     * copied). Apple Vision Pro, client id 101: YouTube does
+     * NOT demand a proof-of-origin token from it, and it needs
+     * NO signature deobfuscation — it hands over direct audio
+     * URLs for tracks WEB_REMIX serves only ciphered. It DOES
+     * need a real visitorData to clear the bot check
+     * (live-probed 2026-12-24: with a fresh visitorData from
+     * the music.youtube.com homepage, ER DRIFT returned 5
+     * direct audio URLs and the direct track 2; with no
+     * visitorData at all the same request answered
+     * LOGIN_REQUIRED "Sign in to confirm you're not a bot").
+     * loginSupported = false, so no dataSyncId / user block
+     * is sent and no signatureTimestamp is used.
+     *
+     * Variants (same InterTune source, "for the day YouTube
+     * stops taking it the way this app says it"): 1.04 and
+     * the Safari user agent. They are tried in order after
+     * 1.02, before ANDROID.
+     */
+    private const val ANDROID_USER_AGENT =
+        "com.google.android.youtube/20.10.38 (Linux; U; Android 14; Pixel 8)"
+    private const val VISIONOS_USER_AGENT =
+        "com.google.ios.youtube/1.02 (RealityDevice17,1; U; visionOS 2_3)"
+    private const val VISIONOS_1_04_USER_AGENT =
+        "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; US)"
+    private const val VISIONOS_SAFARI_USER_AGENT =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+
+    private fun visionosContextJson(
+        auth: OnlineAuthState,
+        clientVersion: String,
+        osVersion: String
+    ): JSONObject {
+        val client = JSONObject()
+            .put("clientName", "VISIONOS")
+            .put("clientVersion", clientVersion)
+            .put("osName", "visionOS")
+            .put("osVersion", osVersion)
+            .put("deviceMake", "Apple")
+            .put("deviceModel", "RealityDevice17,1")
+            .put("hl", "en")
+            .put("gl", "US")
+        if (auth.visitorData.isNotBlank()) {
+            client.put("visitorData", auth.visitorData)
+        }
+        // No "user" block: VISIONOS does not support login
+        // (InterTune YouTubeClient.loginSupported = false), and
+        // streams are asked signed-out first even while the user
+        // is signed in to the app — only the last-resort
+        // WEB_REMIX attempt uses the account (see
+        // streamUrlDetailed, "Use my account to play" pattern).
+        return JSONObject().put("context", JSONObject().put("client", client))
+    }
+
+    /**
+     * A signed-out copy of a session: cookies and verification
+     * flags stripped, visitorData kept. VISIONOS (and the
+     * InterTune playback rule) asks for audio anonymously
+     * even while the user is signed in — the account is only
+     * used for library / likes / playlists, and for playback
+     * as a last resort via WEB_REMIX.
+     */
+    private fun guestAuth(auth: OnlineAuthState): OnlineAuthState =
+        auth.copy(
+            signedIn = false,
+            cookie = "",
+            sessionVerified = false,
+            sessionRejected = false,
+            // A visitorData refreshed by an earlier play is
+            // reused instead of starting anonymous with none
+            // (which is what made VISIONOS answer
+            // LOGIN_REQUIRED and forced a homepage fetch).
+            visitorData = auth.visitorData.ifBlank { cachedVisitorData }
+        )
+
+    /**
+     * Fresh visitorData from the music.youtube.com homepage
+     * (the same page OnlineStsStore already fetches for the
+     * player jsUrl). VISIONOS answers LOGIN_REQUIRED when the
+     * visitorData is missing or stale, so the player chain
+     * refreshes it and retries once instead of failing the
+     * track. Never throws; "" on any failure. No cookies or
+     * tokens are involved. The fresh value is kept in memory
+     * (cachedVisitorData) so the NEXT track does not pay for
+     * another homepage fetch — a refresh used to run inside
+     * the chain on every LOGIN_REQUIRED answer.
+     */
+    @Volatile
+    private var cachedVisitorData: String = ""
+
+    private suspend fun refreshVisitorData(): String = withContext(Dispatchers.IO) {
+        var connection: HttpURLConnection? = null
+        try {
+            connection = (URL("https://music.youtube.com/")
+                as HttpURLConnection).apply {
+                // Short timeouts: this runs inside the play
+                // chain now, and a hanging homepage fetch used
+                // to add up to 25 s to tap-to-play on a slow
+                // connection before any player request ran.
+                connectTimeout = 5_000
+                readTimeout = 8_000
+                setRequestProperty("User-Agent", USER_AGENT)
+            }
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) return@withContext ""
+            val html = connection.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            val key = "\"visitorData\":\""
+            val start = html.indexOf(key)
+            if (start < 0) return@withContext ""
+            val valueStart = start + key.length
+            val end = html.indexOf('"', valueStart)
+            if (end < 0) return@withContext ""
+            val fresh = html.substring(valueStart, end).takeIf { it.isNotBlank() } ?: ""
+            if (fresh.isNotBlank()) cachedVisitorData = fresh
+            fresh
+        } catch (e: Exception) {
+            ""
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    /** Raw POST result: HTTP status plus the parsed body (null on failure). */
+    private data class PostOutcome(
+        val status: Int,
+        val json: JSONObject?,
+        /** Short transport reason ("timed out", "no internet"), null when the request ran. */
+        val transportError: String?
+    )
+
+    /**
+     * Raw POST that keeps the failure instead of swallowing it.
+     * The old code returned null for every failure (transport,
+     * HTTP 403, bad JSON all looked identical), so the UI could
+     * only say "couldn't load" and Retry re-ran the same blind
+     * failure. Callers now get the status and a short reason.
+     * No cookie / token ever goes into the reason string.
+     */
+    private fun postDetailed(
+        endpoint: String,
+        body: JSONObject,
+        auth: OnlineAuthState,
+        userAgent: String = USER_AGENT,
+        // Player calls pass short timeouts (4 s / 8 s): a
+        // healthy player answer lands in under a second, and a
+        // hanging attempt must fail fast so the parallel race
+        // can move on — the old 10 s / 15 s per attempt, times
+        // five sequential clients, was the 30–40 s tap-to-play.
+        // Browse / search / lyrics keep the patient defaults.
+        connectTimeoutMs: Int = 10_000,
+        readTimeoutMs: Int = 15_000
+    ): PostOutcome {
+        var connection: HttpURLConnection? = null
+        return try {
+            val url = URL("$BASE_URL$endpoint?key=$API_KEY")
+            connection = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("User-Agent", userAgent)
+                setRequestProperty("Origin", "https://music.youtube.com")
+                setRequestProperty("Referer", "https://music.youtube.com/")
+                // 0.5.40: the per-request headers InterTune's
+                // InnerTube sends on every call (the old code
+                // sent none of these).
+                setRequestProperty("X-Origin", "https://music.youtube.com")
+                setRequestProperty(
+                    "X-YouTube-Client-Name",
+                    body.optJSONObject("context")?.optJSONObject("client")
+                        ?.optString("clientName", "WEB_REMIX") ?: "WEB_REMIX"
+                )
+                setRequestProperty(
+                    "X-YouTube-Client-Version",
+                    body.optJSONObject("context")?.optJSONObject("client")
+                        ?.optString("clientVersion", CLIENT_VERSION) ?: CLIENT_VERSION
+                )
+                if (auth.visitorData.isNotBlank()) {
+                    setRequestProperty("X-Goog-Visitor-Id", auth.visitorData)
+                }
+                if (auth.cookie.isNotBlank()) {
+                    setRequestProperty("Cookie", auth.cookie)
+                }
+                if (auth.hasSapCookie) {
+                    // The account index the session belongs to:
+                    // SESSION_INDEX from window.yt.config_, the
+                    // same value Metrolist sends as authUser
+                    // (AuthManager.sanitizeAuthUser). The old code
+                    // hardcoded "0" here while capturing (and
+                    // storing) the real sessionIndex — for any
+                    // account that is not the device's first
+                    // Google account, YouTube then saw a cookie
+                    // for account N presented as account 0 and
+                    // answered logged_in=0: "session rejected"
+                    // for a real sign-in.
+                    setRequestProperty(
+                        "X-Goog-AuthUser",
+                        auth.sessionIndex.toString()
+                    )
+                }
+                OnlineAuthStore.sapisidHashHeader(auth)?.let { header ->
+                    setRequestProperty("Authorization", header)
+                }
+            }
+            connection.outputStream.use { out ->
+                out.write(body.toString().toByteArray(Charsets.UTF_8))
+            }
+            val status = connection.responseCode
+            if (status != HttpURLConnection.HTTP_OK) {
+                // Drain the error body so the connection can close
+                // cleanly; its text is NOT kept (it can echo the
+                // request) — only the status is reported.
+                runCatching { connection.errorStream?.bufferedReader()?.readText() }
+                return PostOutcome(status, null, null)
+            }
+            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            val json = try {
+                JSONObject(text)
+            } catch (e: Exception) {
+                return PostOutcome(status, null, "unreadable response")
+            }
+            PostOutcome(status, json, null)
+        } catch (e: java.net.SocketTimeoutException) {
+            PostOutcome(-1, null, "timed out")
+        } catch (e: java.net.UnknownHostException) {
+            PostOutcome(-1, null, "no internet / DNS")
+        } catch (e: java.io.IOException) {
+            PostOutcome(-1, null, "connection failed")
+        } catch (e: Exception) {
+            PostOutcome(-1, null, "request failed")
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    /** Raw POST; null on any transport / HTTP / JSON failure. */
+    private fun post(
+        endpoint: String,
+        body: JSONObject,
+        auth: OnlineAuthState
+    ): JSONObject? {
+        val outcome = postDetailed(endpoint, body, auth)
+        return if (outcome.status == HttpURLConnection.HTTP_OK) outcome.json else null
+    }
+
+    /** GFEEDBACK logged_in from a response (1 = signed in, 0 = signed out), null when absent. */
+    /**
+     * "logged_in" from a browse/player answer. Primary source:
+     * responseContext.serviceTrackingParams, service GFEEDBACK,
+     * param logged_in ("1"/"0") — verified against a real
+     * signed-out home answer 2026-12-24. Fallback:
+     * responseContext.mainAppWebResponseContext.loggedIn
+     * (boolean) when the GFEEDBACK param is absent, so a
+     * changed response shape does not silently read "unknown"
+     * and leave a real sign-in unconfirmed. Returns null only
+     * when neither location says anything.
+     */
+    private fun loggedInFlag(response: JSONObject?): Boolean? {
+        val context = response?.optJSONObject("responseContext")
+        val params = context?.optJSONArray("serviceTrackingParams")
+        if (params != null) {
+            for (i in 0 until params.length()) {
+                val entry = params.optJSONObject(i) ?: continue
+                if (entry.optString("service", "") != "GFEEDBACK") continue
+                val inner = entry.optJSONArray("params") ?: continue
+                for (j in 0 until inner.length()) {
+                    val param = inner.optJSONObject(j) ?: continue
+                    if (param.optString("key", "") == "logged_in") {
+                        return param.optString("value", "") == "1"
+                    }
+                }
+            }
+        }
+        val mainApp = context?.optJSONObject("mainAppWebResponseContext")
+        if (mainApp != null && mainApp.has("loggedIn")) {
+            return mainApp.optBoolean("loggedIn")
+        }
+        return null
+    }
+
+    /** Fresh visitorData YouTube returns in responseContext ("" when none). */
+    private fun responseVisitorData(response: JSONObject?): String =
+        response?.optJSONObject("responseContext")
+            ?.optString("visitorData", "") ?: ""
+
+    /**
+     * The signed-in account's identity, ported from Metrolist's
+     * YouTubeRepository.getAccountInfo + YouTubeAccountParser
+     * (shared/.../api/, GPL-3.0; parser shape only — the
+     * InnertubeX AccountInfo model is replaced by
+     * [OnlineAccountInfo] here). Metrolist validates a captured
+     * session with the account MENU endpoint, not with a home
+     * browse: POST account/account_menu, retry once after 1 s on
+     * 401/403 (an expired session can answer 403 once and then
+     * succeed), and read activeAccountHeaderRenderer — name,
+     * email, channel handle, photo — anywhere in the body. A
+     * signed-out answer has no such header, so null here means
+     * "this session is not a signed-in account", not "network
+     * error". Live-probed 2026-12-24: the endpoint answers
+     * HTTP 200 signed-out with no header (browse with
+     * FEmusic_account_menu answers 400 — that browseId is not
+     * a thing).
+     */
+    data class OnlineAccountInfo(
+        val name: String,
+        val email: String,
+        val channelHandle: String,
+        val thumbnailUrl: String
+    )
+
+    private fun runsTextOrSimple(obj: JSONObject?): String {
+        if (obj == null) return ""
+        val runs = obj.optJSONArray("runs") ?: return obj.optString("simpleText", "")
+        val sb = StringBuilder()
+        for (i in 0 until runs.length()) {
+            sb.append(runs.optJSONObject(i)?.optString("text", "") ?: "")
+        }
+        return sb.toString()
+    }
+
+    private fun findAccountHeader(value: Any?): JSONObject? {
+        when (value) {
+            is JSONObject -> {
+                value.optJSONObject("activeAccountHeaderRenderer")?.let { return it }
+                val keys = value.keys()
+                while (keys.hasNext()) {
+                    findAccountHeader(value.opt(keys.next()))?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until value.length()) {
+                    findAccountHeader(value.opt(i))?.let { return it }
+                }
+            }
+        }
+        return null
+    }
+
+    suspend fun getAccountInfo(auth: OnlineAuthState): OnlineAccountInfo? =
+        withContext(Dispatchers.IO) {
+            for (attempt in 0 until 2) {
+                if (attempt > 0) kotlinx.coroutines.delay(1_000)
+                val outcome = postDetailed("account/account_menu", contextJson(auth), auth)
+                if (outcome.status == 401 || outcome.status == 403) continue
+                val header = outcome.json?.let { findAccountHeader(it) } ?: return@withContext null
+                val name = runsTextOrSimple(header.optJSONObject("accountName"))
+                    .ifBlank { return@withContext null }
+                val thumbs = header.optJSONObject("accountPhoto")
+                    ?.optJSONArray("thumbnails")
+                var thumb = ""
+                if (thumbs != null) {
+                    for (i in 0 until thumbs.length()) {
+                        thumbs.optJSONObject(i)?.optString("url", "")
+                            ?.takeIf { it.isNotBlank() }?.let { thumb = it }
+                    }
+                }
+                return@withContext OnlineAccountInfo(
+                    name = name,
+                    email = runsTextOrSimple(header.optJSONObject("email")),
+                    channelHandle = runsTextOrSimple(header.optJSONObject("channelHandle")),
+                    thumbnailUrl = thumb
+                )
+            }
+            null
+        }
+
+    /** What YouTube's own answers say about a captured session. */
+    enum class SessionVerification { VERIFIED, REJECTED, UNKNOWN }
+
+    data class SessionVerificationResult(
+        val status: SessionVerification,
+        val account: OnlineAccountInfo?
+    )
+
+    /**
+     * Verify a captured session the way Metrolist does
+     * (AuthManager.validateAndSaveCredentials → getAccountInfo):
+     * the account menu first — a header there proves the
+     * session belongs to a real account. Only when the menu
+     * has no header does the home browse's logged_in flag
+     * decide (1 = verified, 0 = rejected, absent = unknown).
+     * The old code verified with the home flag alone, so a
+     * session YouTube served as guest (stale visitorData,
+     * wrong authUser, wrong SAPISID) was "rejected" with no
+     * account check ever run — and a home answer that merely
+     * lacked the GFEEDBACK param left the sign-in unconfirmed
+     * forever.
+     */
+    suspend fun verifySession(auth: OnlineAuthState): SessionVerificationResult {
+        val info = getAccountInfo(auth)
+        if (info != null) return SessionVerificationResult(SessionVerification.VERIFIED, info)
+        return when (homeDetailed(auth).loggedIn) {
+            true -> SessionVerificationResult(SessionVerification.VERIFIED, null)
+            false -> SessionVerificationResult(SessionVerification.REJECTED, null)
+            null -> SessionVerificationResult(SessionVerification.UNKNOWN, null)
+        }
+    }
+
+    /**
+     * Does an Innertube mutation response actually say it
+     * succeeded? HTTP 200 alone is NOT success: YouTube returns
+     * 200 with a body error (or a playlistEditResults entry with
+     * a non-SUCCEEDED status) when the call was rejected. A
+     * response with no status field at all is accepted — several
+     * endpoints (like, subscribe) return no top-level status on
+     * success — but a present status must be STATUS_SUCCEEDED and
+     * a present "error" object always fails.
+     */
+    private fun checkInnertubeSuccess(response: JSONObject?): Boolean {
+        if (response == null) return false
+        if (response.has("error")) return false
+        val status = response.optString("status", "")
+        if (status.isNotBlank() && status != "STATUS_SUCCEEDED") return false
+        val edits = response.optJSONArray("playlistEditResults")
+        if (edits != null) {
+            for (i in 0 until edits.length()) {
+                val editStatus = edits.optJSONObject(i)?.optString("status", "")
+                if (!editStatus.isNullOrBlank() && editStatus != "STATUS_SUCCEEDED") {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    /** Playlist ids arrive as "PL…" or "VLPL…": strip the VL prefix for edits. */
+    private fun stripPlaylistPrefix(playlistId: String): String =
+        playlistId.removePrefix("VL")
+
+    /** Browse id for a playlist: "VL" + the bare id, never "VLVL…". */
+    private fun playlistBrowseId(playlistId: String): String =
+        if (playlistId.startsWith("VL") || playlistId.startsWith("MPRE") ||
+            playlistId.startsWith("FEmusic_")
+        ) playlistId else "VL$playlistId"
+
+    // ---- JSON helpers for musicResponsiveListItemRenderer ----
+
+    private fun runsText(obj: JSONObject?): String {
+        if (obj == null) return ""
+        val runs = obj.optJSONArray("runs") ?: return obj.optString("simpleText", "")
+        val sb = StringBuilder()
+        for (i in 0 until runs.length()) {
+            sb.append(runs.optJSONObject(i)?.optString("text", "") ?: "")
+        }
+        return sb.toString()
+    }
+
+    /** Text of flex column [index] of a list item. */
+    private fun flexText(item: JSONObject, index: Int): String {
+        val columns = item.optJSONArray("flexColumns") ?: return ""
+        val column = columns.optJSONObject(index) ?: return ""
+        val renderer = column.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+            ?: return ""
+        return runsText(renderer.optJSONObject("text"))
+    }
+
+    /** Artist channel browseId from the first run of flex column 1, if any. */
+    private fun flexChannelId(item: JSONObject): String? {
+        val columns = item.optJSONArray("flexColumns") ?: return null
+        val column = columns.optJSONObject(1) ?: return null
+        val renderer = column.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+            ?: return null
+        val runs = renderer.optJSONObject("text")?.optJSONArray("runs") ?: return null
+        val first = runs.optJSONObject(0) ?: return null
+        return first.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("browseEndpoint")?.optString("browseId")
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    private fun parseDurationMs(text: String): Long {
+        // Flex column 1 is "Artist • Album • 3:45": duration is the
+        // last " • "-separated part that looks like m:ss or h:mm:ss.
+        val parts = text.split(" • ")
+        for (part in parts.asReversed()) {
+            val pieces = part.trim().split(":")
+            if (pieces.size in 2..3 && pieces.all { it.all(Char::isDigit) }) {
+                return try {
+                    var ms = 0L
+                    for (piece in pieces) ms = ms * 60 + piece.toLong()
+                    ms * 1000L
+                } catch (e: Exception) {
+                    0L
+                }
+            }
+        }
+        return 0L
+    }
+
+    private fun bestThumbnail(item: JSONObject): String? {
+        // List items: item.thumbnail.musicThumbnailRenderer.
+        // Two-row tiles: item.thumbnailRenderer.musicThumbnailRenderer.
+        val thumbs = (item.optJSONObject("thumbnail")
+            ?: item.optJSONObject("thumbnailRenderer"))
+            ?.optJSONObject("musicThumbnailRenderer")
+            ?.optJSONObject("thumbnail")
+            ?.optJSONArray("thumbnails") ?: return null
+        var best: JSONObject? = null
+        for (i in 0 until thumbs.length()) {
+            val thumb = thumbs.optJSONObject(i) ?: continue
+            if (best == null || thumb.optInt("width", 0) > best.optInt("width", 0)) {
+                best = thumb
+            }
+        }
+        return best?.optString("url")?.takeIf { it.isNotBlank() }
+    }
+
+    /** Parse one musicResponsiveListItemRenderer into an OnlineTrack. */
+    fun parseTrack(item: JSONObject): OnlineTrack? {
+        val videoId = item.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("watchEndpoint")
+            ?.optString("videoId")
+            ?.takeIf { it.isNotBlank() } ?: return null
+        val title = flexText(item, 0).ifBlank { return null }
+        val second = flexText(item, 1)
+        val secondParts = second.split(" • ")
+        val artist = secondParts.getOrNull(0) ?: ""
+        val album = if (secondParts.size > 2) secondParts[1] else ""
+        val setVideoId = item.optJSONObject("playlistItemData")
+            ?.optString("playlistSetVideoId")
+            ?.takeIf { it.isNotBlank() }
+        return OnlineTrack(
+            videoId = videoId,
+            title = title,
+            artist = artist,
+            album = album,
+            durationMs = parseDurationMs(second),
+            thumbnailUrl = bestThumbnail(item),
+            channelId = flexChannelId(item),
+            setVideoId = setVideoId
+        )
+    }
+
+    /**
+     * Parse one musicTwoRowItemRenderer (home carousels, library
+     * grids, search "Top result" tiles) into an OnlineTrack.
+     * Shape differs from a list item: title/subtitle are runs,
+     * the thumbnail sits under thumbnailRenderer, and the videoId
+     * is under navigationEndpoint.watchEndpoint. Tiles without a
+     * watch endpoint are albums / playlists / artists — not
+     * playable tracks, so they are skipped here (the library
+     * grid parser handles playlist tiles separately). Carousel
+     * song tiles carry no duration, so durationMs is 0.
+     */
+    private fun parseTwoRowTrack(item: JSONObject): OnlineTrack? {
+        val videoId = item.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("watchEndpoint")
+            ?.optString("videoId")
+            ?.takeIf { it.isNotBlank() } ?: return null
+        val title = runsText(item.optJSONObject("title")).ifBlank { return null }
+        val subtitle = runsText(item.optJSONObject("subtitle"))
+        val subtitleParts = subtitle.split(" • ")
+        val artist = subtitleParts.getOrNull(0) ?: ""
+        val album = if (subtitleParts.size > 2) subtitleParts[1] else ""
+        val channelId = item.optJSONObject("subtitle")
+            ?.optJSONArray("runs")?.optJSONObject(0)
+            ?.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("browseEndpoint")?.optString("browseId")
+            ?.takeIf { it.isNotBlank() }
+        return OnlineTrack(
+            videoId = videoId,
+            title = title,
+            artist = artist,
+            album = album,
+            durationMs = parseDurationMs(subtitle),
+            thumbnailUrl = bestThumbnail(item),
+            channelId = channelId
+        )
+    }
+
+    /**
+     * Parse one musicTwoRowItemRenderer playlist / album / artist /
+     * mix card into a tappable tile. These are the cards the
+     * signed-out home is made of (live-verified 2026-12-24: the
+     * first home page is playlist cards with a browseEndpoint,
+     * not tracks with a watchEndpoint). Tiles without a
+     * browseEndpoint are tracks and are handled by
+     * parseTwoRowTrack instead — this function returns null for
+     * them so callers try the track parser first.
+     */
+    private fun parseTwoRowTile(item: JSONObject): OnlineBrowseTile? {
+        val browse = item.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("browseEndpoint") ?: return null
+        val browseId = browse.optString("browseId", "")
+            .takeIf { it.isNotBlank() } ?: return null
+        val title = runsText(item.optJSONObject("title")).ifBlank { return null }
+        val kind = when {
+            browseId.startsWith("VLRD") || browseId.startsWith("RD") -> BrowseTileKind.MIX
+            browseId.startsWith("MPRE") -> BrowseTileKind.ALBUM
+            browseId.startsWith("UC") -> BrowseTileKind.ARTIST
+            browseId.startsWith("VL") || browseId.startsWith("PL") -> BrowseTileKind.PLAYLIST
+            else -> BrowseTileKind.OTHER
+        }
+        return OnlineBrowseTile(
+            browseId = browseId,
+            params = browse.optString("params", "").takeIf { it.isNotBlank() },
+            title = title,
+            subtitle = runsText(item.optJSONObject("subtitle")),
+            thumbnailUrl = bestThumbnail(item),
+            kind = kind
+        )
+    }
+
+    /** Parse one musicTwoRowItemRenderer playlist tile into an OnlinePlaylist. */
+    private fun parseTwoRowPlaylist(item: JSONObject): OnlinePlaylist? {
+        val browseId = item.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("browseEndpoint")
+            ?.optString("browseId")
+            ?.takeIf { it.isNotBlank() } ?: return null
+        // Library playlists arrive as "VLPL…" (or bare "PL…").
+        if (!browseId.startsWith("VL") && !browseId.startsWith("PL")) return null
+        val title = runsText(item.optJSONObject("title")).ifBlank { return null }
+        val subtitle = runsText(item.optJSONObject("subtitle"))
+        val count = subtitle.split(" • ").lastOrNull()
+            ?.filter { it.isDigit() }?.toIntOrNull() ?: 0
+        return OnlinePlaylist(
+            id = stripPlaylistPrefix(browseId),
+            title = title,
+            trackCount = count,
+            thumbnailUrl = bestThumbnail(item)
+        )
+    }
+
+    /**
+     * Last-resort track collector: walk any JSON tree and parse
+     * every list-item / two-row track renderer found anywhere in
+     * it. Used only when the structured parse returns nothing —
+     * YouTube reshuffles its shelf shapes often, and an empty
+     * home with tracks actually present is worse than a flat
+     * shelf with no title. Dedupes by videoId, keeps order.
+     */
+    private fun collectTracksAnywhere(root: JSONObject): List<OnlineTrack> {
+        val found = LinkedHashMap<String, OnlineTrack>()
+        fun walk(value: Any?) {
+            when (value) {
+                is JSONObject -> {
+                    value.optJSONObject("musicResponsiveListItemRenderer")
+                        ?.let { parseTrack(it) }
+                        ?.let { found.putIfAbsent(it.videoId, it) }
+                    value.optJSONObject("musicTwoRowItemRenderer")
+                        ?.let { parseTwoRowTrack(it) }
+                        ?.let { found.putIfAbsent(it.videoId, it) }
+                    val keys = value.keys()
+                    while (keys.hasNext()) walk(value.opt(keys.next()))
+                }
+                is JSONArray -> {
+                    for (i in 0 until value.length()) walk(value.opt(i))
+                }
+            }
+        }
+        walk(root)
+        return found.values.toList()
+    }
+
+    private fun parseShelf(renderer: JSONObject, fallbackTitle: String = ""): OnlineShelf? {
+        val title = runsText(
+            renderer.optJSONObject("header")
+                ?.optJSONObject("musicCarouselShelfBasicHeaderRenderer")
+                ?.optJSONObject("title")
+        ).ifBlank {
+            runsText(renderer.optJSONObject("title"))
+        }.ifBlank { fallbackTitle }.ifBlank { "Featured" }
+        val contents = renderer.optJSONArray("contents") ?: return null
+        val tracks = ArrayList<OnlineTrack>()
+        val tiles = ArrayList<OnlineBrowseTile>()
+        for (i in 0 until contents.length()) {
+            val entry = contents.optJSONObject(i) ?: continue
+            // Home carousels: two-row tiles. Home lists and search
+            // shelves: responsive list items. Both are playable —
+            // and a two-row tile without a watch endpoint is a
+            // playlist / album / artist card, kept as a tile
+            // instead of dropped (the old code dropped every card,
+            // so a home made only of cards parsed to zero shelves).
+            entry.optJSONObject("musicTwoRowItemRenderer")?.let { twoRow ->
+                parseTwoRowTrack(twoRow)?.let { tracks.add(it) }
+                    ?: parseTwoRowTile(twoRow)?.let { tiles.add(it) }
+            } ?: entry.optJSONObject("musicResponsiveListItemRenderer")
+                ?.let { parseTrack(it) }?.let { tracks.add(it) }
+        }
+        return if (tracks.isEmpty() && tiles.isEmpty()) null
+        else OnlineShelf(title, tracks, tiles)
+    }
+
+    /** Shelves inside a sectionListRenderer's contents array. */
+    private fun parseShelves(sectionContents: JSONArray): List<OnlineShelf> {
+        val shelves = ArrayList<OnlineShelf>()
+        // Search wraps its single rows in one itemSectionRenderer
+        // each: merge them into one shelf instead of one titled
+        // shelf per row.
+        val itemSectionTracks = ArrayList<OnlineTrack>()
+        for (i in 0 until sectionContents.length()) {
+            val entry = sectionContents.optJSONObject(i) ?: continue
+            entry.optJSONObject("musicShelfRenderer")?.let { parseShelf(it) }
+                ?.let { shelves.add(it) }
+            entry.optJSONObject("musicCarouselShelfRenderer")?.let { parseShelf(it) }
+                ?.let { shelves.add(it) }
+            // Immersive hero carousel: same contents shape as a
+            // normal carousel (kept for forward-compatibility).
+            entry.optJSONObject("musicImmersiveCarouselShelfRenderer")
+                ?.let { parseShelf(it) }?.let { shelves.add(it) }
+            // A shelf may itself be wrapped in a sectionListRenderer
+            // (nested sections): recurse instead of dropping it.
+            entry.optJSONObject("sectionListRenderer")
+                ?.optJSONArray("contents")
+                ?.let { shelves.addAll(parseShelves(it)) }
+            // Search wraps single rows in itemSectionRenderer, and
+            // the top result in musicCardShelfRenderer: both hold
+            // list items directly, not a nested shelf.
+            entry.optJSONObject("itemSectionRenderer")
+                ?.optJSONArray("contents")?.let { inner ->
+                    for (j in 0 until inner.length()) {
+                        val sub = inner.optJSONObject(j) ?: continue
+                        sub.optJSONObject("musicResponsiveListItemRenderer")
+                            ?.let { parseTrack(it) }?.let { itemSectionTracks.add(it) }
+                        sub.optJSONObject("musicShelfRenderer")
+                            ?.let { parseShelf(it) }?.let { shelves.add(it) }
+                        sub.optJSONObject("musicCarouselShelfRenderer")
+                            ?.let { parseShelf(it) }?.let { shelves.add(it) }
+                    }
+                }
+            entry.optJSONObject("musicCardShelfRenderer")
+                ?.optJSONArray("contents")?.let { inner ->
+                    val tracks = ArrayList<OnlineTrack>()
+                    for (j in 0 until inner.length()) {
+                        inner.optJSONObject(j)
+                            ?.optJSONObject("musicResponsiveListItemRenderer")
+                            ?.let { parseTrack(it) }?.let { tracks.add(it) }
+                    }
+                    if (tracks.isNotEmpty()) shelves.add(OnlineShelf("Top result", tracks))
+                }
+        }
+        if (itemSectionTracks.isNotEmpty()) {
+            shelves.add(OnlineShelf("Results", itemSectionTracks))
+        }
+        return shelves
+    }
+
+    /**
+     * Every sectionListRenderer contents array in a browse
+     * response: the single-column tab list, and — for playlist /
+     * mix pages — the two-column primary/secondary lists.
+     * The old code only looked at single-column tabs, so browsing
+     * a playlist card (VLRD…) returned nothing structured even
+     * though its tracks sit under
+     * twoColumnBrowseResultsRenderer.secondaryContents.
+     */
+    private fun sectionListContentsAll(response: JSONObject): List<JSONArray> {
+        val found = ArrayList<JSONArray>()
+        val contents = response.optJSONObject("contents") ?: return found
+        contents.optJSONObject("singleColumnBrowseResultsRenderer")
+            ?.optJSONArray("tabs")?.let { tabs ->
+                for (i in 0 until tabs.length()) {
+                    tabs.optJSONObject(i)
+                        ?.optJSONObject("tabRenderer")
+                        ?.optJSONObject("content")
+                        ?.optJSONObject("sectionListRenderer")
+                        ?.optJSONArray("contents")
+                        ?.let { found.add(it) }
+                }
+            }
+        contents.optJSONObject("twoColumnBrowseResultsRenderer")?.let { two ->
+            for (key in listOf("primaryContents", "secondaryContents")) {
+                two.optJSONObject(key)
+                    ?.optJSONObject("sectionListRenderer")
+                    ?.optJSONArray("contents")
+                    ?.let { found.add(it) }
+            }
+        }
+        // Search answers under tabbedSearchResultsRenderer, not
+        // single-column tabs: same sectionListRenderer shape.
+        contents.optJSONObject("tabbedSearchResultsRenderer")
+            ?.optJSONArray("tabs")?.let { tabs ->
+                for (i in 0 until tabs.length()) {
+                    tabs.optJSONObject(i)
+                        ?.optJSONObject("tabRenderer")
+                        ?.optJSONObject("content")
+                        ?.optJSONObject("sectionListRenderer")
+                        ?.optJSONArray("contents")
+                        ?.let { found.add(it) }
+                }
+            }
+        return found
+    }
+
+    /** The sectionListRenderer object of a browse response (for its continuation token). */
+    private fun homeSectionList(response: JSONObject): JSONObject? {
+        val contents = response.optJSONObject("contents") ?: return null
+        contents.optJSONObject("singleColumnBrowseResultsRenderer")
+            ?.optJSONArray("tabs")?.let { tabs ->
+                for (i in 0 until tabs.length()) {
+                    val section = tabs.optJSONObject(i)
+                        ?.optJSONObject("tabRenderer")
+                        ?.optJSONObject("content")
+                        ?.optJSONObject("sectionListRenderer")
+                    if (section != null) return section
+                }
+            }
+        return null
+    }
+
+    /** Continuation token of a section list, "" when there is none. */
+    private fun sectionContinuation(section: JSONObject?): String {
+        val continuations = section?.optJSONArray("continuations") ?: return ""
+        return continuations.optJSONObject(0)
+            ?.optJSONObject("nextContinuationData")
+            ?.optString("continuation", "") ?: ""
+    }
+
+    /**
+     * Contents of a browse-continuation response, in either shape
+     * YouTube uses: continuationContents.sectionListContinuation,
+     * or a fresh single-column tab list.
+     */
+    private fun continuationContents(response: JSONObject): JSONArray? {
+        val cont = response.optJSONObject("continuationContents")
+        cont?.optJSONObject("sectionListContinuation")
+            ?.optJSONArray("contents")?.let { return it }
+        // Playlist shelves continue under
+        // musicPlaylistShelfContinuation (items + its own
+        // continuations token) — wrap it as a one-entry
+        // section list so callers can parse it uniformly.
+        cont?.optJSONObject("musicPlaylistShelfContinuation")?.let { shelfCont ->
+            val items = shelfCont.optJSONArray("contents") ?: return@let
+            val shelf = JSONObject()
+                .put("musicPlaylistShelfRenderer", JSONObject()
+                    .put("contents", items)
+                    .apply {
+                        shelfCont.optJSONArray("continuations")?.let {
+                            put("continuations", it)
+                        }
+                    })
+            return JSONArray().put(shelf)
+        }
+        val tabs = response.optJSONObject("contents")
+            ?.optJSONObject("singleColumnBrowseResultsRenderer")
+            ?.optJSONArray("tabs") ?: return null
+        for (i in 0 until tabs.length()) {
+            val contents = tabs.optJSONObject(i)
+                ?.optJSONObject("tabRenderer")
+                ?.optJSONObject("content")
+                ?.optJSONObject("sectionListRenderer")
+                ?.optJSONArray("contents")
+            if (contents != null) return contents
+        }
+        return null
+    }
+
+    /** Continuation token on a shelf renderer, "" when there is none. */
+    private fun shelfContinuation(shelf: JSONObject?): String {
+        val continuations = shelf?.optJSONArray("continuations") ?: return ""
+        return continuations.optJSONObject(0)
+            ?.optJSONObject("nextContinuationData")
+            ?.optString("continuation", "") ?: ""
+    }
+
+    /**
+     * One browse-continuation page's contents, or null.
+     * 0.5.40: playlists and library grids are paged — the
+     * first page alone silently drops everything past it
+     * (Liked Music, long playlists). Callers loop this,
+     * bounded, until the token runs out.
+     */
+    private suspend fun browseContinuationPage(
+        token: String,
+        auth: OnlineAuthState
+    ): JSONArray? = withContext(Dispatchers.IO) {
+        val outcome = postDetailed(
+            "browse", contextJson(auth).put("continuation", token), auth
+        )
+        val json = outcome.json ?: return@withContext null
+        continuationContents(json)
+    }
+
+    /**
+     * The sectionListRenderer contents of a browse response.
+     * The tab is found by scanning tabs for the first one whose
+     * content is a sectionListRenderer — NOT tabs[0] by position,
+     * because YouTube reorders tabs and a positional pick breaks
+     * silently when the first tab is something else.
+     */
+    private fun sectionListContents(response: JSONObject): JSONArray? =
+        sectionListContentsAll(response).firstOrNull()
+
+    // ---- Home / search ----
+
+    /**
+     * YouTube Music home shelves, with the diagnosis.
+     *
+     * ROOT CAUSE of the 2026-12-24 live failure (verified with a
+     * live unauthenticated probe, same request Hibiki sends):
+     * the first home page is NOT a track list. For a signed-out /
+     * new / low-history account it is playlist and album CARDS
+     * (musicTwoRowItemRenderer with a browseEndpoint, no
+     * watchEndpoint). The old home() only kept playable tracks
+     * and dropped every card, so a successful HTTP 200 parsed to
+     * zero shelves — and the JSON walker could not help either,
+     * because there is no track renderer in the page at all.
+     * Retry then re-ran the same request and got the same empty
+     * parse, so it looked dead. On top of that the request
+     * failure itself was invisible: post() collapsed transport,
+     * HTTP errors and bad JSON into one null.
+     *
+     * This version: keeps the cards as tappable tiles, follows
+     * one section continuation when the first page has no tracks,
+     * falls back to the Top-songs feed (FEmusic_charts, which
+     * does return tracks signed-out), detects a signed-out
+     * answer to a signed-in request (logged_in=0), and returns
+     * the fresh visitorData so the caller can persist it — the
+     * guest / temporary session is bootstrapped from the very
+     * first browse call, no sign-in needed.
+     */
+    suspend fun homeDetailed(
+        auth: OnlineAuthState,
+        browseId: String = "FEmusic_home",
+        allowChartsFallback: Boolean = true
+    ): HomeLoadResult = withContext(Dispatchers.IO) {
+        val body = contextJson(auth).put("browseId", browseId)
+        val outcome = postDetailed("browse", body, auth)
+        if (outcome.transportError != null) {
+            return@withContext HomeLoadResult(
+                emptyList(), HomeProblem.TRANSPORT,
+                "No connection (${outcome.transportError}).",
+                null, "", outcome.status
+            )
+        }
+        if (outcome.status != HttpURLConnection.HTTP_OK || outcome.json == null) {
+            return@withContext HomeLoadResult(
+                emptyList(), HomeProblem.HTTP_ERROR,
+                if (outcome.status > 0) "YouTube returned HTTP ${outcome.status}."
+                else "YouTube returned an unreadable response.",
+                null, "", outcome.status
+            )
+        }
+        val response = outcome.json
+        val loggedIn = loggedInFlag(response)
+        val visitorData = responseVisitorData(response)
+        val shelves = ArrayList<OnlineShelf>()
+        for (contents in sectionListContentsAll(response)) {
+            shelves.addAll(parseShelves(contents))
+        }
+        val trackCount = shelves.sumOf { it.tracks.size }
+        if (trackCount == 0) {
+            // One continuation page, bounded: the signed-out home
+            // continuation is a dead end (live-verified: it returns
+            // an empty tab), so one try is enough and we never loop.
+            val token = sectionContinuation(homeSectionList(response))
+            if (token.isNotBlank()) {
+                val contOutcome = postDetailed(
+                    "browse", contextJson(auth).put("continuation", token), auth
+                )
+                val contJson = contOutcome.json
+                if (contOutcome.status == HttpURLConnection.HTTP_OK && contJson != null) {
+                    continuationContents(contJson)?.let { shelves.addAll(parseShelves(it)) }
+                }
+            }
+        }
+        if (shelves.sumOf { it.tracks.size } == 0 && allowChartsFallback &&
+            browseId == "FEmusic_home"
+        ) {
+            // The home feed has no playable tracks for this
+            // account right now (cards only). Top songs is a real
+            // track feed even signed-out — show that instead of a
+            // blank screen, and say so.
+            val charts = homeDetailed(auth, "FEmusic_charts", allowChartsFallback = false)
+            if (charts.shelves.sumOf { it.tracks.size } > 0) {
+                return@withContext charts.copy(
+                    problem = HomeProblem.NONE,
+                    detail = "Home had no songs to show for this account, " +
+                        "so here are the Top songs instead.",
+                    loggedIn = loggedIn,
+                    visitorData = visitorData.ifBlank { charts.visitorData },
+                    usedChartsFallback = true
+                )
+            }
+        }
+        val finalTracks = shelves.sumOf { it.tracks.size }
+        val finalTiles = shelves.sumOf { it.tiles.size }
+        val problem = when {
+            auth.signedIn && loggedIn == false -> HomeProblem.SIGNED_OUT_RESPONSE
+            finalTracks == 0 && finalTiles > 0 -> HomeProblem.EMPTY_CARDS_ONLY
+            finalTracks == 0 -> HomeProblem.EMPTY_NO_TRACKS
+            else -> HomeProblem.NONE
+        }
+        val detail = when (problem) {
+            HomeProblem.NONE -> "${shelves.size} shelves, $finalTracks songs."
+            HomeProblem.SIGNED_OUT_RESPONSE ->
+                "YouTube answered as signed-out even though Hibiki " +
+                    "is signed in — the session was rejected or expired."
+            HomeProblem.EMPTY_CARDS_ONLY ->
+                "Home returned $finalTiles playlist/album cards and " +
+                    "no songs. Tap a card to open it, or try Search."
+            HomeProblem.EMPTY_NO_TRACKS ->
+                "Home returned ${shelves.size} shelves with no songs in them."
+            else -> "Home returned ${shelves.size} shelves, $finalTracks songs."
+        }
+        HomeLoadResult(
+            shelves, problem, detail, loggedIn, visitorData,
+            outcome.status, usedChartsFallback = false
+        )
+    }
+
+    /** YouTube Music home shelves (Quick picks, etc.). Signed-out works. */
+    suspend fun home(auth: OnlineAuthState): List<OnlineShelf> =
+        homeDetailed(auth).shelves
+
+    /**
+     * Tracks behind any browse id: a playlist / mix / album /
+     * artist card from a home shelf, a chart feed, or a playlist
+     * id. Sends the browseId (and params) as-is — VLRD… mix ids
+     * must NOT get a VL prefix. Handles both the single-column
+     * tab shape and the two-column shape playlist pages use
+     * (secondaryContents), which the old sectionListContents
+     * never looked at.
+     */
+    suspend fun browseTracks(
+        browseId: String,
+        params: String?,
+        auth: OnlineAuthState
+    ): List<OnlineTrack> = withContext(Dispatchers.IO) {
+        val body = contextJson(auth).put("browseId", browseId)
+        if (!params.isNullOrBlank()) body.put("params", params)
+        val outcome = postDetailed("browse", body, auth)
+        val response = outcome.json ?: return@withContext emptyList()
+        val tracks = ArrayList<OnlineTrack>()
+        for (contents in sectionListContentsAll(response)) {
+            for (shelf in parseShelves(contents)) tracks.addAll(shelf.tracks)
+            // Playlist rows live under musicPlaylistShelfRenderer.
+            for (i in 0 until contents.length()) {
+                val entry = contents.optJSONObject(i) ?: continue
+                val shelf = entry.optJSONObject("musicPlaylistShelfRenderer")
+                    ?: continue
+                val items = shelf.optJSONArray("contents") ?: continue
+                for (j in 0 until items.length()) {
+                    items.optJSONObject(j)
+                        ?.optJSONObject("musicResponsiveListItemRenderer")
+                        ?.let { parseTrack(it) }?.let { tracks.add(it) }
+                }
+            }
+        }
+        if (tracks.isNotEmpty()) return@withContext tracks
+        collectTracksAnywhere(response)
+    }
+
+    /** Search YouTube Music; returns track shelves flattened to tracks. */
+    suspend fun search(query: String, auth: OnlineAuthState): List<OnlineTrack> =
+        searchDetailed(query, auth).tracks
+
+    /**
+     * Search with the diagnosis. Search is the part that already
+     * worked live (verified 2026-12-24: a signed-out search
+     * returns 19 list rows, HTTP 200) — the old code just hid its
+     * failures the same way home did, and ran even offline.
+     */
+    suspend fun searchDetailed(
+        query: String,
+        auth: OnlineAuthState
+    ): SearchLoadResult = withContext(Dispatchers.IO) {
+        val body = contextJson(auth).put("query", query)
+        val outcome = postDetailed("search", body, auth)
+        if (outcome.transportError != null) {
+            return@withContext SearchLoadResult(
+                emptyList(), HomeProblem.TRANSPORT,
+                "No connection (${outcome.transportError}).", "", outcome.status
+            )
+        }
+        if (outcome.status != HttpURLConnection.HTTP_OK || outcome.json == null) {
+            return@withContext SearchLoadResult(
+                emptyList(), HomeProblem.HTTP_ERROR,
+                if (outcome.status > 0) "YouTube returned HTTP ${outcome.status}."
+                else "YouTube returned an unreadable response.",
+                "", outcome.status
+            )
+        }
+        val response = outcome.json
+        val tracks = ArrayList<OnlineTrack>()
+        for (contents in sectionListContentsAll(response)) {
+            for (shelf in parseShelves(contents)) tracks.addAll(shelf.tracks)
+        }
+        if (tracks.isNotEmpty()) {
+            return@withContext SearchLoadResult(
+                tracks, HomeProblem.NONE,
+                "${tracks.size} results.", responseVisitorData(response), outcome.status
+            )
+        }
+        val walked = collectTracksAnywhere(response)
+        SearchLoadResult(
+            walked, HomeProblem.NONE,
+            if (walked.isEmpty()) "No results for \"$query\"."
+            else "${walked.size} results.",
+            responseVisitorData(response), outcome.status
+        )
+    }
+
+    /** Tracks of a YouTube Music playlist (playlistId with or without the "VL" prefix). */
+    suspend fun getPlaylist(
+        playlistId: String,
+        auth: OnlineAuthState
+    ): List<OnlineTrack> = withContext(Dispatchers.IO) {
+        val body = contextJson(auth).put("browseId", playlistBrowseId(playlistId))
+        val response = post("browse", body, auth) ?: return@withContext emptyList()
+        val tracks = ArrayList<OnlineTrack>()
+        // Collect playlist rows from one page of section-list
+        // contents; returns the page's continuation token (""
+        // when the playlist ends here).
+        fun collectFrom(contents: JSONArray): String {
+            var token = ""
+            for (i in 0 until contents.length()) {
+                val entry = contents.optJSONObject(i) ?: continue
+                // Playlist rows live under musicPlaylistShelfRenderer;
+                // some playlists arrive as a plain musicShelfRenderer.
+                val shelf = entry.optJSONObject("musicPlaylistShelfRenderer")
+                    ?: entry.optJSONObject("musicShelfRenderer")
+                    ?: continue
+                shelfContinuation(shelf).takeIf { it.isNotBlank() }?.let { token = it }
+                val items = shelf.optJSONArray("contents") ?: continue
+                for (j in 0 until items.length()) {
+                    val item = items.optJSONObject(j)
+                        ?.optJSONObject("musicResponsiveListItemRenderer") ?: continue
+                    parseTrack(item)?.let { tracks.add(it) }
+                }
+            }
+            return token
+        }
+        var token = ""
+        // All section lists (single-column tabs AND two-column
+        // primary/secondary): playlist rows sit under
+        // musicPlaylistShelfRenderer in secondaryContents.
+        for (contents in sectionListContentsAll(response)) {
+            collectFrom(contents).takeIf { it.isNotBlank() }?.let { token = it }
+        }
+        // 0.5.40: follow the shelf continuation (bounded, 4
+        // pages) — a long playlist / Liked Music used to stop
+        // at the first page and silently lose the rest.
+        var pages = 0
+        while (token.isNotBlank() && pages < 4) {
+            pages++
+            val next = browseContinuationPage(token, auth) ?: break
+            token = collectFrom(next)
+        }
+        if (tracks.isNotEmpty()) return@withContext tracks
+        collectTracksAnywhere(response)
+    }
+
+    /**
+     * The signed-in user's YouTube playlists (browse
+     * FEmusic_liked_playlists, ytmusicapi get_library_playlists).
+     * Returns an empty list when signed out or on any failure.
+     */
+    suspend fun getUserPlaylists(auth: OnlineAuthState): List<OnlinePlaylist> =
+        withContext(Dispatchers.IO) {
+            if (!auth.hasSapCookie) return@withContext emptyList()
+            val body = contextJson(auth).put("browseId", "FEmusic_liked_playlists")
+            val response = post("browse", body, auth) ?: return@withContext emptyList()
+            val contents = sectionListContents(response)
+                ?: return@withContext emptyList()
+            val playlists = ArrayList<OnlinePlaylist>()
+            // The gridRenderer holds the playlist tiles (the first
+            // item is the "New playlist" button, skipped because it
+            // has no browseId). ytmusicapi skips items[0] the same way.
+            for (i in 0 until contents.length()) {
+                val entry = contents.optJSONObject(i) ?: continue
+                val grid = entry.optJSONObject("gridRenderer")
+                    ?: entry.optJSONObject("itemSectionRenderer")
+                        ?.optJSONArray("contents")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("gridRenderer")
+                    ?: continue
+                val items = grid.optJSONArray("items") ?: continue
+                for (j in 0 until items.length()) {
+                    items.optJSONObject(j)
+                        ?.optJSONObject("musicTwoRowItemRenderer")
+                        ?.let { parseTwoRowPlaylist(it) }
+                        ?.let { playlists.add(it) }
+                }
+            }
+            playlists
+        }
+
+    /** Liked albums as playlist-like entries (id = "MPRE..."). */
+    suspend fun getLikedAlbums(auth: OnlineAuthState): List<OnlinePlaylist> =
+        withContext(Dispatchers.IO) {
+            if (!auth.hasSapCookie) return@withContext emptyList()
+            val body = contextJson(auth).put("browseId", "FEmusic_liked_albums")
+            val response = post("browse", body, auth) ?: return@withContext emptyList()
+            val albums = LinkedHashMap<String, OnlinePlaylist>()
+            fun walk(value: Any?) {
+                if (value is JSONArray) {
+                    for (i in 0 until value.length()) walk(value.opt(i))
+                } else if (value is JSONObject) {
+                    value.optJSONObject("musicTwoRowItemRenderer")?.let { item ->
+                        val id = item.optJSONObject("navigationEndpoint")
+                            ?.optJSONObject("browseEndpoint")
+                            ?.optString("browseId").orEmpty()
+                        val title = runsText(item.optJSONObject("title"))
+                        if (id.startsWith("MPRE") && title.isNotBlank()) {
+                            albums[id] = OnlinePlaylist(
+                                id = id, title = title, trackCount = 0,
+                                thumbnailUrl = bestThumbnail(item)
+                            )
+                        }
+                    }
+                    val keys = value.keys()
+                    while (keys.hasNext()) walk(value.opt(keys.next()))
+                }
+            }
+            walk(response)
+            albums.values.toList()
+        }
+
+    // ---- Signed-in library (0.5.33) ----
+
+    /**
+     * The signed-in account's YouTube Music library, as the
+     * real app's Library tab shows it: Liked Music (auto
+     * playlist), the user's playlists, and subscribed artists.
+     *
+     * LIVE-STATUS (honest): the browse shapes were probed
+     * signed-out only (FEmusic_library_landing and
+     * FEmusic_liked_playlists answer 200 with an empty,
+     * signed-out body; FEmusic_library / FEsubscriptions
+     * answer HTTP 400 signed-out). The signed-in parse below
+     * is defensive — it reuses the same shelf / two-row /
+     * grid parsers the home and playlist code already use, so
+     * a reshuffled signed-in answer degrades to fewer rows
+     * instead of a crash — but a signed-in library was NOT
+     * live-verified here (no account session available).
+     * Guest mode must never call this: [libraryDetailed]
+     * returns [signedIn]=false immediately when there is no
+     * SAP cookie, and the UI shows a sign-in prompt instead.
+     */
+    suspend fun libraryDetailed(auth: OnlineAuthState): OnlineLibraryResult =
+        withContext(Dispatchers.IO) {
+            if (!auth.hasSapCookie) {
+                return@withContext OnlineLibraryResult(
+                    signedIn = false,
+                    playlists = emptyList(),
+                    artists = emptyList(),
+                    detail = "Sign in to see your library."
+                )
+            }
+            val playlists = ArrayList<OnlinePlaylist>()
+            val artists = ArrayList<OnlineArtist>()
+            // 1) Library landing page: playlists grid + artists.
+            val landing = post(
+                "browse",
+                contextJson(auth).put("browseId", "FEmusic_library_landing"), auth
+            )
+            if (landing != null) {
+                for (contents in sectionListContentsAll(landing)) {
+                    for (i in 0 until contents.length()) {
+                        val entry = contents.optJSONObject(i) ?: continue
+                        val grid = entry.optJSONObject("gridRenderer")
+                            ?: entry.optJSONObject("itemSectionRenderer")
+                                ?.optJSONArray("contents")
+                                ?.optJSONObject(0)
+                                ?.optJSONObject("gridRenderer")
+                        if (grid != null) {
+                            val items = grid.optJSONArray("items") ?: JSONArray()
+                            for (j in 0 until items.length()) {
+                                val twoRow = items.optJSONObject(j)
+                                    ?.optJSONObject("musicTwoRowItemRenderer")
+                                    ?: continue
+                                parseTwoRowPlaylist(twoRow)?.let { playlists.add(it) }
+                                    ?: parseTwoRowArtist(twoRow)?.let { artists.add(it) }
+                            }
+                        }
+                        // Shelves on the landing page hold the same
+                        // tiles (parseShelves keeps them as tiles).
+                        for (shelf in parseShelves(JSONArray().put(entry))) {
+                            for (tile in shelf.tiles) {
+                                if (tile.kind == BrowseTileKind.PLAYLIST) {
+                                    playlists.add(
+                                        OnlinePlaylist(
+                                            stripPlaylistPrefix(tile.browseId),
+                                            tile.title, 0, tile.thumbnailUrl
+                                        )
+                                    )
+                                } else if (tile.kind == BrowseTileKind.ARTIST) {
+                                    artists.add(
+                                        OnlineArtist(
+                                            tile.browseId, tile.title,
+                                            tile.subtitle, tile.thumbnailUrl
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 2) The full playlist list (same source as the home
+            // "Your playlists" section): merge, deduped by id.
+            val knownIds = playlists.map { it.id }.toHashSet()
+            for (playlist in getUserPlaylists(auth)) {
+                if (knownIds.add(playlist.id)) playlists.add(playlist)
+            }
+            // 3) Subscriptions feed: the subscribed artists.
+            // FEsubscriptions answers 400 signed-out; signed-in
+            // it returns the channel list. A failure here is
+            // ignored — the landing page already found artists.
+            runCatching {
+                val subs = post(
+                    "browse",
+                    contextJson(auth).put("browseId", "FEsubscriptions"), auth
+                )
+                if (subs != null) {
+                    for (contents in sectionListContentsAll(subs)) {
+                        for (shelf in parseShelves(contents)) {
+                            for (tile in shelf.tiles) {
+                                if (tile.kind == BrowseTileKind.ARTIST &&
+                                    artists.none { it.browseId == tile.browseId }
+                                ) {
+                                    artists.add(
+                                        OnlineArtist(
+                                            tile.browseId, tile.title,
+                                            tile.subtitle, tile.thumbnailUrl
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    for (artist in collectArtistsAnywhere(subs)) {
+                        if (artists.none { it.browseId == artist.browseId }) {
+                            artists.add(artist)
+                        }
+                    }
+                }
+            }
+            OnlineLibraryResult(
+                signedIn = true,
+                playlists = playlists.distinctBy { it.id },
+                artists = artists.distinctBy { it.browseId },
+                detail = if (playlists.isEmpty() && artists.isEmpty()) {
+                    "Your library came back empty — try Refresh, " +
+                        "or check your playlists on YouTube Music."
+                } else {
+                    "${playlists.size} playlists, ${artists.size} artists."
+                }
+            )
+        }
+
+    /** Parse one musicTwoRowItemRenderer artist tile (browseId UC…). */
+    private fun parseTwoRowArtist(item: JSONObject): OnlineArtist? {
+        val browseId = item.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("browseEndpoint")
+            ?.optString("browseId")
+            ?.takeIf { it.isNotBlank() } ?: return null
+        if (!browseId.startsWith("UC")) return null
+        val name = runsText(item.optJSONObject("title")).ifBlank { return null }
+        return OnlineArtist(
+            browseId = browseId,
+            name = name,
+            subscriberCount = runsText(item.optJSONObject("subtitle")),
+            thumbnailUrl = bestThumbnail(item)
+        )
+    }
+
+    /** Last-resort artist collector for a subscriptions answer. */
+    private fun collectArtistsAnywhere(root: JSONObject): List<OnlineArtist> {
+        val found = LinkedHashMap<String, OnlineArtist>()
+        fun walk(value: Any?) {
+            when (value) {
+                is JSONObject -> {
+                    value.optJSONObject("musicTwoRowItemRenderer")
+                        ?.let { parseTwoRowArtist(it) }
+                        ?.let { found.putIfAbsent(it.browseId, it) }
+                    val keys = value.keys()
+                    while (keys.hasNext()) walk(value.opt(keys.next()))
+                }
+                is JSONArray -> {
+                    for (i in 0 until value.length()) walk(value.opt(i))
+                }
+            }
+        }
+        walk(root)
+        return found.values.toList()
+    }
+
+    // ---- Playback: resolve a playable audio stream ----
+
+    // ---- Playback: resolved-stream cache (Metrolist strategy) ----
+    //
+    // Metrolist's DefaultStreamResolver keeps resolved streams in
+    // a bounded cache (64 entries, expiry safety window 10 s) so
+    // a track tapped twice, a queue re-resolve, or the next
+    // track in the same session does not pay for another player
+    // round-trip. Hibiki does the same, in-memory only: a
+    // resolved direct URL is good for ~4 h (the same age limit
+    // MainActivity already uses for re-resolving queue items),
+    // minus the 10 s safety window. Guest (anonymous) and
+    // account results are cached separately — the account
+    // WEB_REMIX attempt can answer differently.
+    private data class CachedStream(val stream: OnlineStream, val resolvedAtMs: Long)
+
+    private const val STREAM_CACHE_MAX_ENTRIES = 64
+    private const val STREAM_CACHE_TTL_MS = 4L * 60L * 60L * 1000L - 10_000L
+
+    private val streamCache = LinkedHashMap<String, CachedStream>()
+
+    @Synchronized
+    private fun streamCacheGet(videoId: String, signedIn: Boolean): OnlineStream? {
+        val now = System.currentTimeMillis()
+        val keys = listOf(videoId, "$videoId|acct")
+        for (key in keys) {
+            if (!signedIn && key.endsWith("|acct")) continue
+            val cached = streamCache[key] ?: continue
+            if (now - cached.resolvedAtMs < STREAM_CACHE_TTL_MS) return cached.stream
+            streamCache.remove(key)
+        }
+        return null
+    }
+
+    @Synchronized
+    private fun streamCachePut(videoId: String, signed: Boolean, stream: OnlineStream) {
+        val key = if (signed) "$videoId|acct" else videoId
+        streamCache[key] = CachedStream(stream, System.currentTimeMillis())
+        while (streamCache.size > STREAM_CACHE_MAX_ENTRIES) {
+            streamCache.remove(streamCache.keys.first())
+        }
+    }
+
+    /**
+     * Metrolist's failed-profile exclusion
+     * (DefaultStreamResolver.reportPlaybackFailure, in-tree,
+     * GPL-3.0): when the PLAYER reports that a resolved URL
+     * failed (HTTP 403, dead URL, decode error), the client
+     * that produced it is excluded for this videoId for 120 s
+     * and the cached URL is evicted — the next resolve then
+     * uses a DIFFERENT client instead of handing the player
+     * the same dead URL again. The old code never told the
+     * resolver about player failures at all: a dead cached
+     * URL was served again on every retry, the player skipped
+     * it, and the user saw the song "not play" while Next
+     * (which re-resolved) worked. [lastClientByVideo] remembers
+     * which client produced the URL the player is now using,
+     * so PlaybackService can report the failure without
+     * knowing the resolver's internals.
+     */
+    private const val FAILED_CLIENT_TTL_MS = 120_000L
+    private val failedClients = LinkedHashMap<String, MutableMap<String, Long>>()
+    private val lastClientByVideo = LinkedHashMap<String, String>()
+
+    @Synchronized
+    fun reportPlaybackFailure(videoId: String, clientTag: String? = null) {
+        streamCache.keys.removeAll { it == videoId || it == "$videoId|acct" }
+        val tag = clientTag ?: lastClientByVideo[videoId] ?: return
+        val perVideo = failedClients.getOrPut(videoId) { LinkedHashMap() }
+        perVideo[tag] = System.currentTimeMillis() + FAILED_CLIENT_TTL_MS
+    }
+
+    /** Clear a video's failure state (e.g. the user tapped Retry). */
+    @Synchronized
+    fun clearPlaybackFailures(videoId: String) {
+        streamCache.keys.removeAll { it == videoId || it == "$videoId|acct" }
+        failedClients.remove(videoId)
+    }
+
+    @Synchronized
+    private fun failedClientTags(videoId: String): Set<String> {
+        val now = System.currentTimeMillis()
+        val perVideo = failedClients[videoId] ?: return emptySet()
+        perVideo.entries.removeAll { it.value <= now }
+        if (perVideo.isEmpty()) failedClients.remove(videoId)
+        return perVideo.keys.toSet()
+    }
+
+    /** Single-flight dedup (Metrolist's flights map, simplified):
+     * two concurrent resolves for the same video share one
+     * in-flight result instead of racing YouTube twice. */
+    private val inFlightResolves =
+        LinkedHashMap<String, kotlinx.coroutines.CompletableDeferred<StreamResult>>()
+
+    /** A chain outcome: the resolve result plus whether the winning attempt used the account. */
+    private data class ChainOutcome(
+        val result: StreamResult,
+        val signed: Boolean,
+        /** Which client produced the winning URL ("v102", "android", "web", …). */
+        val clientTag: String? = null
+    )
+
+    /**
+     * Resolve a direct audio stream URL for a track, with the
+     * reason when it fails (see StreamProblem) instead of a bare
+     * null the UI could only blame on "ciphered".
+     *
+     * THE STS FIX (live-verified 2026-12-24): the WEB_REMIX
+     * player returns UNPLAYABLE ("The page needs to be reloaded")
+     * with ZERO formats when the request has no
+     * signatureTimestamp. [sts] is the current sts from base.js
+     * (OnlineStsStore.signatureTimestamp, cached 24 h, with a
+     * last-known fallback) — with it the same request returns
+     * playability OK and direct audio URLs. Pass 0 to use the
+     * cached/fallback sts without a network fetch.
+     * Prefers Opus (itag 251), then AAC (itag 140), then the
+     * highest-bitrate audio-only format with a direct URL.
+     *
+     * 0.5.33 ANDROID FALLBACK: when the WEB_REMIX answer is
+     * CIPHERED_ONLY, the same videoId is retried with the
+     * ANDROID player client, which returns direct URLs for
+     * those tracks (live-probed, see the file header). Only if
+     * BOTH clients answer ciphered-only does the caller get
+     * CIPHERED_ONLY back.
+     *
+     * 0.5.34 VISIONOS FIRST (InterTune lesson, live-probed
+     * 2026-12-24 — see the VISIONOS comment above): the chain
+     * is now VISIONOS 1.02 → VISIONOS 1.04 → VISIONOS Safari
+     * → ANDROID → WEB_REMIX (account, last resort). Audio is
+     * asked signed-out first even while signed in; the account
+     * is only used for library / likes / playlists, and for
+     * playback when every anonymous way was refused.
+     *
+     * 0.5.38 — METROLIST'S RESOLVER STRATEGY, ported from
+     * DefaultStreamResolver.kt (in-tree, GPL-3.0; the actual
+     * player extractor lives in the external InnertubeX binary
+     * and is NOT ported — Hibiki keeps its own player requests
+     * below). Metrolist races direct audio against the next
+     * client instead of running clients one by one: a direct
+     * attempt gets 5 s (DIRECT_AUDIO_TIMEOUT_MS), then the
+     * fallback starts too and the first success wins; the whole
+     * resolve is capped at 55 s (DEFAULT_RESOLVE_TIMEOUT_MS);
+     * resolved streams are cached (64 entries); and the
+     * tokenless VISIONOS client is preferred while web tokens
+     * are rejected. Hibiki's chain now does the same:
+     *   Phase 1 (parallel race): VISIONOS 1.02 + ANDROID at
+     *   once, first success wins (4 s direct window, then the
+     *   1.04 / Safari attempts join the race instead of
+     *   waiting behind a hung first attempt).
+     *   Phase 2: a VISIONOS LOGIN_REQUIRED refreshes the
+     *   visitorData once (short timeouts) and retries 1.02.
+     *   Phase 3: WEB_REMIX with the session (the "use my
+     *   account to play" step, only when every anonymous way
+     *   was refused and the user is signed in).
+     * WHY (live 2026-12-24 21:04): tapping Play took 30–40 s.
+     * Every client answers in ~0.4–0.8 s when healthy
+     * (live-probed from here), so the delay was the slow paths
+     * adding up: the sts fetch (home page + 2.8 MB base.js)
+     * running BEFORE the first player call, a homepage fetch
+     * inside the chain on LOGIN_REQUIRED, and five sequential
+     * attempts at 10 s connect / 15 s read each. The sts fetch
+     * is now OFF the critical path (callers pass 0 and refresh
+     * it in the background — VISIONOS and ANDROID do not need
+     * it at all), player attempts run in parallel with short
+     * timeouts, and repeat plays hit the cache.
+     */
+    suspend fun streamUrlDetailed(
+        videoId: String,
+        auth: OnlineAuthState,
+        sts: Int = 0
+    ): StreamResult = withContext(Dispatchers.IO) {
+        streamCacheGet(videoId, auth.signedIn)?.let { cached ->
+            return@withContext StreamResult(cached, StreamProblem.NONE, "Stream ready.")
+        }
+        // Single flight: a second resolve for the same video
+        // while one is running waits for it instead of racing
+        // YouTube again (Metrolist's flights map). The owner
+        // runs the chain; waiters get the same result.
+        val flightKey = videoId + if (auth.signedIn) "|acct" else ""
+        val flight: kotlinx.coroutines.CompletableDeferred<StreamResult>
+        var owner = false
+        synchronized(inFlightResolves) {
+            val existing = inFlightResolves[flightKey]
+            if (existing != null) {
+                flight = existing
+            } else {
+                flight = kotlinx.coroutines.CompletableDeferred()
+                inFlightResolves[flightKey] = flight
+                owner = true
+            }
+        }
+        // 0.5.40: a waiter must never hang on the owner's
+        // result forever — the owner can take up to 55 s and
+        // was started under a possibly stale auth snapshot.
+        // Cap the wait at the same 55 s resolve cap, then
+        // fail with a reason instead of hanging silently.
+        if (!owner) {
+            val waited = withTimeoutOrNull(55_000) { flight.await() }
+            return@withContext waited ?: StreamResult(
+                null, StreamProblem.TRANSPORT,
+                "Resolving the stream took too long — check your connection and try again."
+            )
+        }
+        try {
+            // Metrolist's overall resolve cap (55 s): a resolve
+            // that never answers is a failure with a reason, not a
+            // silent hang — the UI then toasts instead of looking
+            // dead forever.
+            val outcome = withTimeoutOrNull(55_000) {
+                resolveChain(videoId, auth, sts)
+            } ?: ChainOutcome(
+                StreamResult(
+                    null, StreamProblem.TRANSPORT,
+                    "Resolving the stream took too long — check your connection and try again."
+                ),
+                false
+            )
+            outcome.result.stream?.let { streamCachePut(videoId, outcome.signed, it) }
+            outcome.clientTag?.let { tag ->
+                synchronized(lastClientByVideo) { lastClientByVideo[videoId] = tag }
+            }
+            flight.complete(outcome.result)
+            return@withContext outcome.result
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            flight.completeExceptionally(e)
+            throw e
+        } catch (e: Exception) {
+            val failed = StreamResult(
+                null, StreamProblem.TRANSPORT, "Resolving the stream failed."
+            )
+            flight.complete(failed)
+            return@withContext failed
+        } finally {
+            synchronized(inFlightResolves) {
+                if (inFlightResolves[flightKey] === flight) inFlightResolves.remove(flightKey)
+            }
+        }
+    }
+
+    /** The parallel player chain (see streamUrlDetailed). */
+    private suspend fun resolveChain(
+        videoId: String,
+        auth: OnlineAuthState,
+        sts: Int
+    ): ChainOutcome = coroutineScope {
+        val guest = guestAuth(auth)
+        val visionos102 = Triple("1.02", "2.3.21O5565d", VISIONOS_USER_AGENT)
+        val visionos104 = Triple("1.04", "26.6.0.23O770", VISIONOS_1_04_USER_AGENT)
+        val visionosSafari = Triple("1.02", "26.5.23O471", VISIONOS_SAFARI_USER_AGENT)
+        // Clients the player already reported as failed for
+        // this video (reportPlaybackFailure, 120 s TTL): their
+        // attempts are skipped so the retry uses a different
+        // client. If every client were excluded, the exclusion
+        // is dropped — a stale exclusion must never make a
+        // track unplayable forever.
+        val allTags = setOf("v102", "android", "v104", "safari", "web")
+        val excluded = failedClientTags(videoId)
+            .let { if (it.containsAll(allTags)) emptySet() else it }
+
+        suspend fun visionosAttempt(
+            attemptAuth: OnlineAuthState,
+            attempt: Triple<String, String, String>
+        ): StreamResult = resolveWithContext(
+            videoId, attemptAuth, sts,
+            visionosContextJson(attemptAuth, attempt.first, attempt.second),
+            userAgent = attempt.third, includeSts = false, playerTimeout = true
+        )
+
+        suspend fun androidAttempt(): StreamResult = resolveWithContext(
+            videoId, guest, sts, androidContextJson(guest),
+            // 0.5.40: the ANDROID client must send its own
+            // app UA (InterTune's YouTubeClient.ANDROID) — the
+            // old code sent the desktop-Chrome UA with an
+            // ANDROID context, a client/UA mismatch.
+            userAgent = ANDROID_USER_AGENT, playerTimeout = true
+        )
+
+        // Phase 1 — the direct race (Metrolist's
+        // extractAutomaticAudio shape). VISIONOS 1.02 (the
+        // tokenless client) and ANDROID run at once; the first
+        // success wins and the losers are cancelled. A transport
+        // failure on one client does not stop the other. The
+        // wait is TIME-BOUNDED: if neither answers within the
+        // 4 s direct window, the 1.04 / Safari attempts join
+        // the race — the wait itself has a timeout, so a single
+        // hanging attempt cannot block the fallbacks (an
+        // earlier draft only checked the deadline between
+        // completions, which a hung attempt would never reach).
+        // Each attempt is tagged so the failure bookkeeping
+        // below attaches to the right client, and so the
+        // winner's client is known to reportPlaybackFailure.
+        // Excluded (player-failed) clients are not launched.
+        val pending = mutableListOf<Deferred<Pair<StreamResult, String>>>()
+        if ("v102" !in excluded) {
+            pending += async { visionosAttempt(guest, visionos102) to "v102" }
+        }
+        if ("android" !in excluded) {
+            pending += async { androidAttempt() to "android" }
+        }
+        var last: StreamResult? = null
+        var visionos102LoginRequired = false
+        var ciphered: StreamResult? = null
+        var transportFailures = 0
+        // True when any attempt failed for a NON-network
+        // reason (e.g. NOT_PLAYABLE, CIPHERED_ONLY): then the
+        // network is not the whole story and the chain must
+        // keep going to the visitor refresh / WEB_REMIX instead
+        // of reporting "transport" early.
+        var sawNonTransportFailure = false
+
+        // The clock for the direct window (declared before
+        // the helper below — a local fun may only capture
+        // variables declared above it).
+        var awaitSuccessStartMs = System.currentTimeMillis()
+
+        // Wait for any pending attempt to succeed, at most
+        // timeoutMs (null = no timeout — the outer 55 s cap
+        // still applies). Failures are recorded as they land
+        // and the wait continues with the rest. Returns the
+        // winning result, or null when the time runs out or
+        // every attempt failed.
+        suspend fun awaitSuccessWithin(timeoutMs: Long?): Pair<StreamResult, String>? {
+            while (pending.isNotEmpty()) {
+                val completedOutcome: Pair<
+                    Deferred<Pair<StreamResult, String>>,
+                    Pair<StreamResult, String>
+                >? = if (timeoutMs == null) {
+                    select {
+                        pending.forEach { deferred ->
+                            deferred.onAwait { deferred to it }
+                        }
+                    }
+                } else {
+                    val remainingMs = timeoutMs -
+                        (System.currentTimeMillis() - awaitSuccessStartMs)
+                    if (remainingMs <= 0) return null
+                    withTimeoutOrNull(remainingMs) {
+                        select {
+                            pending.forEach { deferred ->
+                                deferred.onAwait { deferred to it }
+                            }
+                        }
+                    } ?: return null
+                }
+                val (completed, outcome) = completedOutcome ?: return null
+                pending.remove(completed)
+                val (result, tag) = outcome
+                if (result.stream != null) {
+                    pending.forEach { it.cancel() }
+                    return result to tag
+                }
+                if (result.problem == StreamProblem.TRANSPORT ||
+                    result.problem == StreamProblem.HTTP_ERROR
+                ) {
+                    transportFailures++
+                } else {
+                    sawNonTransportFailure = true
+                }
+                if (result.problem == StreamProblem.CIPHERED_ONLY) ciphered = result
+                // Remember the 1.02 answer: a LOGIN_REQUIRED
+                // there means the visitorData is stale
+                // (live-probed), and phase 2 retries it once
+                // with a fresh one.
+                if (tag == "v102" && result.loginRequired) {
+                    visionos102LoginRequired = true
+                }
+                last = result
+            }
+            return null
+        }
+
+        awaitSuccessStartMs = System.currentTimeMillis()
+        awaitSuccessWithin(4_000L)?.let { (winner, tag) ->
+            return@coroutineScope ChainOutcome(winner, false, tag)
+        }
+        if (pending.isNotEmpty()) {
+            // The direct window expired with attempts still
+            // hanging: the fallbacks join the race.
+            if ("v104" !in excluded) {
+                pending += async { visionosAttempt(guest, visionos104) to "v104" }
+            }
+            if ("safari" !in excluded) {
+                pending += async { visionosAttempt(guest, visionosSafari) to "safari" }
+            }
+            awaitSuccessStartMs = System.currentTimeMillis()
+            awaitSuccessWithin(null)?.let { (winner, tag) ->
+                return@coroutineScope ChainOutcome(winner, false, tag)
+            }
+        }
+        if (transportFailures > 0 && !sawNonTransportFailure) {
+            // Every client failed on the network — say so
+            // instead of blaming the track.
+            return@coroutineScope ChainOutcome(
+                last ?: StreamResult(
+                    null, StreamProblem.TRANSPORT, "No connection."
+                ),
+                false
+            )
+        }
+        // Phase 2 — one visitorData refresh + one 1.02 retry.
+        if (visionos102LoginRequired && "v102" !in excluded) {
+            val fresh = refreshVisitorData()
+            if (fresh.isNotBlank()) {
+                val retryAuth = guest.copy(visitorData = fresh)
+                val retry = visionosAttempt(retryAuth, visionos102)
+                if (retry.stream != null) {
+                    return@coroutineScope ChainOutcome(retry, false, "v102")
+                }
+                last = retry
+            }
+        }
+        // Phase 3 — last resort: the signed-in web client.
+        // With no session this is the same anonymous WEB_REMIX
+        // request as before (direct URLs for some tracks); with
+        // a session it is the account attempt InterTune calls
+        // "Use my account to play — only when a song is
+        // refused".
+        val web = if ("web" in excluded) {
+            StreamResult(
+                null, StreamProblem.TRANSPORT,
+                "The web client was already reported as failed for this track."
+            )
+        } else {
+            resolveWithContext(
+                videoId, auth, sts, contextJson(auth), playerTimeout = true
+            )
+        }
+        if (web.stream != null) {
+            return@coroutineScope ChainOutcome(web, auth.signedIn, "web")
+        }
+        // Nothing played: report the most specific failure. A
+        // ciphered-only answer from any client beats a generic
+        // "no audio" one.
+        if (ciphered != null) {
+            ChainOutcome(ciphered, false)
+        } else if (web.problem == StreamProblem.CIPHERED_ONLY) {
+            ChainOutcome(web, auth.signedIn)
+        } else {
+            ChainOutcome(last ?: web, false)
+        }
+    }
+
+    /** One player resolve with an explicit client context (see streamUrlDetailed). */
+    private suspend fun resolveWithContext(
+        videoId: String,
+        auth: OnlineAuthState,
+        sts: Int,
+        context: JSONObject,
+        userAgent: String = USER_AGENT,
+        includeSts: Boolean = true,
+        playerTimeout: Boolean = false
+    ): StreamResult = withContext(Dispatchers.IO) {
+        val playbackContext = JSONObject()
+            .put(
+                "contentPlaybackContext",
+                JSONObject()
+                    .put("vis", 0)
+                    .put("splay", false)
+                    .apply {
+                        if (includeSts) {
+                            val signatureTimestamp =
+                                if (sts > 0) sts else OnlineStsStore.currentOrFallback()
+                            put("signatureTimestamp", signatureTimestamp)
+                        }
+                    }
+            )
+        val body = context
+            .put("videoId", videoId)
+            .put("playbackContext", playbackContext)
+        val outcome = if (playerTimeout) {
+            postDetailed(
+                "player", body, auth, userAgent,
+                connectTimeoutMs = 4_000, readTimeoutMs = 8_000
+            )
+        } else {
+            postDetailed("player", body, auth, userAgent)
+        }
+        if (outcome.transportError != null) {
+            return@withContext StreamResult(
+                null, StreamProblem.TRANSPORT,
+                "No connection (${outcome.transportError})."
+            )
+        }
+        val response = outcome.json
+        if (outcome.status != HttpURLConnection.HTTP_OK || response == null) {
+            return@withContext StreamResult(
+                null, StreamProblem.HTTP_ERROR,
+                if (outcome.status > 0) "YouTube returned HTTP ${outcome.status}."
+                else "YouTube returned an unreadable response."
+            )
+        }
+        // playabilityStatus says why a track cannot play
+        // (LOGIN_REQUIRED, UNPLAYABLE, ERROR): an OK status is
+        // required before trusting any streamingData, and a
+        // non-OK status with formats present still means "no
+        // playable stream" for us.
+        val playability = response.optJSONObject("playabilityStatus")
+        val playabilityStatus = playability?.optString("status", "") ?: ""
+        if (playabilityStatus.isNotBlank() && playabilityStatus != "OK") {
+            val reason = playability?.optString("reason", "")?.takeIf { it.isNotBlank() }
+            val loginRequired = playabilityStatus == "LOGIN_REQUIRED"
+            return@withContext StreamResult(
+                null, StreamProblem.NOT_PLAYABLE,
+                if (loginRequired) {
+                    // For the VISIONOS client this means the
+                    // visitorData was missing/stale (bot check),
+                    // not that the user must sign in — the
+                    // chain retries with a fresh visitorData.
+                    // For WEB_REMIX it really can mean the track
+                    // needs a session.
+                    "YouTube asked for a sign-in to play this track " +
+                        "(bot check / session). " +
+                        "Sign in again, or play it from your device library."
+                } else if (reason != null) {
+                    "YouTube won't play this track: $reason"
+                } else {
+                    "YouTube won't play this track ($playabilityStatus)."
+                },
+                loginRequired = loginRequired
+            )
+        }
+        // ANDROID answers put audio in adaptiveFormats too, but
+        // merge the plain formats array as well — some clients
+        // put audio-only entries there instead.
+        val streamingData = response.optJSONObject("streamingData")
+        val formats = JSONArray()
+        streamingData?.optJSONArray("adaptiveFormats")?.let { adaptive ->
+            for (i in 0 until adaptive.length()) formats.put(adaptive.opt(i))
+        }
+        streamingData?.optJSONArray("formats")?.let { plain ->
+            for (i in 0 until plain.length()) formats.put(plain.opt(i))
+        }
+        if (formats.length() == 0) {
+            return@withContext StreamResult(
+                null, StreamProblem.NO_AUDIO_FORMAT,
+                "YouTube returned no stream for this track."
+            )
+        }
+        var best: OnlineStream? = null
+        var bestM4a: OnlineStream? = null
+        var cipheredAudio = 0
+        for (i in 0 until formats.length()) {
+            val format = formats.optJSONObject(i) ?: continue
+            val mime = format.optString("mimeType", "")
+            if (!mime.startsWith("audio/")) continue
+            // Ciphered formats have no direct URL.
+            val url = format.optString("url", "").takeIf { it.isNotBlank() }
+            if (url == null) {
+                if (format.optString("signatureCipher", "").isNotBlank() ||
+                    format.optString("cipher", "").isNotBlank()
+                ) cipheredAudio++
+                continue
+            }
+            val stream = OnlineStream(
+                url = url,
+                mimeType = mime.substringBefore(";"),
+                itag = format.optInt("itag", 0),
+                bitrate = format.optLong("bitrate", 0L)
+            )
+            if (stream.mimeType == "audio/mp4" &&
+                stream.bitrate > (bestM4a?.bitrate ?: -1L)
+            ) bestM4a = stream
+            best = when {
+                best == null -> stream
+                stream.itag == 251 -> stream
+                best.itag == 251 -> best
+                stream.itag == 140 -> stream
+                best.itag == 140 -> best
+                stream.bitrate > best.bitrate -> stream
+                else -> best
+            }
+        }
+        if (best != null) {
+            return@withContext StreamResult(
+                best.copy(m4a = bestM4a), StreamProblem.NONE, "Stream ready."
+            )
+        }
+        if (cipheredAudio > 0) {
+            return@withContext StreamResult(
+                null, StreamProblem.CIPHERED_ONLY,
+                // Honest: downloading uses the SAME stream
+                // resolve, so it cannot fetch a ciphered-only
+                // track either. The old text said "Try
+                // downloading it instead" — a lie the user
+                // rightly called out.
+                "This track is only served with a ciphered stream " +
+                    "on every player client tried, so Hibiki " +
+                    "can't play or download it yet."
+            )
+        }
+        StreamResult(
+            null, StreamProblem.NO_AUDIO_FORMAT,
+            "YouTube returned no audio stream for this track."
+        )
+    }
+
+    /** Resolve a direct audio stream URL for a track. Null when it cannot be resolved. */
+    suspend fun streamUrl(videoId: String, auth: OnlineAuthState, sts: Int = 0): OnlineStream? =
+        streamUrlDetailed(videoId, auth, sts).stream
+
+    // ---- YouTube Music lyrics (0.5.36) ----
+    //
+    // The song's own source first — this is what Metrolist does
+    // (shared/.../api/lyrics/YouTubeLyricsProvider.kt +
+    // YouTubeLyricsApi.kt, GPL-3.0, protocol pattern only, no
+    // code copied): watchNext for the videoId, take the Lyrics
+    // tab's browseId (MPLYt...), browse it, and read the lyrics
+    // out. Two browse attempts, in order:
+    //   1. ANDROID_MUSIC (8.25.52, the client Metrolist uses
+    //      for lyrics) — returns timedLyricsData, i.e. SYNCED
+    //      lyrics with cueRange start/end milliseconds.
+    //   2. WEB_REMIX — the same browseId, plain lyrics in the
+    //      musicDescriptionShelfRenderer description runs.
+    // Live-probed 2026-12-24 with the exact app request:
+    // "Fairytale" (Alexander Rybak, videoId 8CsuLbpBuN4) —
+    // WEB_REMIX browse answered 200 with the full plain lyrics
+    // in the description shelf, and ANDROID_MUSIC browse
+    // answered 200 with timedLyricsData. Signed-out calls work;
+    // the signed-in session is sent when there is one, so a
+    // signed-in user's lyrics work the same way.
+    // Returns NO_LYRICS when YouTube answers fine but the song
+    // has no lyrics tab / no lyrics at all (the caller then
+    // falls back to LRCLIB); TRANSPORT when the network or
+    // YouTube itself failed (the caller must NOT fall back to
+    // LRCLIB on a transport failure and claim "no lyrics").
+
+    enum class YouTubeLyricsProblem { NONE, NO_LYRICS, TRANSPORT }
+
+    data class YouTubeLyricsResult(
+        /** LRC text (synced) or plain text, ready to parse. */
+        val text: String,
+        val synced: Boolean,
+        val problem: YouTubeLyricsProblem,
+        val detail: String
+    )
+
+    private const val ANDROID_MUSIC_USER_AGENT =
+        "com.google.android.apps.youtube.music/8.25.52 (Linux; U; Android 14) gzip"
+
+    /** ANDROID_MUSIC client context (Metrolist's lyrics client). */
+    private fun androidMusicContextJson(auth: OnlineAuthState): JSONObject {
+        val client = JSONObject()
+            .put("clientName", "ANDROID_MUSIC")
+            .put("clientVersion", "8.25.52")
+            .put("androidSdkVersion", 34)
+            .put("hl", "en")
+            .put("gl", "US")
+        if (auth.visitorData.isNotBlank()) {
+            client.put("visitorData", auth.visitorData)
+        }
+        val user = JSONObject()
+        // 0.5.40: onBehalfOfUser, not dataSyncId (see
+        // contextJson above).
+        if (auth.signedIn && auth.dataSyncId.isNotBlank()) {
+            user.put("onBehalfOfUser", auth.dataSyncId)
+        }
+        val context = JSONObject().put("client", client)
+        if (user.length() > 0) context.put("user", user)
+        return JSONObject().put("context", context)
+    }
+
+    suspend fun fetchYouTubeMusicLyrics(
+        videoId: String,
+        auth: OnlineAuthState
+    ): YouTubeLyricsResult = withContext(Dispatchers.IO) {
+        val nextOutcome = postDetailed(
+            "next", contextJson(auth).put("videoId", videoId), auth
+        )
+        val next = nextOutcome.json ?: return@withContext YouTubeLyricsResult(
+            "", false, YouTubeLyricsProblem.TRANSPORT,
+            nextOutcome.transportError
+                ?: "YouTube Music did not answer. Check your connection."
+        )
+        val browseId = findLyricsBrowseId(next) ?: return@withContext YouTubeLyricsResult(
+            "", false, YouTubeLyricsProblem.NO_LYRICS,
+            "YouTube Music has no lyrics for this song."
+        )
+        // 1) Timed (synced) lyrics via the ANDROID_MUSIC client.
+        val androidOutcome = postDetailed(
+            "browse",
+            androidMusicContextJson(auth).put("browseId", browseId),
+            auth,
+            userAgent = ANDROID_MUSIC_USER_AGENT
+        )
+        androidOutcome.json?.let { androidResponse ->
+            val timed = findTimedLyrics(androidResponse)
+            if (timed.isNotEmpty()) {
+                val lrc = timed.joinToString("\n") { (startMs, text) ->
+                    val minutes = startMs / 60_000L
+                    val seconds = (startMs % 60_000L) / 1_000L
+                    val centis = (startMs % 1_000L) / 10L
+                    "[%02d:%02d.%02d]%s".format(minutes, seconds, centis, text)
+                }
+                return@withContext YouTubeLyricsResult(
+                    lrc, true, YouTubeLyricsProblem.NONE, ""
+                )
+            }
+        }
+        // 2) Plain lyrics via the web client (description shelf).
+        val webOutcome = postDetailed(
+            "browse", contextJson(auth).put("browseId", browseId), auth
+        )
+        val plain = webOutcome.json?.let { findDescriptionRunsText(it) }
+            ?.takeIf { it.isNotBlank() }
+        if (plain != null) {
+            return@withContext YouTubeLyricsResult(
+                plain, false, YouTubeLyricsProblem.NONE, ""
+            )
+        }
+        if (webOutcome.json == null && androidOutcome.json == null) {
+            return@withContext YouTubeLyricsResult(
+                "", false, YouTubeLyricsProblem.TRANSPORT,
+                webOutcome.transportError ?: androidOutcome.transportError
+                    ?: "YouTube Music did not answer. Check your connection."
+            )
+        }
+        YouTubeLyricsResult(
+            "", false, YouTubeLyricsProblem.NO_LYRICS,
+            "YouTube Music has no lyrics for this song."
+        )
+    }
+
+    /**
+     * The Lyrics tab's browseId from a /next answer: the tab
+     * whose browseId starts with "MPLYt" or whose title is
+     * "Lyrics", under
+     * contents.singleColumnMusicWatchNextResultsRenderer.
+     * tabbedRenderer.watchNextTabbedResultsRenderer.tabs.
+     * Falls back to a recursive search for any "MPLYt..." id,
+     * so a changed tab layout does not lose the lyrics.
+     */
+    private fun findLyricsBrowseId(response: JSONObject): String? {
+        val tabs = response.optJSONObject("contents")
+            ?.optJSONObject("singleColumnMusicWatchNextResultsRenderer")
+            ?.optJSONObject("tabbedRenderer")
+            ?.optJSONObject("watchNextTabbedResultsRenderer")
+            ?.optJSONArray("tabs")
+        if (tabs != null) {
+            for (i in 0 until tabs.length()) {
+                val renderer = tabs.optJSONObject(i)
+                    ?.optJSONObject("tabRenderer") ?: continue
+                val browseId = renderer.optJSONObject("endpoint")
+                    ?.optJSONObject("browseEndpoint")
+                    ?.optString("browseId", "")
+                    .orEmpty()
+                val title = renderer.optJSONObject("title")
+                    ?.optString("simpleText", "")
+                    .orEmpty()
+                if (browseId.startsWith("MPLYt") || title == "Lyrics") {
+                    if (browseId.isNotBlank()) return browseId
+                }
+            }
+        }
+        return findBrowseIdRecursive(response)
+    }
+
+    private fun findBrowseIdRecursive(node: Any?): String? {
+        when (node) {
+            is JSONObject -> {
+                val id = node.optString("browseId", "")
+                if (id.startsWith("MPLYt")) return id
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    findBrowseIdRecursive(node.opt(keys.next()))
+                        ?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    findBrowseIdRecursive(node.opt(i))?.let { return it }
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Timed lyrics from a browse answer: every
+     * timedLyricsData entry's lyricLine + cueRange
+     * (startTimeMilliseconds), in order. (Metrolist reads the
+     * same fields; a recursive search is used here because the
+     * array can sit at different depths.)
+     */
+    private fun findTimedLyrics(node: Any?): List<Pair<Long, String>> {
+        val out = ArrayList<Pair<Long, String>>()
+        collectTimedLyrics(node, out)
+        return out
+    }
+
+    private fun collectTimedLyrics(node: Any?, out: MutableList<Pair<Long, String>>) {
+        when (node) {
+            is JSONObject -> {
+                val timed = node.optJSONArray("timedLyricsData")
+                if (timed != null) {
+                    for (i in 0 until timed.length()) {
+                        val entry = timed.optJSONObject(i) ?: continue
+                        val text = entry.optString("lyricLine", "")
+                        if (text.isBlank()) continue
+                        val cue = entry.optJSONObject("cueRange")
+                        val start = cue?.optString("startTimeMilliseconds", "0")
+                            ?.toLongOrNull() ?: 0L
+                        out.add(start to text)
+                    }
+                    // No early return: an empty array must not
+                    // stop the search in the rest of the tree.
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    collectTimedLyrics(node.opt(keys.next()), out)
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    collectTimedLyrics(node.opt(i), out)
+                }
+            }
+        }
+    }
+
+    /**
+     * Plain lyrics text from a browse answer: the description
+     * runs of any musicDescriptionShelfRenderer, joined in
+     * order. (Same shelf Metrolist's extractLyricsText reads.)
+     */
+    private fun findDescriptionRunsText(node: Any?): String? {
+        when (node) {
+            is JSONObject -> {
+                val shelf = node.optJSONObject("musicDescriptionShelfRenderer")
+                if (shelf != null) {
+                    val runs = shelf.optJSONObject("description")
+                        ?.optJSONArray("runs")
+                    if (runs != null) {
+                        val text = StringBuilder()
+                        for (i in 0 until runs.length()) {
+                            text.append(
+                                runs.optJSONObject(i)?.optString("text", "") ?: ""
+                            )
+                        }
+                        val joined = text.toString()
+                        if (joined.isNotBlank()) return joined
+                    }
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    findDescriptionRunsText(node.opt(keys.next()))
+                        ?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    findDescriptionRunsText(node.opt(i))?.let { return it }
+                }
+            }
+        }
+        return null
+    }
+
+    // ---- Like / subscribe (signed-in only) ----
+
+    /** Like / dislike / clear a track's rating. False when signed-out or on failure. */
+    suspend fun setLike(
+        videoId: String,
+        like: OnlineLike,
+        auth: OnlineAuthState
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!auth.hasSapCookie) return@withContext false
+        val endpoint = when (like) {
+            OnlineLike.LIKED -> "like/like"
+            OnlineLike.DISLIKED -> "like/dislike"
+            OnlineLike.NONE -> "like/removelike"
+        }
+        val target = JSONObject().put("videoId", videoId)
+        val body = contextJson(auth).put("target", target)
+        checkInnertubeSuccess(post(endpoint, body, auth))
+    }
+
+    /** Subscribe (true) or unsubscribe (false) a channel. False when signed-out or on failure. */
+    suspend fun subscribe(
+        channelId: String,
+        subscribe: Boolean,
+        auth: OnlineAuthState
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!auth.hasSapCookie) return@withContext false
+        val endpoint = if (subscribe) "subscription/subscribe" else "subscription/unsubscribe"
+        val body = contextJson(auth)
+            .put("channelIds", JSONArray().put(channelId))
+            // Standard subscribe/unsubscribe params (ytmusicapi).
+            .put("params", if (subscribe) "EgIIAQ==" else "EgIIAg==")
+        checkInnertubeSuccess(post(endpoint, body, auth))
+    }
+
+    // ---- Playlists (signed-in only) ----
+
+    /**
+     * Add a track to a YouTube Music playlist.
+     * Endpoint is browse/edit_playlist with action ACTION_ADD_VIDEO
+     * (ytmusicapi edit_playlist protocol; the earlier browse +
+     * ACTION_ADD_VIDEO_TO_PLAYLIST shape was wrong and YouTube
+     * rejects it). The playlistId is sent bare (VL stripped).
+     * False when signed-out or on failure.
+     */
+    suspend fun addToPlaylist(
+        playlistId: String,
+        videoId: String,
+        auth: OnlineAuthState
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!auth.hasSapCookie) return@withContext false
+        val action = JSONObject()
+            .put("action", "ACTION_ADD_VIDEO")
+            .put("addedVideoId", videoId)
+            .put("dedupeOption", "DEDUPE_OPTION_CHECK")
+        val body = contextJson(auth)
+            .put("playlistId", stripPlaylistPrefix(playlistId))
+            .put("actions", JSONArray().put(action))
+        checkInnertubeSuccess(post("browse/edit_playlist", body, auth))
+    }
+
+    /**
+     * Remove a track from a YouTube Music playlist.
+     * Endpoint is browse/edit_playlist with action ACTION_REMOVE_VIDEO
+     * (ytmusicapi edit_playlist protocol; the earlier browse +
+     * ACTION_REMOVE_VIDEO_FROM_PLAYLIST shape was wrong).
+     * [setVideoId] is the playlist-item id (from
+     * OnlineTrack.setVideoId); without it YouTube may refuse the
+     * removal, so callers should pass it when they have it.
+     */
+    suspend fun removeFromPlaylist(
+        playlistId: String,
+        videoId: String,
+        setVideoId: String?,
+        auth: OnlineAuthState
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!auth.hasSapCookie) return@withContext false
+        val action = JSONObject()
+            .put("action", "ACTION_REMOVE_VIDEO")
+            .put("removedVideoId", videoId)
+        if (!setVideoId.isNullOrBlank()) {
+            action.put("setVideoId", setVideoId)
+        }
+        val body = contextJson(auth)
+            .put("playlistId", stripPlaylistPrefix(playlistId))
+            .put("actions", JSONArray().put(action))
+        checkInnertubeSuccess(post("browse/edit_playlist", body, auth))
+    }
+
+    /** Create a private YouTube Music playlist; returns its id, or null. */
+    suspend fun createPlaylist(title: String, auth: OnlineAuthState): String? =
+        withContext(Dispatchers.IO) {
+            if (!auth.hasSapCookie) return@withContext null
+            val body = contextJson(auth)
+                .put("title", title)
+                .put("privacyStatus", "PRIVATE")
+            val response = post("playlist/create", body, auth) ?: return@withContext null
+            if (!checkInnertubeSuccess(response)) return@withContext null
+            response.optString("playlistId", "").takeIf { it.isNotBlank() }
+        }
+
+    /** Delete a YouTube Music playlist. False when signed-out or on failure. */
+    suspend fun deletePlaylist(playlistId: String, auth: OnlineAuthState): Boolean =
+        withContext(Dispatchers.IO) {
+            if (!auth.hasSapCookie) return@withContext false
+            val body = contextJson(auth).put("playlistId", stripPlaylistPrefix(playlistId))
+            checkInnertubeSuccess(post("playlist/delete", body, auth))
+        }
+}

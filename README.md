@@ -2,10 +2,12 @@
 
 <p align="center"><img src="docs/icon.png" width="128" alt="Hibiki icon"></p>
 
-An offline-first Android music player with a built-in equalizer and a calm
-bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
+An Android music player with a built-in equalizer, a calm
+bottom-wave visualizer, your offline device library — and an
+optional Online (YouTube Music) section. Hibiki means
+"resonance" — let it resonate.
 
-**Version 0.5.25** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
+**Version 0.5.41** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
 
 ## Screenshots
 
@@ -20,7 +22,16 @@ bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
 ## Features
 
 - **Lyrics**: embedded lyrics, synced .lrc files, and optional
-  in-app fetch from LRCLIB saved with each song for offline use.
+  in-app fetch saved with each song for offline use. Online
+  songs fetch from YouTube Music first — the song's own source,
+  synced when YouTube Music has timed lyrics — and LRCLIB is
+  only tried when the source has none.
+- **Now Playing art mode**: three modes in the 3-dot menu —
+  Show thumbnail (the song's own art), Character face (the
+  current waifu theme's face, tap to change expression), and
+  Hide thumbnail (nothing at all, so the background waifu
+  picture shows through). The same mode applies in the
+  mini-player and on the lock screen.
 - **Widgets**: four compact home-screen widgets (main, compact bar,
   square mini, waifu theme) with circular artwork/faces, previous,
   play/pause and next controls on every widget, two-line auto-sizing
@@ -28,7 +39,8 @@ bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
 - **Waifu Theme UI** (Settings > Companion): toggle to retheme the whole app after the selected companion - character palette, pose-art hero card, character-voice greeting, and a faint character background with adjustable opacity (0-40%). Auto mode follows the rotating companion.
 
 - **First-launch Terms & Conditions**: a simple, cute terms screen
-  on first open (offline-first, no data collection,
+  on first open (your device library needs no account and plays
+  without internet, the optional Online section, no data collection,
   your music stays on your phone, permissions explained, use at
   your own responsibility, GPL-3.0 open source). Accepting is
   remembered; the terms can be re-read anytime in
@@ -57,6 +69,45 @@ bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
   All / Favorites / Recent filters, balanced hero card with now-playing.
   Each song has a three-dot menu: Play, Play next, Add to queue,
   Favorite, Song info.
+- **Online (YouTube Music, Metrolist style)**: the app opens to the
+  Online tab when there is internet (Library when offline). Home
+  shelves (Quick picks and more) and search come from YouTube Music,
+  with the same waifu theme. Signing in is optional and uses your
+  Google account inside YouTube Music's own web page (WebView cookie
+  capture — there is no Gmail/OAuth login); signed-out browsing
+  works as a **guest / temporary session** — the first browse call
+  bootstraps a visitor id, no account needed, and the home shows
+  playlist / album / mix cards you can tap to open, or Top songs
+  when the home feed has no songs for the account. If YouTube
+  answers a signed-in request as signed-out, the app says so and
+  offers sign-in again or guest browsing instead of a blank
+  "couldn't load". Home and search failures show the real reason
+  (no connection, HTTP status, expired sign-in) and Retry really
+  re-runs the load. Signed in, you can like / dislike / unlike tracks (state
+  is kept across restarts), subscribe / unsubscribe to artists,
+  create YouTube playlists, add tracks to them from a real playlist
+  picker, open your YouTube playlists to remove tracks or delete
+  them, and download audio for offline playback. Playing a track
+  queues its whole shelf / search list as Up Next, and a queued
+  Online track whose stream URL expired is re-resolved before it
+  plays. Downloads live in the Library's Downloads corner and play
+  offline; downloads show progress and can be cancelled. Online
+  favourites and recents show in the Library's Favourites / Recent
+  lists too. The landing tab follows connectivity: if the network
+  drops or returns while the app is open, the home tab follows it
+  (unless you picked a tab yourself).
+- **Library corners**: Device and Downloads cards under the hero
+  card. Tapping Device opens the current section (All / Favorites /
+  Recent / playlist / album / folder — with the same sort order and
+  search query) on a screen in the same task as the main window — no
+  separate Recents entry, same songs, same player, same EQ and visualizer, same waifu pose
+  background. Offline, the Online tab shows Downloads / Device first instead
+  of an empty feed.
+- **Equalizer & visualizer, same everywhere**: the EQ preset chip
+  and visualizer switch (EqQuickBar) sit on the Online, Library,
+  Downloads and Device-window screens, all driving the one built-in
+  10-band DSP equalizer and the one bottom-wave visualizer — no
+  second EQ anywhere. Now Playing keeps its Equalizer menu entry.
 - **Background playback** via Media3 ExoPlayer + MediaSession service:
   media notification, lock-screen controls, queue next/previous,
   shuffle, repeat (off/all/one), seek bar, favorites and recents saved
@@ -65,10 +116,12 @@ bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
   queue / Favorite / Song info / Equalizer / **sleep timer**
   5/10/15 min, Custom, or end of this song) and queue editing
   through the Media3 timeline.
-- **Back behavior**: back from Now Playing, Settings or Equalizer
-  returns to the music list first; on the list, the first back shows
-  "Press back once more to exit" and a second back within 2 seconds
-  exits.
+- **Back behavior**: closing Settings, Downloads or the Online
+  login returns to the tab you were on when you opened it; back
+  from any tab, and closing the Equalizer, returns to the landing
+  (home) tab — Online when there is internet, Library when offline.
+  On the home tab, the first back shows "Press back once more to
+  exit" and a second back within 2 seconds exits.
 - **Built-in equalizer** (allEQ chain, credited below): the
   equalizer curve, bass-shelf ceiling, vocal preservation and
   brickwall limiter follow allEQ's DynamicsEngine same to same,
@@ -173,9 +226,11 @@ bottom-wave visualizer. Hibiki means "resonance" — let it resonate.
 - **Permissions, plainly**: music access (library), notifications
   (playback controls), full-screen intent (lock visualizer), and -
   only if you turn it on - display over other apps (floating
-  visualizer). INTERNET permission is used only when you tap
-  Fetch lyrics (LRCLIB); otherwise nothing leaves the phone.
-  No accounts, no tracking.
+  visualizer). INTERNET permission is used to fetch lyrics when
+  you ask (LRCLIB), to check GitHub for updates, and for the
+  optional Online (YouTube Music) section — including its optional
+  Google sign-in inside YouTube Music's own web page. The device
+  library itself needs no account and sends nothing anywhere.
 
 ## Build
 
@@ -218,6 +273,117 @@ projects:
   release 35 ms) are adapted from allEQ's DynamicsEngine, and
   x5 / Waifu X / cop / Bankai X / Hoco HC2 Bass / Hoco HC2
   Loud Safe use the author's own allEQ preset values. Thank you, allEQ.
+- **Metrolist** (GPL-3.0, https://github.com/MetrolistGroup/Metrolist) —
+  the Online (YouTube Music) section: the Innertube protocol patterns
+  (WEB_REMIX client, SAPISID-cookie session auth, like / subscribe /
+  playlist-edit endpoints), the WebView sign-in flow, the
+  AudioCacheManager download pattern (audio stream saved as-is, no
+  transcoding), and Material 3 Expressive design inspiration for the
+  Online home shelves. 0.5.35 followed Metrolist's login discipline
+  (no cookie polling, no app-driven navigation); **0.5.38 forks
+  Metrolist's login outright, with the user's explicit permission:
+  OnlineLoginScreen is ported from Metrolist's LoginScreen.kt +
+  LoginWebViewNavigation.kt (+ sanitizeDataSyncId), keeping the
+  GPL-3.0 headers, adapted only to Hibiki's package, session store
+  (OnlineAuthStore) and plain UI strings — no TV mode, no account
+  picker (that needs InnertubeX, an external binary). The stream
+  resolver strategy in 0.5.38 is also Metrolist's
+  (DefaultStreamResolver.kt: parallel direct race with a 5 s direct
+  window, 55 s overall cap, 64-entry stream cache, tokenless
+  VISIONOS preferred) — but the player requests themselves stay
+  Hibiki's own clean-room Innertube client on HttpURLConnection +
+  org.json, because Metrolist's extractor lives in the external
+  InnertubeX binary. **0.5.39 ports the maximum that can be
+  ported without that binary, with the user's explicit demand:**
+  AuthManager's validation shape (account-menu check, sessionIndex
+  as the X-Goog-AuthUser value, SAPISID → __Secure-3PAPISID →
+  __Secure-1PAPISID preference order), the finalizeLogin app
+  restart after a verified sign-in, DefaultStreamResolver's
+  failed-client exclusion (120 s TTL) + failure reporting from
+  the player + single-flight dedup, and YouTubeAccountParser's
+  activeAccountHeaderRenderer parse. Still NOT ported, honestly:
+  the InnertubeX extractor itself (SABR streaming, PO-token
+  attestation, signature decipher), the account picker /
+  accounts list, the delegated (brand-page) session PageId, TV
+  mode, and token login. The Online UI keeps Hibiki's own waifu
+  theme. Thank you, Metrolist.
+- **InterTune** (GPL-3.0, https://github.com/ItzSkyeYT/InterTune) —
+  the 0.5.34 player chain: the VISIONOS client (Apple Vision Pro,
+  client id 101, no proof-of-origin token, no signature
+  deobfuscation) tried first for audio, with the 1.04 and Safari
+  variants as fallbacks, then ANDROID, then WEB_REMIX with the
+  account only when every anonymous way was refused ("Use my
+  account to play" pattern), and the rule that audio is always
+  asked signed-out first even while signed in. No InterTune code
+  was copied: the client parameters and fallback order were read
+  from InterTune's public docs (docs/403.md, FAQ) and
+  YouTubeClient.kt on the web, and re-implemented in Hibiki's own
+  Innertube client. Thank you, InterTune.
+
+## Online — known limits
+
+- Using the Online section to access YouTube Music may violate
+  YouTube's Terms of Service. You use it at your own risk; no
+  reports of bans have been received for Metrolist, but that does
+  not guarantee your account's safety. Signing in is optional.
+- Playback and downloads only work for tracks YouTube serves with
+  a direct audio URL (usually Opus/AAC). The player sends the
+  current signatureTimestamp from base.js (0.5.31, live-verified):
+  without it YouTube answers UNPLAYABLE with no formats at all.
+  CORRECTION (0.5.33): ciphered-only tracks DO play now. When
+  WEB_REMIX returns only ciphered formats, the player retries
+  the same videoId with the ANDROID player client (20.10.38),
+  which returns direct audio URLs for those tracks — live-probed
+  2026-12-24 for ER DRIFT, the Avash episode and a direct track
+  (all returned direct URLs, and a Range GET answered HTTP 206
+  audio/mp4). No signature decipher or PO token is needed for
+  this path. Only if BOTH clients answer ciphered-only does a
+  track fail, and the app says so on the track.
+  CORRECTION (0.5.34, InterTune lesson, live-probed 2026-12-24):
+  VISIONOS (Apple Vision Pro, client id 101) is now tried FIRST,
+  before ANDROID: with a fresh visitorData from the
+  music.youtube.com homepage it returned direct audio URLs for
+  ER DRIFT (5 formats), the Avash episode (5) and the direct
+  track (2), and a Range GET on the first URL answered HTTP 206
+  audio/mp4. Without any visitorData the same request answers
+  LOGIN_REQUIRED ("Sign in to confirm you're not a bot"), so
+  the player refreshes the visitorData from the homepage and
+  retries once. The chain is VISIONOS 1.02 → VISIONOS 1.04 →
+  VISIONOS Safari → ANDROID → WEB_REMIX (account, last resort).
+- Sign-in is verified by YouTube's own answer: the app only
+  claims "signed in" after a browse/player call comes back
+  logged_in=1 with the captured session. If YouTube answers
+  logged_in=0, the app says the sign-in was rejected and offers
+  guest browsing instead of showing a signed-in hero over a
+  guest home.
+- The Online home is cached for 30 minutes per session, so
+  switching between the Library and Online tabs does not
+  re-fetch it; Retry, pull-to-refresh, sign-in/out and a
+  rejected session reload it.
+- Stream URLs expire: an Online track added to the queue may fail
+  to resume after the app is killed and restored (a fresh queue
+  re-resolves the next track before it plays, and downloaded tracks
+  never expire). A track restored from a saved queue after process
+  death still has its old URL and may fail once — re-tap it to
+  re-resolve.
+- The Online client is a minimal port, not the full Metrolist app:
+  no Listen Together, casting, Last.fm scrobbling, Shazam, video
+  playback, or Metrolist's KMP shared code — only the home/search,
+  like, subscribe, playlist edits and audio downloads listed above.
+  Like state shown in the UI is the locally persisted state (the
+  server has no cheap per-track like-status endpoint for the web
+  client); it is written only after a successful like call.
+  Playlist edits (browse/edit_playlist, ACTION_ADD_VIDEO /
+  ACTION_REMOVE_VIDEO) and the like/subscribe endpoints were
+  verified against the public ytmusicapi protocol and Metrolist's
+  repository patterns. Live-verified 2026-12-24 from this
+  machine: a signed-out home browse and search both return
+  HTTP 200 (home = playlist cards, search = track rows), and a
+  playlist-card browse returns its tracks — the home/search
+  parsing in this version is built on those real responses. A
+  signed-in home has NOT been verified live yet (no account
+  session was available here); if YouTube rejects the session,
+  the app now detects the signed-out answer and says so.
 
 ## License
 

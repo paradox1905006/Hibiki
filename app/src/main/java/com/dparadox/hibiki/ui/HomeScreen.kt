@@ -51,11 +51,13 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.PlaylistPlay
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sort
@@ -96,6 +98,11 @@ import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -109,13 +116,17 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.dparadox.hibiki.data.DownloadsStore
 import com.dparadox.hibiki.data.HibikiPrefs
 import com.dparadox.hibiki.data.LibraryMode
 import com.dparadox.hibiki.data.LibrarySortOrder
 import com.dparadox.hibiki.data.sortedForLibrary
 import com.dparadox.hibiki.data.PlaylistStore
+import com.dparadox.hibiki.data.OnlineId
+import com.dparadox.hibiki.data.OnlineTrackRegistry
 import com.dparadox.hibiki.data.Song
 import com.dparadox.hibiki.data.formatDuration
+import com.dparadox.hibiki.data.toDisplaySong
 import com.dparadox.hibiki.player.PlayerUiState
 import java.util.Calendar
 import java.util.Locale
@@ -138,6 +149,8 @@ fun HomeScreen(
     onPlayNext: (Song) -> Unit = {},
     onAddToQueue: (Song) -> Unit = {},
     onToggleFavorite: (Song) -> Unit = {},
+    onOpenDeviceWindow: () -> Unit = {},
+    onOpenDownloads: () -> Unit = {},
     isRefreshing: Boolean = false,
     onRefresh: () -> Unit = {},
     libraryMode: LibraryMode = LibraryMode.ALL,
@@ -151,6 +164,11 @@ fun HomeScreen(
     playlistListState: LazyListState = rememberLazyListState(),
     drawerListState: LazyListState = rememberLazyListState(),
     queryState: MutableState<String> = remember { mutableStateOf("") },
+    // Hoisted by MainActivity so the Device window can open with
+    // the same sort order (and so the sort survives the tab
+    // switch); MainActivity always passes its own state.
+    sortOrderState: MutableState<LibrarySortOrder> =
+        remember { mutableStateOf(LibrarySortOrder.NAME_ASC) },
     filterState: MutableState<LibraryFilter> =
         remember { mutableStateOf(LibraryFilter.ALL) },
     sourceFilterState: MutableState<String?> =
@@ -169,14 +187,19 @@ fun HomeScreen(
     var selectedAlbum by selectedAlbumState
     var selectedFolderKey by selectedFolderKeyState
     val playlists by PlaylistStore.playlists.collectAsState()
+    val downloads by DownloadsStore.downloads.collectAsState()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    // Keyboard: the Library search had no imeAction at all, so
+    // the keyboard stayed open over the results (same bug as
+    // Online search, 0.5.34). The controller/focus manager are
+    // read here, next to the search field's scope.
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     // Sort order persists until the user changes it (sort icon in
-    // the pinned top row).
-    var sortOrder by remember {
-        mutableStateOf(HibikiPrefs(context).librarySortOrder())
-    }
+    // the pinned top row). Hoisted: see sortOrderState above.
+    var sortOrder by sortOrderState
     var sortMenuOpen by remember { mutableStateOf(false) }
     // Search bar auto hide/unhide on scroll (like VaultX): scroll
     // down hides it, scroll up brings it back. Always shown at the
@@ -254,6 +277,23 @@ fun HomeScreen(
         }
     }
 
+    // Online tracks the user played / liked / favourited, so
+    // Library Favourites / Recent can resolve them (the old code
+    // mapped recents/favourites through the local song list only,
+    // so online ids were stored but invisible). Downloaded copies
+    // win over the registry copy (file plays offline); the
+    // registry copy is display-only and must be re-resolved
+    // before playback (MainActivity intercepts it).
+    val onlineTracks by OnlineTrackRegistry.tracks.collectAsState()
+    fun resolveId(id: Long): Song? {
+        songs.firstOrNull { it.id == id }?.let { return it }
+        downloads.firstOrNull { OnlineId.idFor(it.videoId) == id }
+            ?.let { return it.toSong(context) }
+        return onlineTracks.values.firstOrNull {
+            OnlineId.idFor(it.videoId) == id
+        }?.toDisplaySong()
+    }
+
     // Full ordered context BEFORE the search query is applied
     // (filter / source / album / folder still apply). Playing a
     // search result queues from THIS list, so the songs below it
@@ -261,12 +301,19 @@ fun HomeScreen(
     // ending after the single searched song.
     val queueSongs = remember(
         songs, favorites, recents, filter, sourceFilter,
-        selectedAlbum, selectedFolderKey, libraryMode, sortOrder
+        selectedAlbum, selectedFolderKey, libraryMode, sortOrder,
+        downloads, onlineTracks
     ) {
         val base = when (filter) {
             LibraryFilter.ALL -> songs
-            LibraryFilter.FAVORITES -> songs.filter { it.id in favorites }
-            LibraryFilter.RECENT -> recents.mapNotNull { id -> songs.firstOrNull { it.id == id } }
+            LibraryFilter.FAVORITES -> {
+                val local = songs.filter { it.id in favorites }
+                val online = favorites.mapNotNull { id ->
+                    if (local.any { it.id == id }) null else resolveId(id)
+                }
+                local + online
+            }
+            LibraryFilter.RECENT -> recents.mapNotNull { id -> resolveId(id) }
         }
         val bySource = if (libraryMode == LibraryMode.ALL && sourceFilter != null) {
             base.filter { it.source == sourceFilter }
@@ -305,17 +352,25 @@ fun HomeScreen(
         gesturesEnabled = true,
         drawerContent = {
             ModalDrawerSheet(
+                // Transparent like the player: theme/waifu background
+                // shows through instead of a solid dark/light panel.
                 drawerContainerColor = MaterialTheme.colorScheme
-                    .surfaceContainerLow
+                    .surfaceContainerLow.copy(alpha = 0.72f)
             ) {
                 HibikiDrawerContent(
                     listState = drawerListState,
                     songs = songs,
                     // Counts only songs that still exist, so a
                     // deleted folder drops them back to zero.
-                    favoritesCount = songs.count { it.id in favorites },
+                    // Online favourites/recents count too, via
+                    // resolveId (downloaded file or registry).
+                    favoritesCount = songs.count { it.id in favorites } +
+                        favorites.count { id ->
+                            songs.none { it.id == id } &&
+                                resolveId(id) != null
+                        },
                     recentsCount = recents.count { id ->
-                        songs.any { it.id == id }
+                        resolveId(id) != null
                     },
                     filter = filter,
                     selectedPlaylistId = selectedPlaylistId,
@@ -525,6 +580,14 @@ fun HomeScreen(
                 onOpenNowPlaying = onOpenNowPlaying,
                 onOpenEqualizer = onOpenEqualizer
             )
+            Spacer(Modifier.height(10.dp))
+            LibraryCornersRow(
+                deviceCount = songs.size,
+                downloadsCount = downloads.size,
+                onOpenDevice = onOpenDeviceWindow,
+                onOpenDownloads = onOpenDownloads
+            )
+            Spacer(Modifier.height(10.dp))
         }
         // Sticky: once scrolled a bit (past the hero) the search
         // bar pins to the top and stays visible however deep the
@@ -574,6 +637,13 @@ fun HomeScreen(
                     placeholder = { Text("Search songs, artists, albums") },
                     singleLine = true,
                     shape = RoundedCornerShape(28.dp),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = {
+                        // 0.5.35: hide the keyboard on submit so
+                        // the filtered list is visible right away.
+                        keyboardController?.hide()
+                        focusManager.clearFocus()
+                    }),
                     modifier = Modifier.fillMaxWidth()
                         .onFocusChanged { searchFocused = it.isFocused }
                 )
@@ -769,6 +839,7 @@ fun HomeScreen(
                     // library order become Up Next, even when it
                     // was found through search. Popup "Play"
                     // uses this same onClick.
+                    focusManager.clearFocus()
                     onSongClick(
                         queueSongs,
                         queueSongs.indexOfFirst { it.id == song.id }
@@ -1719,6 +1790,96 @@ internal fun SongPopupHeader(song: Song) {
                                     .copy(alpha = 0.75f)
                             )
                             .padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Library corners (Device / Downloads), shown under the hero card.
+ * Device opens the current section on a screen in the same task
+ * (LibraryWindowActivity, no separate Recents entry); Downloads opens the offline Downloads
+ * screen. Counts come from the device library and DownloadsStore.
+ */
+@Composable
+private fun LibraryCornersRow(
+    deviceCount: Int,
+    downloadsCount: Int,
+    onOpenDevice: () -> Unit,
+    onOpenDownloads: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Card(
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = glassCardColor(
+                    MaterialTheme.colorScheme.secondaryContainer
+                )
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .clickable { onOpenDevice() }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Filled.PhoneAndroid,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.width(10.dp))
+                Column {
+                    Text(
+                        text = "Device",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "$deviceCount songs",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+        Card(
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = glassCardColor(
+                    MaterialTheme.colorScheme.secondaryContainer
+                )
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .clickable { onOpenDownloads() }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Filled.Download,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.width(10.dp))
+                Column {
+                    Text(
+                        text = "Downloads",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "$downloadsCount tracks",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }

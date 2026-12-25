@@ -265,8 +265,8 @@ fun HibikiDrawerContent(
                     .background(
                         Brush.linearGradient(
                             listOf(
-                                MaterialTheme.colorScheme.primaryContainer,
-                                MaterialTheme.colorScheme.secondaryContainer
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
+                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f)
                             )
                         )
                     )
@@ -295,9 +295,9 @@ fun HibikiDrawerContent(
                         Spacer(Modifier.height(2.dp))
                         Text(
                             text = if (songs.size == 1) {
-                                "1 song · fully offline"
+                                "1 song · on this device"
                             } else {
-                                "${songs.size} songs · fully offline"
+                                "${songs.size} songs · on this device"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer

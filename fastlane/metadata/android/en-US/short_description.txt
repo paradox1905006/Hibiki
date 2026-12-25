@@ -1,1 +1,1 @@
-Offline music player with equalizer, visualizer and cute companions.
+Music player with equalizer, visualizer, cute companions and optional YouTube Music online.

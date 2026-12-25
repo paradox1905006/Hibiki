@@ -29,7 +29,9 @@ enum class LyricsSource(val label: String) {
     SAVED("Saved on device"),
     EMBEDDED("Embedded in file"),
     LRCLIB("LRCLIB"),
-    ONLINE("Online")
+    ONLINE("Online"),
+    /** Fetched from the song's own source: YouTube Music. */
+    YOUTUBE_MUSIC("YouTube Music")
 }
 
 data class LyricsResult(
@@ -827,6 +829,123 @@ object LyricsRepository {
             i++
         }
         return -1
+    }
+
+    // ------------------------------------------------------------ source-first fetch
+    //
+    // Online songs come from YouTube Music, so their lyrics are
+    // fetched from YouTube Music FIRST (Innertube lyrics tab —
+    // see InnertubeClient.fetchYouTubeMusicLyrics; the same flow
+    // Metrolist's YouTubeLyricsProvider uses), and LRCLIB is
+    // only the fallback when the source itself has no lyrics.
+    // Device songs have no videoId, so they go straight to
+    // LRCLIB as before. A transport failure on YouTube Music
+    // is NOT "no lyrics" — it is reported as a connection
+    // problem and LRCLIB is not tried on top of it (it would
+    // fail the same way and hide the real cause).
+
+    /**
+     * The YouTube videoId for an online song, or null for a
+     * device song. Played online tracks are registered by id
+     * (OnlineTrackRegistry); library rows carry the watch-page
+     * URI instead, so that is the fallback.
+     */
+    fun videoIdFor(song: Song): String? {
+        OnlineTrackRegistry.trackForId(song.id)?.videoId
+            ?.takeIf { it.isNotBlank() }?.let { return it }
+        val uri = song.uri
+        if (uri.host == "music.youtube.com") {
+            uri.getQueryParameter("v")?.takeIf { it.isNotBlank() }
+                ?.let { return it }
+        }
+        return null
+    }
+
+    /** True when this song is an online (YouTube Music) song. */
+    fun isOnlineSong(song: Song): Boolean =
+        videoIdFor(song) != null || song.source == "YouTube Music"
+
+    /**
+     * Fetch lyrics from YouTube Music for an online song and
+     * save them on-device for offline use (same saved store as
+     * LRCLIB fetches). Failure carries a user-readable message:
+     * "YouTube Music has no lyrics for this song." when the
+     * source genuinely has none, a connection message when the
+     * request itself failed.
+     */
+    suspend fun fetchFromYouTubeMusic(
+        context: Context,
+        song: Song
+    ): Result<LyricsResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val videoId = videoIdFor(song)
+                ?: throw IllegalStateException(
+                    "This song is not from YouTube Music."
+                )
+            val auth = OnlineAuthStore.current()
+            val fetched = InnertubeClient.fetchYouTubeMusicLyrics(videoId, auth)
+            when (fetched.problem) {
+                InnertubeClient.YouTubeLyricsProblem.NO_LYRICS ->
+                    throw IllegalStateException(
+                        "YouTube Music has no lyrics for this song."
+                    )
+                InnertubeClient.YouTubeLyricsProblem.TRANSPORT ->
+                    throw IllegalStateException(fetched.detail)
+                InnertubeClient.YouTubeLyricsProblem.NONE -> {
+                    val parsed = parseLyricsText(
+                        fetched.text, LyricsSource.YOUTUBE_MUSIC
+                    ) ?: throw IllegalStateException(
+                        "YouTube Music has no lyrics for this song."
+                    )
+                    ensureActive()
+                    saveFetchedLyrics(context, song, fetched.text, parsed)
+                }
+            }
+        }.fold(
+            onSuccess = { Result.success(it) },
+            onFailure = { error ->
+                when (error) {
+                    is kotlinx.coroutines.CancellationException -> throw error
+                    is IllegalStateException -> Result.failure(error)
+                    else -> Result.failure(
+                        IllegalStateException(
+                            "Could not reach YouTube Music. Check " +
+                                "your internet connection and try again."
+                        )
+                    )
+                }
+            }
+        )
+    }
+
+    /**
+     * Fetch lyrics from the song's own source first. Online
+     * songs: YouTube Music, then LRCLIB only when YouTube
+     * Music has no lyrics for the song. Device songs: LRCLIB
+     * directly. When neither source has lyrics, the failure
+     * says so honestly instead of a bare "not found".
+     */
+    suspend fun fetchFromSource(
+        context: Context,
+        song: Song
+    ): Result<LyricsResult> {
+        val videoId = videoIdFor(song)
+        if (videoId == null) return fetchFromLrclib(context, song)
+        val fromYouTube = fetchFromYouTubeMusic(context, song)
+        if (fromYouTube.isSuccess) return fromYouTube
+        val youTubeError = fromYouTube.exceptionOrNull()
+        // Any source failure: LRCLIB gets its chance.
+        if (youTubeError is kotlinx.coroutines.CancellationException) {
+            throw youTubeError
+        }
+        val fromLrclib = fetchFromLrclib(context, song)
+        if (fromLrclib.isSuccess) return fromLrclib
+        return Result.failure(
+            IllegalStateException(
+                "Neither YouTube Music nor LRCLIB has lyrics " +
+                    "for this song."
+            )
+        )
     }
 
     // ------------------------------------------------------------ LRCLIB

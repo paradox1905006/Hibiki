@@ -38,7 +38,16 @@ data class Song(
     /** When the file was added/modified, epoch ms; 0 = unknown. */
     val dateAddedMs: Long = 0L,
     /** File size in bytes; 0 = unknown. */
-    val sizeBytes: Long = 0L
+    val sizeBytes: Long = 0L,
+    /**
+     * Remote artwork URL (YouTube Music thumbnail) for online
+     * songs, null for local songs. Carried through to the
+     * playing Song so SHOW_THUMBNAIL can load the song's real
+     * art over HTTP — albumId is 0 for online songs, so
+     * albumArtUri is always null for them and the old code fell
+     * back to the companion face in SHOW mode.
+     */
+    val thumbnailUrl: String? = null
 ) {
     /** Stable key grouping songs by containing folder + storage. */
     val folderKey: String
@@ -71,6 +80,12 @@ data class Song(
         } else {
             null
         }
+
+    /** Remote artwork URI (http/https thumbnail), or null. */
+    val remoteArtworkUri: Uri?
+        get() = thumbnailUrl
+            ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            ?.let { Uri.parse(it) }
 }
 
 object MusicRepository {

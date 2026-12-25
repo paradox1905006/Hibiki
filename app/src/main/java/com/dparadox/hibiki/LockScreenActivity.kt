@@ -20,6 +20,8 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -120,7 +122,7 @@ class LockScreenActivity : ComponentActivity() {
 
     private val unlockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == Intent.ACTION_USER_PRESENT) finish()
+            if (intent.action == Intent.ACTION_USER_PRESENT) finishAndRemoveTask()
         }
     }
 
@@ -128,12 +130,11 @@ class LockScreenActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
-            setTurnScreenOn(true)
+            setTurnScreenOn(false)
         } else {
             @Suppress("DEPRECATION")
             window.addFlags(
-                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
             )
         }
         // No FLAG_KEEP_SCREEN_ON: this is an ambient screen, the
@@ -163,7 +164,22 @@ class LockScreenActivity : ComponentActivity() {
                     companion = companion,
                     amoled = theme.mode == ThemeMode.AMOLED,
                     lastInteractionMs = lastInteractionMs.longValue,
-                    onFinish = { finish() }
+                    onFinish = { finishAndRemoveTask() },
+                    onSwipeUnlock = {
+                        val km = getSystemService(KeyguardManager::class.java)
+                        if (km == null || !km.isKeyguardLocked) {
+                            finishAndRemoveTask()
+                        } else {
+                            km.requestDismissKeyguard(
+                                this@LockScreenActivity,
+                                object : KeyguardManager.KeyguardDismissCallback() {
+                                    override fun onDismissSucceeded() {
+                                        finishAndRemoveTask()
+                                    }
+                                }
+                            )
+                        }
+                    }
                 )
             }
         }
@@ -180,8 +196,11 @@ class LockScreenActivity : ComponentActivity() {
         // already unlocked (unlock raced the launch, or the user
         // unlocked and came back), leave immediately.
         val keyguard = getSystemService(KeyguardManager::class.java)
-        if (keyguard != null && !keyguard.isKeyguardLocked) {
-            finish()
+        val power = getSystemService(android.os.PowerManager::class.java)
+        if (power?.isInteractive == true &&
+            keyguard != null && !keyguard.isKeyguardLocked
+        ) {
+            finishAndRemoveTask()
         }
     }
 
@@ -203,7 +222,8 @@ private fun LockScreenContent(
     companion: CompanionCharacter,
     amoled: Boolean,
     lastInteractionMs: Long,
-    onFinish: () -> Unit
+    onFinish: () -> Unit,
+    onSwipeUnlock: () -> Unit = {}
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val controller = remember { PlayerController(context) }
@@ -213,55 +233,52 @@ private fun LockScreenContent(
     }
     val state by controller.state.collectAsState()
     val visSettings by VisualizerSettingsStore.settings.collectAsState()
-    // Finish after 60s without user interaction. Every touch/key
-    // updates lastInteractionMs in the activity, relaunching this
-    // effect and restarting the countdown.
-    LaunchedEffect(lastInteractionMs) {
-        delay(60_000L)
-        onFinish()
-    }
     // Finish if playback stays paused for 15s: nothing ambient to
     // show, and the lock screen should not sit over the keyguard.
     LaunchedEffect(state.connected, state.isPlaying) {
         if (state.connected && !state.isPlaying) {
-            delay(15_000L)
+            delay(5 * 60_000L)
             onFinish()
         }
     }
-    // Mirror the player's Hide album art setting: hidden in the
-    // player means hidden here too, controls stay in place. This
-    // is re-read on every resume and on preference changes, not
-    // remembered once: toggling Hide album art in the player and
-    // coming back to this (still-alive) activity must not show
-    // the stale value from when it was first composed.
+    // Mirror the player's art mode: the same three modes
+    // (ThumbnailMode.kt) — show the song's thumbnail, show the
+    // character face, or hide the art entirely (transparent,
+    // background visible). This is re-read on every resume and
+    // on preference changes, not remembered once: changing the
+    // mode in the player and coming back to this (still-alive)
+    // activity must not show the stale value from when it was
+    // first composed.
     val prefs = remember {
         context.getSharedPreferences(
             "hibiki_prefs", android.content.Context.MODE_PRIVATE
         )
     }
-    val showArtCardState = remember {
+    val artModeState = remember {
         mutableStateOf(
-            prefs.getBoolean("now_playing_show_art_card", true)
+            com.dparadox.hibiki.ui.ThumbnailModeStore.read(context)
         )
     }
-    val showArtCard by showArtCardState
+    val artMode by artModeState
     DisposableEffect(context, prefs) {
-        fun refreshShowArtCard() {
-            showArtCardState.value =
-                prefs.getBoolean("now_playing_show_art_card", true)
+        fun refreshArtMode() {
+            artModeState.value =
+                com.dparadox.hibiki.ui.ThumbnailModeStore.read(context)
         }
-        refreshShowArtCard()
+        refreshArtMode()
         val prefListener =
             SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-                if (key == "now_playing_show_art_card") {
-                    refreshShowArtCard()
+                if (key == com.dparadox.hibiki.ui.ThumbnailModeStore.KEY_MODE ||
+                    key == com.dparadox.hibiki.ui.ThumbnailModeStore.LEGACY_KEY_SHOW_ART_CARD
+                ) {
+                    refreshArtMode()
                 }
             }
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
         val activity = context as? ComponentActivity
         val lifecycleObserver = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                refreshShowArtCard()
+                refreshArtMode()
             }
         }
         activity?.lifecycle?.addObserver(lifecycleObserver)
@@ -346,7 +363,10 @@ private fun LockScreenContent(
         lockLyricsFetching = true
         lockLyricsError = null
         lockScope.launch {
-            val fetched = LyricsRepository.fetchFromLrclib(context, song)
+            // Source first: an online song's lyrics come from
+            // YouTube Music itself; LRCLIB is only tried when
+            // the source has none (see fetchFromSource).
+            val fetched = LyricsRepository.fetchFromSource(context, song)
             if (state.currentSongId == song.id &&
                 state.currentUri == song.uri
             ) {
@@ -565,7 +585,15 @@ private fun LockScreenContent(
                             }
                         }
                     }
-                } else if (showArtCard) {
+                } else if (artMode ==
+                    com.dparadox.hibiki.ui.ThumbnailMode.CHARACTER_FACE
+                ) {
+                    com.dparadox.hibiki.ui.CompanionArtFallback(
+                        size = artSize, interactive = true
+                    )
+                } else if (artMode ==
+                    com.dparadox.hibiki.ui.ThumbnailMode.SHOW_THUMBNAIL
+                ) {
                     // No thumbnail (or undecodable artwork): companion
                     // face like the player, never the music note,
                     // whether Waifu Theme is on or off.
@@ -583,8 +611,10 @@ private fun LockScreenContent(
                         hasArtwork = state.hasArtwork
                     )
                 }
+                // HIDDEN: nothing — the empty art slot above is
+                // the whole rendering, background stays visible.
             }
-            Spacer(Modifier.height(28.dp))
+            Spacer(Modifier.weight(1f))
             Text(
                 text = state.title ?: "Nothing playing",
                 style = MaterialTheme.typography.headlineSmall,
@@ -724,12 +754,32 @@ private fun LockScreenContent(
                 Spacer(Modifier.size(8.dp))
                 Text(if (showLyrics) "Hide lyrics" else "Lyrics")
             }
-            Spacer(Modifier.weight(1f))
-            Text(
-                text = "Unlock to open Hibiki",
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.White.copy(alpha = 0.45f)
-            )
+            Spacer(Modifier.height(if (compact) 8.dp else 20.dp))
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pointerInput(Unit) {
+                        var total = 0f
+                        detectVerticalDragGestures(
+                            onDragStart = { total = 0f },
+                            onVerticalDrag = { change, dragAmount ->
+                                total += dragAmount
+                                change.consume()
+                            },
+                            onDragEnd = {
+                                if (total < -80f) onSwipeUnlock()
+                            }
+                        )
+                    }
+                    .padding(vertical = 12.dp)
+            ) {
+                Text(
+                    text = "Swipe up to unlock",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.65f)
+                )
+            }
             Spacer(Modifier.height(if (compact) 40.dp else 72.dp))
         }
         }

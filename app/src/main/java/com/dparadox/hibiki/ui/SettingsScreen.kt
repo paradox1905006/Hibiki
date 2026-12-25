@@ -261,14 +261,17 @@ fun SettingsScreen(
         ) {
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                 Text(
-                    text = "Hibiki 0.5.25",
+                    text = "Hibiki 0.5.41",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "Offline music player. No accounts; internet " +
-                        "is used only to fetch lyrics when you ask " +
-                        "and to check GitHub for updates.",
+                    text = "Music player. Your device library plays " +
+                        "without internet; internet is used only to fetch " +
+                        "lyrics when you ask, to check GitHub for " +
+                        "updates, and for the optional Online " +
+                        "(YouTube Music) section, which can sign in " +
+                        "with your Google account in-app.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -280,6 +283,30 @@ fun SettingsScreen(
                 TextButton(onClick = { showTerms = true }) {
                     Text("Terms & Conditions")
                 }
+                TextButton(onClick = {
+                    try {
+                        context.startActivity(
+                            android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse(
+                                    "https://github.com/paradox1905006/Hibiki"
+                                )
+                            )
+                        )
+                    } catch (e: Exception) { }
+                }) { Text("GitHub repository") }
+                TextButton(onClick = {
+                    try {
+                        context.startActivity(
+                            android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse(
+                                    "https://t.me/Parad0x1905006"
+                                )
+                            )
+                        )
+                    } catch (e: Exception) { }
+                }) { Text("Telegram") }
             }
         }
         Spacer(Modifier.height(48.dp))
@@ -762,7 +789,7 @@ private fun LauncherIconSection() {
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
                                 .size(52.dp)
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(androidx.compose.foundation.shape.CircleShape)
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
@@ -1269,23 +1296,13 @@ fun LockScreenToggle() {
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Lock screen visualizer",
+                    text = "Lock screen player",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = if (lockVisualizer && !visSettings.enabled) {
-                        "Show album art, controls, seek bar and the " +
-                            "bottom wave over the lock screen while " +
-                            "music plays. Needs the Visualizer on " +
-                            "master switch above - it is off, so " +
-                            "this will not appear yet."
-                    } else {
-                        "Show album art, controls, seek bar and the " +
-                            "bottom wave over the lock screen while " +
-                            "music plays. Needs the Visualizer on " +
-                            "master switch above."
-                    },
+                    text = "Show the player with artwork, controls and " +
+                        "seek bar over the lock screen while music plays.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

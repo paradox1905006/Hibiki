@@ -1,5 +1,14 @@
 package com.dparadox.hibiki.ui
 
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.material.icons.outlined.ThumbDown
+import androidx.compose.material.icons.outlined.ThumbUp
+import androidx.compose.material.icons.filled.ThumbDown
+import androidx.compose.material.icons.filled.ThumbUp
+import androidx.compose.material3.FilledTonalIconToggleButton
+import androidx.compose.runtime.collectAsState
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -31,7 +40,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Info
@@ -97,8 +108,7 @@ import com.dparadox.hibiki.data.formatDuration
 import com.dparadox.hibiki.player.PlayerUiState
 import kotlinx.coroutines.launch
 
-/** SharedPreferences key (file "hibiki_prefs", same as HibikiPrefs). */
-private const val KEY_SHOW_ART_CARD = "now_playing_show_art_card"
+/** The art mode is one shared setting (see ThumbnailMode.kt). */
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -124,6 +134,9 @@ fun NowPlayingScreen(
     /** Arm (true) / cancel (false) pause-at-end-of-current-song. */
     onSetSleepTimerEndOfSong: (Boolean) -> Unit = {},
     onAddCurrentToPlaylist: () -> Unit = {},
+    onSetSpeed: (Float) -> Unit = {},
+    onSetPitch: (Int) -> Unit = {},
+    onToggleReverse: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var menuOpen by remember { mutableStateOf(false) }
@@ -132,14 +145,10 @@ fun NowPlayingScreen(
     var showLyrics by remember { mutableStateOf(false) }
     var showCustomSleepTimer by remember { mutableStateOf(false) }
     val context = LocalContext.current
-    val prefs = remember(context) {
-        context.getSharedPreferences(
-            "hibiki_prefs", android.content.Context.MODE_PRIVATE
-        )
-    }
-    var showArtCard by remember {
-        mutableStateOf(prefs.getBoolean(KEY_SHOW_ART_CARD, true))
-    }
+    // One shared art mode (ThumbnailMode.kt): the menu below
+    // writes it, AlbumArt reads it — Now Playing and the
+    // mini-player always agree, and the mode survives restarts.
+    val artMode = rememberThumbnailMode()
     if (showDetails && song != null) {
         SongDetailsDialog(song = song, onDismiss = { showDetails = false })
     }
@@ -355,16 +364,28 @@ fun NowPlayingScreen(
                             })
                             add(HibikiMenuItem("Equalizer",
                                 Icons.Filled.GraphicEq) { onOpenEqualizer() })
-                            add(HibikiMenuItem(
-                                if (showArtCard) "Hide album art"
-                                else "Show album art",
-                                if (showArtCard) Icons.Filled.VisibilityOff
-                                else Icons.Filled.Visibility) {
-                                showArtCard = !showArtCard
-                                prefs.edit()
-                                    .putBoolean(KEY_SHOW_ART_CARD, showArtCard)
-                                    .apply()
-                            })
+                            // Art mode: three items, each named
+                            // for exactly what it shows. The active
+                            // one carries a check icon; the others
+                            // show their own icon. Tapping writes
+                            // the shared mode (AlbumArt + mini-
+                            // player follow it) and the menu
+                            // dismisses itself, as every row does.
+                            ThumbnailMode.entries.forEach { mode ->
+                                add(HibikiMenuItem(
+                                    mode.label,
+                                    if (artMode == mode) Icons.Filled.Check
+                                    else when (mode) {
+                                        ThumbnailMode.SHOW_THUMBNAIL ->
+                                            Icons.Filled.Visibility
+                                        ThumbnailMode.CHARACTER_FACE ->
+                                            Icons.Filled.Face
+                                        ThumbnailMode.HIDDEN ->
+                                            Icons.Filled.VisibilityOff
+                                    }) {
+                                    ThumbnailModeStore.write(context, mode)
+                                })
+                            }
                             add(HibikiMenuItem("Lyrics",
                                 Icons.Filled.Lyrics, song != null) {
                                 showLyrics = true
@@ -445,42 +466,60 @@ fun NowPlayingScreen(
             // Responsive art area: min(300 dp, available width).
             // The column already pads 24 dp each side, so maxWidth
             // here is screen width - 48 dp; narrow screens shrink
-            // the card instead of clipping it. Hiding the card
-            // leaves the same empty space (background character
-            // stays visible) and the controls below do not move up.
+            // the card instead of clipping it.
+            //
+            // Three modes (ThumbnailMode.kt), one shared setting:
+            // SHOW_THUMBNAIL shows the song's own art (AlbumArt,
+            // companion face only when the song has no art at
+            // all); CHARACTER_FACE shows the current waifu
+            // theme's face, tappable to cycle her expression;
+            // HIDDEN leaves the same empty space — fully
+            // transparent, so the background character stays
+            // clearly visible — and the controls below do not
+            // move up.
             BoxWithConstraints(
                 modifier = Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.Center
             ) {
-                val artSize = minOf(300.dp, maxWidth)
+                val artSize = minOf(280.dp, maxWidth)
                 Box(
                     modifier = Modifier.size(artSize),
                     contentAlignment = Alignment.Center
                 ) {
-                  if (showArtCard) {
-                    AnimatedContent(
-                        targetState = song?.id,
-                        transitionSpec = {
-                            (fadeIn() + scaleIn(initialScale = 0.94f)) togetherWith fadeOut()
-                        },
-                        label = "nowPlayingArt"
-                    ) {
-                        AlbumArt(
-                            song = song,
-                            size = artSize,
-                            cornerRadius = 32.dp,
-                            modifier = Modifier.scale(artScale),
-                            // No thumbnail: companion face instead of
-                            // the plain note; tap cycles her expression.
-                            companionFallback = true,
-                            companionInteractive = true
-                        )
+                  when (artMode) {
+                    ThumbnailMode.HIDDEN -> {
+                        // Nothing: no face, no thumbnail, no
+                        // card — the empty transparent box above
+                        // is the whole rendering.
+                    }
+                    ThumbnailMode.CHARACTER_FACE -> {
+                        CompanionArtFallback(size = artSize, interactive = true)
+                    }
+                    ThumbnailMode.SHOW_THUMBNAIL -> {
+                        AnimatedContent(
+                            targetState = song?.id,
+                            transitionSpec = {
+                                (fadeIn() + scaleIn(initialScale = 0.94f)) togetherWith fadeOut()
+                            },
+                            label = "nowPlayingArt"
+                        ) {
+                            AlbumArt(
+                                song = song,
+                                size = artSize,
+                                cornerRadius = 32.dp,
+                                modifier = Modifier.scale(artScale),
+                                // No thumbnail: companion face instead of
+                                // the plain note; tap cycles her expression.
+                                companionFallback = true,
+                                companionInteractive = true
+                            )
+                        }
                     }
                   }
                 }
             }
 
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(16.dp))
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -525,7 +564,7 @@ fun NowPlayingScreen(
                 }
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(8.dp))
 
             var scrubbing by remember { mutableStateOf(false) }
             var scrubFraction by remember { mutableFloatStateOf(0f) }
@@ -568,32 +607,60 @@ fun NowPlayingScreen(
                 )
             }
 
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
+            // One swipeable action row, YouTube Music style.
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-                modifier = Modifier.fillMaxWidth()
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
             ) {
-                TextButton(onClick = { onSeekBy(-10_000L) }, enabled = song != null) {
-                    Icon(Icons.Filled.Replay10, contentDescription = "Back 10 seconds")
-                    Spacer(Modifier.width(4.dp))
-                    Text("10s")
-                }
-                TextButton(onClick = { showQueue = true }) {
-                    Icon(Icons.Filled.QueueMusic, contentDescription = "Up Next")
+                song?.let { LikeDislikeRow(it) }
+                FilledTonalButton(onClick = { showQueue = true }) {
+                    Icon(Icons.Filled.QueueMusic, contentDescription = null)
                     Spacer(Modifier.width(4.dp))
                     Text(
                         if (playerState.queue.isEmpty()) "Up Next"
                         else "Up Next (${playerState.queue.size})"
                     )
                 }
-                TextButton(onClick = { onSeekBy(10_000L) }, enabled = song != null) {
-                    Text("10s")
-                    Spacer(Modifier.width(4.dp))
+                FilledTonalButton(onClick = { onSeekBy(-10_000L) }, enabled = song != null) {
+                    Icon(Icons.Filled.Replay10, contentDescription = "Back 10 seconds")
+                }
+                FilledTonalButton(onClick = { onSeekBy(10_000L) }, enabled = song != null) {
                     Icon(Icons.Filled.Forward10, contentDescription = "Forward 10 seconds")
                 }
+                FilledTonalButton(onClick = {
+                    val speeds = listOf(0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f, 4f)
+                    val idx = speeds.indexOfFirst { it >= playerState.speed - 0.01f }
+                    onSetSpeed(speeds[(idx + 1) % speeds.size])
+                }) { Text("Speed ${playerState.speed}x") }
+                FilledTonalButton(onClick = { onSetPitch(playerState.pitchSemitones - 1) }) {
+                    Text("Pitch -")
+                }
+                Text(
+                    text = if (playerState.pitchSemitones > 0)
+                        "+${playerState.pitchSemitones}" else "${playerState.pitchSemitones}",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                FilledTonalButton(onClick = { onSetPitch(playerState.pitchSemitones + 1) }) {
+                    Text("Pitch +")
+                }
+                FilledTonalButton(
+                    onClick = onToggleReverse,
+                    enabled = song != null && !playerState.reversePreparing
+                ) {
+                    Text(
+                        when {
+                            playerState.reversePreparing -> "Reversing..."
+                            playerState.reverse -> "Reverse ON"
+                            else -> "Reverse"
+                        }
+                    )
+                }
             }
-
+            Spacer(Modifier.height(8.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -664,10 +731,13 @@ fun NowPlayingScreen(
 
 /**
  * Lyrics bottom sheet. Local lyrics load first (.lrc sidecar, saved
- * fetch, embedded); LRCLIB is only contacted when the user taps
- * Fetch, and the result is saved on-device for offline use. A
- * picked .lrc file is copied into the same saved-lyrics store.
- * Synced lines highlight and auto-scroll with playback position.
+ * fetch, embedded); the song's own source is fetched first when
+ * the user taps Fetch — YouTube Music for an online song,
+ * LRCLIB only when the source has none (device songs go
+ * straight to LRCLIB) — and the result is saved on-device for
+ * offline use. A picked .lrc file is copied into the same
+ * saved-lyrics store. Synced lines highlight and auto-scroll
+ * with playback position.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -707,7 +777,10 @@ private fun LyricsSheet(
         val targetUri = song.uri
         loadingLocal = true
         error = null
-        val local = LyricsRepository.loadLocal(context, song)
+        var local = LyricsRepository.loadLocal(context, song)
+        if (local == null) {
+            local = LyricsRepository.fetchFromSource(context, song).getOrNull()
+        }
         val saved = LyricsRepository.hasSaved(context, song)
         if (isCurrent(targetId, targetUri)) {
             result = local
@@ -722,7 +795,11 @@ private fun LyricsSheet(
         fetching = true
         error = null
         scope.launch {
-            val fetched = LyricsRepository.fetchFromLrclib(context, target)
+            // Source first: an online song's lyrics come from
+            // YouTube Music itself; LRCLIB is only tried when
+            // the source has none. Device songs go straight to
+            // LRCLIB (see LyricsRepository.fetchFromSource).
+            val fetched = LyricsRepository.fetchFromSource(context, target)
             if (!isCurrent(target.id, target.uri)) return@launch
             fetching = false
             fetched
@@ -890,7 +967,7 @@ private fun LyricsSheet(
                     ) {
                         Text(
                             if (fetching) "Fetching..."
-                            else "Re-fetch from LRCLIB"
+                            else "Re-fetch lyrics"
                         )
                     }
                     TextButton(
@@ -953,9 +1030,17 @@ private fun LyricsSheet(
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = "Fetch them free from LRCLIB. They are " +
-                                "saved on this device, so they work " +
-                                "offline after that.",
+                            text = if (LyricsRepository.isOnlineSong(song)) {
+                                "Fetch them from YouTube Music — the " +
+                                    "song's own source. LRCLIB is tried " +
+                                    "only if YouTube Music has none. " +
+                                    "They are saved on this device, so " +
+                                    "they work offline after that."
+                            } else {
+                                "Fetch them free from LRCLIB. They are " +
+                                    "saved on this device, so they work " +
+                                    "offline after that."
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
@@ -1000,7 +1085,7 @@ private fun LyricsSheet(
                         ) {
                             Text(
                                 if (fetching) "Fetching synced lyrics..."
-                                else "Fetch synced lyrics from LRCLIB"
+                                else "Fetch synced lyrics"
                             )
                         }
                     }
@@ -1099,4 +1184,58 @@ private fun CustomSleepTimerDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
+}
+
+/** YouTube Music like / dislike for the playing online song. */
+@Composable
+private fun LikeDislikeRow(song: Song) {
+    val videoId = LyricsRepository.videoIdFor(song) ?: return
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val auth by com.dparadox.hibiki.data.OnlineAuthStore.state.collectAsState()
+    val likes by com.dparadox.hibiki.data.OnlineLikesStore.likes.collectAsState()
+    val state = likes[videoId] ?: com.dparadox.hibiki.data.OnlineLike.NONE
+
+    fun rate(target: com.dparadox.hibiki.data.OnlineLike) {
+        val message = if (!auth.hasSapCookie) "Sign in to rate tracks" else null
+        if (message != null) {
+            android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val next = if (state == target) com.dparadox.hibiki.data.OnlineLike.NONE else target
+        scope.launch {
+            if (com.dparadox.hibiki.data.InnertubeClient.setLike(videoId, next, auth)) {
+                com.dparadox.hibiki.data.OnlineLikesStore.set(context, videoId, next)
+            } else {
+                android.widget.Toast.makeText(
+                    context, "Couldn't update rating", android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    val liked = state == com.dparadox.hibiki.data.OnlineLike.LIKED
+    val disliked = state == com.dparadox.hibiki.data.OnlineLike.DISLIKED
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        // Colours come from the app theme (primary when selected).
+        FilledTonalIconToggleButton(
+            checked = liked,
+            onCheckedChange = { rate(com.dparadox.hibiki.data.OnlineLike.LIKED) }
+        ) {
+            Icon(
+                if (liked) Icons.Filled.ThumbUp else Icons.Outlined.ThumbUp,
+                contentDescription = "Like"
+            )
+        }
+        androidx.compose.foundation.layout.Spacer(Modifier.width(4.dp))
+        FilledTonalIconToggleButton(
+            checked = disliked,
+            onCheckedChange = { rate(com.dparadox.hibiki.data.OnlineLike.DISLIKED) }
+        ) {
+            Icon(
+                if (disliked) Icons.Filled.ThumbDown else Icons.Outlined.ThumbDown,
+                contentDescription = "Dislike"
+            )
+        }
+    }
 }

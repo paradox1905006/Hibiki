@@ -60,7 +60,7 @@ fun OnboardingScreen(
             contentDescription = "Hibiki logo",
             modifier = Modifier
                 .size(88.dp)
-                .clip(RoundedCornerShape(24.dp))
+                .clip(androidx.compose.foundation.shape.CircleShape)
         )
         Spacer(Modifier.height(16.dp))
         Text(

@@ -30,11 +30,23 @@ import com.dparadox.hibiki.LockScreenActivity
 import com.dparadox.hibiki.R
 import com.dparadox.hibiki.audio.DspEqAudioProcessor
 import com.dparadox.hibiki.audio.EqualizerManager
+import com.dparadox.hibiki.data.CrashReporter
 import com.dparadox.hibiki.data.HibikiPrefs
+import com.dparadox.hibiki.data.InnertubeClient
+import com.dparadox.hibiki.data.OnlineAuthStore
+import com.dparadox.hibiki.data.OnlineId
+import com.dparadox.hibiki.data.OnlineStsStore
+import com.dparadox.hibiki.data.OnlineTrackRegistry
 import com.dparadox.hibiki.data.PersistedQueueItem
 import com.dparadox.hibiki.data.VisualizerSettingsStore
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Background playback service. Media3 handles the media notification,
@@ -81,6 +93,15 @@ class PlaybackService : MediaSessionService() {
      * skip that cancels the end-of-song sleep timer.
      */
     private var errorSkipInProgress = false
+    /**
+     * In-place retry bookkeeping (0.5.39): the mediaId of the
+     * Online item whose failed URL is currently being
+     * re-resolved. One retry per item — a second failure on the
+     * same item falls through to the skip below instead of
+     * retrying forever.
+     */
+    private var retryingMediaId: String? = null
+    private val retryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     /** Last lock-visualizer launch, to avoid double launches. */
     private var lastLockLaunchMs = 0L
     private val handler = Handler(Looper.getMainLooper())
@@ -132,22 +153,48 @@ class PlaybackService : MediaSessionService() {
     private val dspEqProcessor = DspEqAudioProcessor()
     private lateinit var fftProcessor: FftAudioProcessor
 
+    private var lockArmed = false
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action != Intent.ACTION_SCREEN_OFF) return
             val player = mediaSession?.player ?: return
-            if (!player.isPlaying) return
-            if (lockVisualizerWanted()) showLockScreenVisualizer()
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    // Put the player up now, so it is already there
+                    // when the user turns the screen on.
+                    cancelLockNotification()
+                    lockArmed = player.isPlaying && lockVisualizerWanted()
+                    if (lockArmed) {
+                        lastLockLaunchMs = 0L
+                        showLockScreenVisualizer(screenGoingOff = true)
+                    }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    if (lockArmed && player.isPlaying &&
+                        lockVisualizerWanted()) {
+                        lockArmed = false
+                        showLockScreenVisualizer()
+                    }
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    lockArmed = false
+                    // A pending full-screen intent must not open
+                    // the app after unlock.
+                    cancelLockNotification()
+                }
+            }
         }
     }
 
-    /** Lock takeover allowed: its own toggle + master visualizer. */
+    private fun cancelLockNotification() {
+        getSystemService(NotificationManager::class.java)
+            ?.cancel(LOCK_NOTIFICATION_ID)
+    }
+
+    /** Lock screen player allowed: its own toggle. */
     private fun lockVisualizerWanted(): Boolean {
-        if (!HibikiPrefs(this).lockVisualizerEnabled()) return false
-        // Master visualizer switch also gates the lock takeover
-        // (explained in Settings next to both toggles).
-        VisualizerSettingsStore.init(this)
-        return VisualizerSettingsStore.settings.value.enabled
+        // The lock screen is a player, so it has its own switch only;
+        // the visualizer setting just controls the wave drawn on it.
+        return HibikiPrefs(this).lockVisualizerEnabled()
     }
 
     /**
@@ -158,7 +205,10 @@ class PlaybackService : MediaSessionService() {
      */
     private fun maybeShowLockOnPlaybackStart() {
         val power = getSystemService(PowerManager::class.java)
-        if (power?.isInteractive != false) return
+        // Never wake the display: only show when user already woke it.
+        if (power?.isInteractive != true) return
+        val keyguard = getSystemService(android.app.KeyguardManager::class.java)
+        if (keyguard?.isKeyguardLocked != true) return
         if (lockVisualizerWanted()) showLockScreenVisualizer()
     }
 
@@ -304,31 +354,139 @@ class PlaybackService : MediaSessionService() {
                 // pauses instead of looping forever.
                 consecutivePlayerErrors++
                 val wasPlaying = player.playWhenReady
-                if (player.hasNextMediaItem() &&
-                    consecutivePlayerErrors <= player.mediaItemCount
-                ) {
-                    // Mark before seeking: the resulting transition
-                    // must re-arm (not cancel) end-of-song sleep.
-                    errorSkipInProgress = true
-                    player.seekToNextMediaItem()
-                    player.prepare()
-                    // Only resume if it was playing: a paused
-                    // restore hitting a deleted file must not
-                    // suddenly start audible playback.
-                    if (wasPlaying) player.play() else player.pause()
-                } else {
-                    // No skip, so no media-item transition is
-                    // coming to clear this: a stale flag would
-                    // make the next manual transition look like
-                    // an error skip (sleep timer re-armed instead
-                    // of cancelled). Clear it here.
-                    errorSkipInProgress = false
-                    player.pause()
+                // Skip to the next item (the old behaviour), used
+                // only when the in-place retry below cannot save
+                // this item.
+                fun skipToNext() {
+                    if (player.hasNextMediaItem() &&
+                        consecutivePlayerErrors <= player.mediaItemCount
+                    ) {
+                        // Mark before seeking: the resulting transition
+                        // must re-arm (not cancel) end-of-song sleep.
+                        errorSkipInProgress = true
+                        player.seekToNextMediaItem()
+                        player.prepare()
+                        // Only resume if it was playing: a paused
+                        // restore hitting a deleted file must not
+                        // suddenly start audible playback.
+                        if (wasPlaying) player.play() else player.pause()
+                    } else {
+                        // No skip, so no media-item transition is
+                        // coming to clear this: a stale flag would
+                        // make the next manual transition look like
+                        // an error skip (sleep timer re-armed instead
+                        // of cancelled). Clear it here.
+                        errorSkipInProgress = false
+                        player.pause()
+                    }
                 }
+                // 0.5.39 — IN-PLACE RETRY (Metrolist's
+                // reportPlaybackFailure + refresh): an Online
+                // item whose stream URL just failed (dead /
+                // expired / 403 URL from the resolver race) is
+                // re-resolved ONCE, in place, with the client
+                // that produced the dead URL excluded — the
+                // player then plays the SAME song instead of
+                // silently moving on to another one. This is
+                // the fix for "tapped song doesn't play, but
+                // pressing Next plays it": Next worked because
+                // it re-resolved; now the retry happens
+                // automatically, in place, and the tapped song
+                // stays the current song. A downloaded / device
+                // file, or a second failure on the same item,
+                // skips as before — a broken file must never
+                // retry forever.
+                val erroring = player.currentMediaItem
+                val erroringId = erroring?.mediaId
+                val erroringIndex = player.currentMediaItemIndex
+                val onlineVideoId = erroringId?.toLongOrNull()
+                    ?.takeIf { OnlineId.isOnlineId(it) }
+                    ?.let { OnlineTrackRegistry.trackForId(it)?.videoId }
+                if (onlineVideoId != null && retryingMediaId != erroringId) {
+                    retryingMediaId = erroringId
+                    // Tell the resolver the URL died: evict the
+                    // cached URL and exclude its client, so the
+                    // re-resolve below cannot hand back the
+                    // same dead URL.
+                    InnertubeClient.reportPlaybackFailure(onlineVideoId)
+                    retryScope.launch {
+                        // Bounded: the old 6 s cap was shorter
+                        // than a single slow resolve (a healthy
+                        // one lands in <1 s, a slow one can take
+                        // 30 s), so the retry almost always
+                        // expired and the player skipped to the
+                        // next song — the user saw "my tap
+                        // didn't play, something else played".
+                        // 0.5.40: 30 s (Metrolist's refresh uses
+                        // the full resolve timeout); a retry that
+                        // still cannot answer falls through to
+                        // the skip below instead of leaving the
+                        // player paused in error state.
+                        // 0.5.41: the resolve can still throw
+                        // (auth / sts read, a cancelled flight) —
+                        // an uncaught throw here kills the service
+                        // process, i.e. the app, mid-playback. A
+                        // failed retry falls through to the skip
+                        // below instead.
+                        val stream = try {
+                            withTimeoutOrNull(30_000) {
+                                InnertubeClient.streamUrl(
+                                    onlineVideoId,
+                                    OnlineAuthStore.current(),
+                                    OnlineStsStore.currentOrFallback()
+                                )
+                            }
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            null
+                        }
+                        // ExoPlayer may only be touched on the main
+                        // thread, reads included, so the checks and
+                        // the swap both run inside this post.
+                        handler.post {
+                            val p = exoPlayer ?: return@post
+                            // The user may have skipped or tapped
+                            // another song while the retry ran.
+                            if (p.currentMediaItem?.mediaId != erroringId ||
+                                p.currentMediaItemIndex != erroringIndex
+                            ) return@post
+                            if (stream == null) {
+                                // Retry failed too: skip.
+                                skipToNext()
+                                return@post
+                            }
+                            val replacement = erroring.buildUpon()
+                                .setUri(android.net.Uri.parse(stream.url))
+                                .build()
+                            p.replaceMediaItem(erroringIndex, replacement)
+                            p.prepare()
+                            if (wasPlaying) p.play() else p.pause()
+                            consecutivePlayerErrors = 0
+                            HibikiWidgets.refreshAll(this@PlaybackService)
+                        }
+                    }
+                    HibikiWidgets.refreshAll(this@PlaybackService)
+                    return
+                }
+                skipToNext()
                 HibikiWidgets.refreshAll(this@PlaybackService)
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                // 0.5.41: remember what is playing for the crash
+                // report (CrashReporter): if the app dies on the
+                // next track, the next launch can say which song.
+                CrashReporter.playingInfo = mediaItem?.let {
+                    val title = it.mediaMetadata.title?.toString().orEmpty()
+                    val artist = it.mediaMetadata.artist?.toString().orEmpty()
+                    listOf(title, artist).filter { s -> s.isNotBlank() }
+                        .joinToString(" — ").takeIf { s -> s.isNotBlank() }
+                }
+                // A retry belongs to one item only: once playback
+                // has moved to a different item, that item may
+                // retry again if it fails later.
+                if (mediaItem?.mediaId != retryingMediaId) retryingMediaId = null
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
                     reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
                 ) {
@@ -351,7 +509,11 @@ class PlaybackService : MediaSessionService() {
         mediaSession = MediaSession.Builder(this, player)
             .setCallback(sessionCallback)
             .build()
-        registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        registerReceiver(screenOffReceiver, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        })
         restoreSleepTimer()
         handler.postDelayed(serviceTick, TICK_MS)
     }
@@ -442,8 +604,10 @@ class PlaybackService : MediaSessionService() {
                         PersistedQueueItem(
                             mediaId = item.mediaId,
                             // Checked non-blank in the signature pass.
-                            uri = item.localConfiguration?.uri
-                                ?.toString() ?: "",
+                            uri = metadata.extras
+                                ?.getString("hibiki_original_uri")
+                                ?: item.localConfiguration?.uri
+                                    ?.toString() ?: "",
                             title = metadata.title?.toString()
                                 ?.takeIf { it.isNotBlank() }
                                 ?: "Unknown title",
@@ -563,7 +727,15 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    private fun showLockScreenVisualizer() {
+    private fun showLockScreenVisualizer(screenGoingOff: Boolean = false) {
+        // With the screen on, only show over a locked phone. At screen
+        // off the keyguard may not be locked yet (lock delay).
+        if (!screenGoingOff) {
+            val power = getSystemService(PowerManager::class.java)
+            if (power?.isInteractive != true) return
+            val keyguard = getSystemService(android.app.KeyguardManager::class.java)
+            if (keyguard?.isKeyguardLocked != true) return
+        }
         // Screen-off broadcast + playback-start can race; one
         // launch per few seconds is plenty.
         val now = System.currentTimeMillis()
@@ -583,7 +755,10 @@ class PlaybackService : MediaSessionService() {
         val canFullScreen = Build.VERSION.SDK_INT <
             Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
             manager.canUseFullScreenIntent()
-        if (!canFullScreen) {
+        // "Display over other apps" allows a direct start from the
+        // background, which is the reliable path on most phones.
+        val canOverlay = android.provider.Settings.canDrawOverlays(this)
+        if (canOverlay || !canFullScreen) {
             // Single launch path: direct start only. Works on some
             // OEMs / when background-launch exempt; if blocked, the
             // visualizer simply does not appear and music plays on.
@@ -738,6 +913,7 @@ class PlaybackService : MediaSessionService() {
         // play/next/previous restores it into the next service.
         persistQueueState(itemsMayHaveChanged = false)
         handler.removeCallbacks(serviceTick)
+        retryScope.cancel()
         // The persisted sleep timer is deliberately left in prefs:
         // restoreSleepTimer() picks it up on the next service create.
         exoPlayer = null

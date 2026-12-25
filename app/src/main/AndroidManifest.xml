@@ -13,12 +13,19 @@
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <!-- Floating visualizer over other apps (opt-in, Settings). -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-    <!-- INTERNET is used only to fetch lyrics when the user asks for
-         them and to check GitHub for a newer Hibiki release;
-         playback and the library stay fully offline. -->
+    <!-- INTERNET is used to fetch lyrics when the user asks for
+         them, to check GitHub for a newer Hibiki release, and for
+         the optional Online (YouTube Music) section; playing
+         your device library needs no internet.
+         ACCESS_NETWORK_STATE lets the app tell whether there is
+         internet at all, so it can show the Online home or the
+         offline Downloads / Device fallback instead of failing
+         every Online call silently. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
+        android:name=".HibikiApp"
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -199,11 +206,25 @@
 
         <activity
             android:name=".LockScreenActivity"
+            android:taskAffinity="com.dparadox.hibiki.lock"
             android:exported="false"
             android:excludeFromRecents="true"
             android:launchMode="singleTop"
             android:showWhenLocked="true"
-            android:turnScreenOn="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+            android:theme="@style/Theme.Hibiki" />
+
+        <!-- Device library in the SAME task as the main window:
+             no documentLaunchMode, no NEW_TASK / MULTIPLE_TASK,
+             so it never gets its own Recents entry and the system
+             back button / swipe gesture returns to the Library
+             underneath it. launchMode singleTop + REORDER_TO_FRONT
+             in launch() means a second Device tap brings the one
+             open window forward instead of opening another. -->
+        <activity
+            android:name=".ui.LibraryWindowActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
             android:theme="@style/Theme.Hibiki" />
 

@@ -44,7 +44,7 @@ import com.dparadox.hibiki.R
  * Bump this when the terms text changes meaningfully; users who
  * accepted an older version will see the terms screen once again.
  */
-const val HIBIKI_TERMS_VERSION = 1
+const val HIBIKI_TERMS_VERSION = 5
 
 private data class TermsSection(
     val icon: ImageVector,
@@ -55,10 +55,18 @@ private data class TermsSection(
 private val TERMS_SECTIONS: List<TermsSection> = listOf(
     TermsSection(
         Icons.Filled.CloudOff,
-        "Offline first, always",
-        "Your music plays fully offline. Hibiki connects to the " +
+        "Your library, online or offline",
+        "Your own music lives on your phone — Hibiki reads the " +
+            "audio files already on your phone and plays them " +
+            "without internet. Hibiki also has an optional Online " +
+            "(YouTube Music) section: it needs internet, and " +
+            "browsing works without signing in (a temporary guest " +
+            "session). Besides that, Hibiki connects to the " +
             "internet only when you ask it to fetch lyrics for a " +
-            "song. No ads, no account, no sign-up, no tracking."
+            "song or check for updates. No ads, no tracking. " +
+            "Signing in to YouTube Music is optional — and it may " +
+            "violate YouTube's Terms of Service, so it is your " +
+            "choice and your risk."
     ),
     TermsSection(
         Icons.Filled.Lock,
@@ -161,7 +169,7 @@ fun TermsScreen(onAccept: () -> Unit) {
                 contentDescription = "Hibiki logo",
                 modifier = Modifier
                     .size(88.dp)
-                    .clip(RoundedCornerShape(24.dp))
+                    .clip(androidx.compose.foundation.shape.CircleShape)
             )
             Spacer(Modifier.width(16.dp))
             // Per-character headphone logo next to the default logo.
@@ -172,7 +180,7 @@ fun TermsScreen(onAccept: () -> Unit) {
                 contentDescription = "Companion logo",
                 modifier = Modifier
                     .size(88.dp)
-                    .clip(RoundedCornerShape(24.dp))
+                    .clip(androidx.compose.foundation.shape.CircleShape)
             )
         }
         Spacer(Modifier.height(16.dp))

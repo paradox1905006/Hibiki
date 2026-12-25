@@ -25,6 +25,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,11 +35,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Pause
@@ -49,6 +53,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -66,6 +71,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -77,10 +84,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -89,13 +98,26 @@ import com.dparadox.hibiki.data.HibikiPrefs
 import com.dparadox.hibiki.data.MusicRepository
 import com.dparadox.hibiki.data.Song
 import com.dparadox.hibiki.data.CompanionStore
+import com.dparadox.hibiki.data.CrashReporter
 import com.dparadox.hibiki.data.WaifuThemeStore
 import com.dparadox.hibiki.data.LibrarySettingsStore
 import com.dparadox.hibiki.data.PlaylistStore
 import com.dparadox.hibiki.data.UpdateChecker
 import com.dparadox.hibiki.data.ThemeSettingsStore
 import com.dparadox.hibiki.data.VisualizerSettingsStore
+import com.dparadox.hibiki.data.DownloadsStore
+import com.dparadox.hibiki.data.InnertubeClient
 import com.dparadox.hibiki.data.LyricsRepository
+import com.dparadox.hibiki.data.OnlineAuthStore
+import com.dparadox.hibiki.data.OnlineStsStore
+import com.dparadox.hibiki.data.OnlineConnectivity
+import com.dparadox.hibiki.data.OnlineHomeCache
+import com.dparadox.hibiki.data.OnlineId
+import com.dparadox.hibiki.data.OnlineLikesStore
+import com.dparadox.hibiki.data.OnlineSubscriptionsStore
+import com.dparadox.hibiki.data.OnlineTrack
+import com.dparadox.hibiki.data.OnlineTrackRegistry
+import com.dparadox.hibiki.data.StreamProblem
 import com.dparadox.hibiki.player.FloatingVisualizer
 import com.dparadox.hibiki.player.HibikiWidgets
 import com.dparadox.hibiki.player.PlayerController
@@ -106,6 +128,11 @@ import com.dparadox.hibiki.ui.HomeScreen
 import com.dparadox.hibiki.ui.LibraryFilter
 import com.dparadox.hibiki.ui.AddToPlaylistDialog
 import com.dparadox.hibiki.ui.BottomWaveVisualizer
+import com.dparadox.hibiki.ui.DownloadsScreen
+import com.dparadox.hibiki.ui.LibraryWindowActivity
+import com.dparadox.hibiki.ui.OnlineLoginScreen
+import com.dparadox.hibiki.ui.OnlineBackStack
+import com.dparadox.hibiki.ui.OnlineScreen
 import com.dparadox.hibiki.ui.NowPlayingScreen
 import com.dparadox.hibiki.ui.HIBIKI_TERMS_VERSION
 import com.dparadox.hibiki.ui.SettingsScreen
@@ -119,10 +146,20 @@ import com.dparadox.hibiki.ui.logoResFor
 import com.dparadox.hibiki.ui.rememberCurrentCompanion
 import com.dparadox.hibiki.ui.liquidGlass
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
-private enum class HibikiTab { LIBRARY, EQUALIZER }
+private enum class HibikiTab { ONLINE, LIBRARY, EQUALIZER }
+
+/**
+ * Stream URLs from YouTube expire after roughly 6 hours; a
+ * queued Online track is re-resolved once its URL is older than
+ * 4 hours, so the queue never stalls on a dead URL.
+ */
+private const val ONLINE_STREAM_MAX_AGE_MS = 4L * 60L * 60L * 1000L
 
 /**
  * Process-wide library cache. Closing/re-entering Hibiki while the
@@ -154,6 +191,40 @@ private object LibraryCache {
 }
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        /**
+         * Equalizer-open requests for the main window. The Device
+         * window's EQ button fires an intent at this singleTop
+         * activity; onNewIntent() bumps this flow and HibikiApp
+         * opens the Equalizer tab. A flow (not a one-shot extra
+         * read in LaunchedEffect(Unit)) because onNewIntent can
+         * arrive any number of times while the activity is alive.
+         */
+        val openEqualizerRequests = MutableStateFlow(0L)
+
+        /**
+         * Play-an-Online-track requests from the Device window
+         * (videoId). The Device window has no stream resolver of
+         * its own; it asks the main window to play the track.
+         * Null = no pending request.
+         */
+        val playOnlineRequests = MutableStateFlow<String?>(null)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // singleTop reorder: the activity was already alive, so
+        // onCreate / LaunchedEffect(Unit) never re-ran — this is
+        // the only path that honours the extra (P0-2 fix).
+        if (intent.getBooleanExtra("open_equalizer", false)) {
+            openEqualizerRequests.value = System.currentTimeMillis()
+        }
+        intent.getStringExtra("play_online_video_id")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { playOnlineRequests.value = it }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -164,8 +235,22 @@ class MainActivity : ComponentActivity() {
         CompanionStore.init(this)
         WaifuThemeStore.init(this)
         PlaylistStore.init(this)
+        OnlineAuthStore.init(this)
+        OnlineLikesStore.init(this)
+        OnlineSubscriptionsStore.init(this)
+        OnlineStsStore.init(this)
+        OnlineTrackRegistry.init(this)
+        DownloadsStore.init(this)
         LibraryCache.loadFromDisk(this)
         FloatingVisualizer.init(this)
+        // Cold start from the Device window's EQ button: honour
+        // the extra through the same flow HibikiApp collects.
+        if (intent.getBooleanExtra("open_equalizer", false)) {
+            openEqualizerRequests.value = System.currentTimeMillis()
+        }
+        intent.getStringExtra("play_online_video_id")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { playOnlineRequests.value = it }
         // GitHub update check: keep the 3-hour alarm armed and check
         // now if the last check is older than 3 hours.
         UpdateChecker.schedule(this)
@@ -270,10 +355,78 @@ private fun HibikiApp(companion: CompanionCharacter) {
     }
     var favorites by remember { mutableStateOf(prefs.favorites()) }
     var recents by remember { mutableStateOf(prefs.recents()) }
-    var tab by remember { mutableStateOf(HibikiTab.LIBRARY) }
+    // Landing tab ("home"): Online when there is internet,
+    // Library (device) when offline — the offline fallback shows
+    // Downloads / Device first.
+    //
+    // CLOSE / BACK RULE (one rule per kind, everywhere):
+    // closing an overlay (Settings, Downloads, Online login)
+    // returns to the tab it opened from (returnTab, captured
+    // below); closing the Equalizer, and pressing Back from any
+    // tab, returns to the home tab. There is no per-door
+    // destination (the old code sent Settings back to ONLINE, the
+    // Equalizer back to LIBRARY, and Back to ONLINE — three
+    // different answers to the same question).
+    //
+    // The home tab is re-evaluated when connectivity changes, but
+    // only while the user has not picked a tab by hand: a user
+    // who deliberately opened the Library while online must not
+    // be yanked back to Online when the network flaps.
+    var homeTab by remember {
+        mutableStateOf(
+            if (OnlineConnectivity.isOnline(context)) HibikiTab.ONLINE
+            else HibikiTab.LIBRARY
+        )
+    }
+    var tab by remember { mutableStateOf(homeTab) }
+    var tabManuallyChosen by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        val unregister = OnlineConnectivity.observe(context) { online ->
+            scope.launch {
+                val nextHome =
+                    if (online) HibikiTab.ONLINE else HibikiTab.LIBRARY
+                homeTab = nextHome
+                if (!tabManuallyChosen) tab = nextHome
+            }
+        }
+        onDispose { unregister() }
+    }
+
+    // Launched from the Device window's EQ button: open the
+    // Equalizer tab in this (main) window. Collected from
+    // MainActivity.openEqualizerRequests, which onNewIntent()
+    // bumps on every reorder — the old LaunchedEffect(Unit) read
+    // of the launch intent only ran once, so the EQ button was
+    // dead whenever MainActivity was already alive (P0-2 fix).
+    val eqRequest by MainActivity.openEqualizerRequests.collectAsState()
+    LaunchedEffect(eqRequest) {
+        if (eqRequest > 0L) tab = HibikiTab.EQUALIZER
+    }
     var showNowPlaying by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var showDownloads by remember { mutableStateOf(false) }
+    var showOnlineLogin by remember { mutableStateOf(false) }
+    // Online tab's internal back stack (0.5.41): the Online screen
+    // publishes its sub-view back handler here; MainActivity's
+    // BackHandler asks it first while the Online tab is showing.
+    val onlineBackStack = remember { OnlineBackStack() }
+    // Downloads opened by a back press from Library (offline):
+    // a further back exits instead of looping to Library.
+    var downloadsOpenedByBack by remember { mutableStateOf(false) }
     var showEqUnsavedDialog by remember { mutableStateOf(false) }
+    // Tab to return to when an overlay (Settings / Downloads /
+    // Online login) closes: the tab that was showing when it
+    // opened. Tab-level destinations (Back from a tab, closing
+    // the Equalizer) always go to homeTab instead — see the
+    // rule documented at homeTab above.
+    var returnTab by remember { mutableStateOf(homeTab) }
+    LaunchedEffect(showSettings) { if (showSettings) returnTab = tab }
+    LaunchedEffect(showDownloads) {
+        if (showDownloads) returnTab = tab
+        else downloadsOpenedByBack = false
+    }
+    LaunchedEffect(showOnlineLogin) { if (showOnlineLogin) returnTab = tab }
     // Where the user was heading when the unsaved-EQ dialog
     // intercepted them (Library tab, Settings, or Now Playing via
     // the mini-player); run after Save/Discard, dropped on dismiss.
@@ -289,6 +442,9 @@ private fun HibikiApp(companion: CompanionCharacter) {
     val playlistListState = remember { LazyListState() }
     val drawerListState = remember { LazyListState() }
     val homeQueryState = remember { mutableStateOf("") }
+    val homeSortOrderState = remember {
+        mutableStateOf(prefs.librarySortOrder())
+    }
     val homeFilterState = remember { mutableStateOf(LibraryFilter.ALL) }
     val homeSourceFilterState = remember { mutableStateOf<String?>(null) }
     val homeSelectedPlaylistIdState =
@@ -297,6 +453,14 @@ private fun HibikiApp(companion: CompanionCharacter) {
     val homeSelectedFolderKeyState =
         remember { mutableStateOf(prefs.selectedFolderKey()) }
     var lastBackPressMs by remember { mutableStateOf(0L) }
+    // Crash report from the previous run (0.5.41): loaded once on
+    // launch, shown in the dialog after the BackHandler below.
+    var crashReport by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        crashReport = withContext(Dispatchers.IO) {
+            CrashReporter.loadPendingReport(context)
+        }
+    }
     var termsAccepted by remember {
         mutableStateOf(prefs.acceptedTermsVersion() >= HIBIKI_TERMS_VERSION)
     }
@@ -602,10 +766,27 @@ private fun HibikiApp(companion: CompanionCharacter) {
     }
 
     val playerState by controller.state.collectAsState()
+    // When each queued Online track's stream URL was resolved
+    // (epoch ms); 0 = downloaded file, never expires. Used by
+    // the re-resolve LaunchedEffect below.
+    val onlineStreamAges = remember { mutableStateMapOf<Long, Long>() }
+    // Guards the playOnlineTrack race: tapping two Online tracks
+    // in quick succession starts two resolving coroutines; only
+    // the newest generation may touch the queue, the older one
+    // stops as soon as it notices it was superseded.
+    var onlinePlayGeneration by remember { mutableIntStateOf(0) }
+    // The Online track currently being resolved (0.5.38): a tap
+    // used to show NOTHING until the stream URL came back, so a
+    // 30-second resolve looked like a dead tap — no popup, no
+    // error, no play. While this is set, the bottom bar shows
+    // "Loading <title>…" with a spinner; it clears the moment
+    // the tapped track starts or fails (with its real reason
+    // toasted on failure).
+    var onlineResolvingTitle by remember { mutableStateOf<String?>(null) }
     val currentSong = remember(
         songs, playerState.currentSongId, playerState.title,
         playerState.artist, playerState.album, playerState.currentUri,
-        playerState.durationMs
+        playerState.durationMs, playerState.artworkUri
     ) {
         songs.firstOrNull { it.id == playerState.currentSongId }
             // Refresh may have removed the playing song from the
@@ -623,9 +804,21 @@ private fun HibikiApp(companion: CompanionCharacter) {
                     album = playerState.album ?: "",
                     albumId = 0L,
                     durationMs = playerState.durationMs,
-                    uri = uri
+                    uri = uri,
+                    // Online songs: without the URL every screen
+                    // falls back to the character face.
+                    thumbnailUrl = playerState.artworkUri?.toString()
+                        ?.takeIf { it.startsWith("http") }
                 )
             }
+    }
+    // Fetch lyrics when a song starts (source first, then LRCLIB).
+    LaunchedEffect(currentSong?.id) {
+        val song = currentSong ?: return@LaunchedEffect
+        val lyrics = com.dparadox.hibiki.data.LyricsRepository
+        if (lyrics.loadLocal(context, song) == null) {
+            lyrics.fetchFromSource(context, song)
+        }
     }
     LaunchedEffect(playerState.currentSongId) {
         recents = prefs.recents()
@@ -654,6 +847,247 @@ private fun HibikiApp(companion: CompanionCharacter) {
         favorites = prefs.favorites()
         // Widget heart must not stay stale after an in-app toggle.
         HibikiWidgets.refreshAll(context)
+    }
+
+    /** Open the Library's current section on top of this task
+     * (same Recents entry; back returns here). */
+    fun openDeviceWindow() {
+        LibraryWindowActivity.launch(
+            context,
+            filter = when (homeFilterState.value) {
+                LibraryFilter.FAVORITES -> "FAVORITES"
+                LibraryFilter.RECENT -> "RECENT"
+                else -> "ALL"
+            },
+            playlistId = homeSelectedPlaylistIdState.value ?: -1L,
+            album = homeSelectedAlbumState.value ?: "",
+            folderKey = homeSelectedFolderKeyState.value ?: "",
+            // The window used to open with the section only — the
+            // sort order and search query were lost. Pass them
+            // through so the window shows the same list the user
+            // was looking at.
+            sortOrder = homeSortOrderState.value.name,
+            query = homeQueryState.value
+        )
+    }
+
+    /**
+     * Play an Online track. 0.5.31 rewrite — the old code
+     * resolved the WHOLE shelf up front (tapped track + every
+     * Up Next item) and then toasted "N tracks couldn't play
+     * and were skipped" when most of them were ciphered-only.
+     * The user tapped ONE song and was told 31 tracks failed.
+     *
+     * New rule: resolve ONLY the tapped track first and start
+     * it. The rest of the queue resolves lazily in the
+     * background, one at a time, silently appended — a failed
+     * Up Next item simply never joins the queue, and is never
+     * counted in a toast. If the tapped track itself fails,
+     * its REAL reason is toasted immediately (ciphered-only,
+     * sign-in needed, no stream, …).
+     *
+     * Stream expiry: resolved URLs are stamped; when playback
+     * moves to a queued Online track whose URL is older than
+     * [ONLINE_STREAM_MAX_AGE_MS], it is re-resolved and swapped
+     * in before it starts (see the LaunchedEffect on
+     * playerState.currentIndex below).
+     */
+    fun playOnlineTrack(track: OnlineTrack, queue: List<OnlineTrack> = listOf(track)) {
+        OnlineTrackRegistry.register(context, track)
+        val generation = ++onlinePlayGeneration
+        // The song playing before this tap: the stay-guard
+        // below only re-issues the queue when the player is
+        // STILL on this song 2.5 s after the tap — if the user
+        // skipped elsewhere in the meantime, or the error-skip
+        // already moved on, it leaves playback alone.
+        val previousSongId = controller.currentSongIdNow()
+        onlineResolvingTitle = track.title
+        scope.launch {
+            // 0.5.41: this launch had NO catch-all — any throw
+            // (a MediaController call on a dropped session, a
+            // resolve throwing outside streamUrlDetailed) escaped
+            // the composition scope uncaught and killed the app
+            // on the next tap. Now it toasts and clears the
+            // loading state instead. Cancellation still rethrows.
+            try {
+            val auth = OnlineAuthStore.current()
+            // 0.5.38 — the signatureTimestamp is OFF the
+            // critical path. The old code AWAITED
+            // signatureTimestamp() before the first player call:
+            // when the cache was empty or older than 24 h that
+            // downloaded the home page AND the ~2.8 MB base.js
+            // first — up to 30–40 s on a slow connection, with
+            // no loading state, so the tap looked dead. Only
+            // the last-resort WEB_REMIX attempt needs an sts at
+            // all (VISIONOS and ANDROID do not), and it takes
+            // the cached-or-fallback value with no network.
+            // The fresh sts is still fetched — in the
+            // background, for the next track.
+            var sts = OnlineStsStore.currentOrFallback()
+            scope.launch { OnlineStsStore.signatureTimestamp(context) }
+
+            // Resolve one candidate, with one sts refresh + retry
+            // when YouTube says NOT_PLAYABLE ("The page needs to
+            // be reloaded" usually means the cached sts is from
+            // a superseded base.js). Returns the song to play,
+            // or null + the real failure reason.
+            suspend fun resolveOne(candidate: OnlineTrack): Pair<Song?, String?> {
+                val downloaded = DownloadsStore.find(candidate.videoId)
+                if (downloaded != null) {
+                    val song = downloaded.toSong(context)
+                    onlineStreamAges[song.id] = 0L // file: never expires
+                    return song to null
+                }
+                var result =
+                    InnertubeClient.streamUrlDetailed(candidate.videoId, auth, sts)
+                if (result.stream == null &&
+                    result.problem == StreamProblem.NOT_PLAYABLE
+                ) {
+                    // One sts refresh + retry — but capped: the
+                    // old code awaited the full base.js fetch
+                    // here too, which could add another ~25 s.
+                    // A refresh that does not finish in 12 s
+                    // keeps the old sts and the retry runs with
+                    // it (the stream cache also makes this retry
+                    // rare — a cached URL skips the chain).
+                    sts = withTimeoutOrNull(12_000) {
+                        OnlineStsStore.refresh(context)
+                    } ?: sts
+                    result =
+                        InnertubeClient.streamUrlDetailed(candidate.videoId, auth, sts)
+                }
+                val stream = result.stream ?: return null to result.detail
+                val song = candidate.toSong(stream.url)
+                onlineStreamAges[song.id] = System.currentTimeMillis()
+                return song to null
+            }
+
+            // 1) The tapped track, and only it, decides whether
+            //    anything plays. Its failure is reported with its
+            //    own reason — never buried in a count.
+            // 0.5.40: re-check the generation AFTER the resolve
+            // returns — the old code only checked before it, so
+            // a slow tap A could finish after a fast tap B had
+            // already started playing and steal playback back
+            // to A (the "tap doesn't play, goes back to the
+            // previous song" bug).
+            if (generation != onlinePlayGeneration) return@launch
+            val (firstSong, firstFailure) = resolveOne(track)
+            if (generation != onlinePlayGeneration) return@launch
+            // The tapped track has an answer now — good or bad —
+            // so the loading state clears either way. A
+            // superseded generation clears it too: the newer tap
+            // set its own title already.
+            if (generation == onlinePlayGeneration) onlineResolvingTitle = null
+            if (firstSong == null) {
+                // (A superseded generation returns silently
+                // above; only the newest one reports.)
+                if (generation == onlinePlayGeneration) {
+                    toast(firstFailure ?: "Couldn't play this track.")
+                }
+                return@launch
+            }
+            controller.playQueue(listOf(firstSong), 0)
+            showNowPlaying = true
+            // STAY GUARD (0.5.39, bug 2): the tapped song must
+            // actually BECOME the current song. If the queue
+            // replace was lost (stale controller, a pending
+            // action swallowed on reconnect) the old song keeps
+            // playing and the tapped song sits behind it as
+            // "next" — exactly the live bug ("tap doesn't play,
+            // goes back to the previous song, Next then plays
+            // it"). 2.5 s after the tap, if the player is still
+            // on the previous song and this tap is still the
+            // newest, re-issue the queue once. Anything else
+            // (user skipped, error-skip moved on) is left alone.
+            scope.launch {
+                delay(2_500)
+                if (generation != onlinePlayGeneration) return@launch
+                val nowId = controller.currentSongIdNow()
+                if (nowId != firstSong.id && nowId == previousSongId) {
+                    controller.playQueue(listOf(firstSong), 0)
+                }
+            }
+
+            // 2) The rest of the queue (Up Next) resolves lazily
+            //    in the background and is appended silently. A
+            //    ciphered-only Up Next item simply never joins —
+            //    the user never asked to play it yet, so it is
+            //    not a failure to count or toast about.
+            val rest = (listOf(track) + queue)
+                .distinctBy { it.videoId }
+                .drop(1)
+            for (candidate in rest) {
+                if (generation != onlinePlayGeneration) return@launch
+                val (song, _) = resolveOne(candidate)
+                if (song != null) controller.addToQueue(song)
+            }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (generation == onlinePlayGeneration) {
+                    onlineResolvingTitle = null
+                    toast("Couldn't play this track.")
+                }
+            }
+        }
+    }
+
+    /**
+     * When playback moves, the NEXT queued Online track's stream
+     * URL may have expired (YouTube URLs live ~6 hours).
+     * Re-resolve it and swap it in BEFORE it starts playing, so
+     * the queue does not stall on a dead URL. The current track
+     * is never replaced (that would restart it from 0); only the
+     * next one is. File-backed (downloaded) tracks are stamped 0
+     * and never re-resolved.
+     */
+    LaunchedEffect(playerState.currentIndex, playerState.queue.size) {
+        val nextIndex = playerState.currentIndex + 1
+        if (nextIndex !in playerState.queue.indices) return@LaunchedEffect
+        val nextId = playerState.queue[nextIndex].songId ?: return@LaunchedEffect
+        if (!OnlineId.isOnlineId(nextId)) return@LaunchedEffect
+        val resolvedAt = onlineStreamAges[nextId] ?: return@LaunchedEffect
+        if (resolvedAt == 0L) return@LaunchedEffect // downloaded file
+        if (System.currentTimeMillis() - resolvedAt < ONLINE_STREAM_MAX_AGE_MS) {
+            return@LaunchedEffect
+        }
+        val track = OnlineTrackRegistry.trackForId(nextId) ?: return@LaunchedEffect
+        if (DownloadsStore.find(track.videoId) != null) return@LaunchedEffect
+        // 0.5.41: an unguarded throw here used to crash the app
+        // out of this LaunchedEffect when the next queue item's
+        // stream had expired (the "play one more song" path).
+        val stream = try {
+            InnertubeClient.streamUrl(
+                track.videoId, OnlineAuthStore.current(),
+                OnlineStsStore.currentOrFallback()
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        } ?: return@LaunchedEffect
+        onlineStreamAges[nextId] = System.currentTimeMillis()
+        controller.replaceQueueItem(nextIndex, track.toSong(stream.url))
+    }
+
+    // Play request from the Device window: an online favourite /
+    // recent tapped there. The track metadata comes from the
+    // registry (persisted), so it survives even if the main
+    // window was recreated; the request is cleared after handling
+    // so it never replays on recomposition. (Placed here, after
+    // playOnlineTrack, because a LaunchedEffect may only call
+    // local functions declared above it.)
+    val playOnlineRequest by MainActivity.playOnlineRequests.collectAsState()
+    LaunchedEffect(playOnlineRequest) {
+        val videoId = playOnlineRequest ?: return@LaunchedEffect
+        MainActivity.playOnlineRequests.value = null
+        val track = OnlineTrackRegistry.trackFor(videoId)
+        if (track != null) {
+            playOnlineTrack(track)
+        } else {
+            toast("Couldn't play this track — its info isn't saved here yet")
+        }
     }
 
     // Favorites can change outside this screen while Hibiki is in
@@ -748,28 +1182,136 @@ private fun HibikiApp(companion: CompanionCharacter) {
         )
     }
 
-    // Back behavior: Now Playing / Settings / Equalizer -> music list
-    // first; on the list, first back hints, second within 2s exits.
+    // Double-press-to-exit (0.5.41), shared by the home-tab branch
+    // and the back-opened Downloads branch below.
+    fun doublePressExit() {
+        val now = System.currentTimeMillis()
+        if (now - lastBackPressMs < 2000L) {
+            (context as? android.app.Activity)?.finish()
+        } else {
+            lastBackPressMs = now
+            toast("Press back once more to exit")
+        }
+    }
+
+    // Back behavior (0.5.41 — the Library / Online rule):
+    // Now Playing / Online login close first (returning to the tab
+    // they opened from). Downloads and Settings close first too,
+    // EXCEPT while the Library tab is underneath: from anywhere in
+    // Library (the library itself, Downloads, Settings) back goes
+    // to the Online section when there is data, or to the device
+    // Downloads section when offline — and a further back from
+    // Downloads opened that way exits (double-press confirm),
+    // never loops back to Library. Inside the Online tab, back
+    // walks its own sub-views first (browse tile, playlist, Your
+    // Library, search) before the tab rule runs. Back from any
+    // other tab returns to the home tab; on the home tab, first
+    // back hints, second within 2s exits.
     BackHandler {
         when {
             !termsAccepted || !onboardingDone ->
                 (context as? android.app.Activity)?.finish()
             showNowPlaying -> showNowPlaying = false
-            showSettings -> {
-                showSettings = false
-                tab = HibikiTab.LIBRARY
+            showOnlineLogin -> {
+                showOnlineLogin = false
+                tab = returnTab
             }
-            tab != HibikiTab.LIBRARY -> tab = HibikiTab.LIBRARY
-            else -> {
-                val now = System.currentTimeMillis()
-                if (now - lastBackPressMs < 2000L) {
-                    (context as? android.app.Activity)?.finish()
+            showDownloads -> {
+                // Same as the arrow at the top of Downloads.
+                showDownloads = false
+                tab = returnTab
+            }
+            showSettings -> {
+                if (tab == HibikiTab.LIBRARY) {
+                    // Back from Settings while in Library follows
+                    // the Library rule, not a return to Library.
+                    showSettings = false
+                    if (OnlineConnectivity.isOnline(context)) {
+                        tab = HibikiTab.ONLINE
+                    } else {
+                        downloadsOpenedByBack = true
+                        showDownloads = true
+                    }
                 } else {
-                    lastBackPressMs = now
-                    toast("Press back once more to exit")
+                    showSettings = false
+                    tab = returnTab
                 }
             }
+            tab == HibikiTab.ONLINE &&
+                onlineBackStack.onBack?.invoke() == true -> Unit
+            tab == HibikiTab.LIBRARY -> {
+                // Library back rule: Online when there is data,
+                // device Downloads when offline.
+                if (OnlineConnectivity.isOnline(context)) {
+                    tab = HibikiTab.ONLINE
+                } else {
+                    downloadsOpenedByBack = true
+                    showDownloads = true
+                }
+            }
+            tab != homeTab -> tab = homeTab
+            else -> doublePressExit()
         }
+    }
+
+    // Crash report popup (0.5.41): the previous run died on an
+    // uncaught exception — show the exact reason + logs at once,
+    // with one-tap Copy. Placed before the terms / onboarding
+    // early-returns so it shows immediately on launch. Dismiss /
+    // Clear delete the saved report so it shows once; Copy keeps
+    // the dialog open.
+    if (crashReport != null) {
+        val report = crashReport!!
+        AlertDialog(
+            onDismissRequest = {
+                CrashReporter.clear(context)
+                crashReport = null
+            },
+            title = { Text("Hibiki crashed last time") },
+            text = {
+                Column {
+                    Text(
+                        "Hibiki closed unexpectedly. Here is the crash " +
+                            "report — copy it and send it to the developer " +
+                            "if you want this fixed."
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Text(
+                            text = report,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (CrashReporter.copyToClipboard(context, report)) {
+                        toast("Crash report copied")
+                    } else {
+                        toast("Couldn't copy the crash report")
+                    }
+                }) { Text("Copy") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        CrashReporter.clear(context)
+                        crashReport = null
+                    }) { Text("Clear") }
+                    TextButton(onClick = {
+                        CrashReporter.clear(context)
+                        crashReport = null
+                    }) { Text("Dismiss") }
+                }
+            }
+        )
     }
 
     if (!termsAccepted) {
@@ -835,10 +1377,93 @@ private fun HibikiApp(companion: CompanionCharacter) {
         return
     }
 
+    if (showOnlineLogin) {
+        OnlineLoginScreen(
+            onSignedIn = {
+                showOnlineLogin = false
+                // VERIFY BEFORE CLAIMING IT (Metrolist's
+                // AuthManager.validateAndSaveCredentials →
+                // getAccountInfo, ported in 0.5.39): cookies
+                // captured in the WebView do NOT prove YouTube
+                // accepts the session. verifySession asks the
+                // account menu first — a header there proves
+                // the session belongs to a real account — and
+                // only then falls back to the home browse's
+                // logged_in flag. The old home-only check
+                // rejected real sign-ins (wrong authUser, wrong
+                // SAPISID choice) with no account check ever
+                // run. On success the app RESTARTS, exactly
+                // like Metrolist's finalizeLogin (launch
+                // intent, CLEAR_TASK): a restart clears every
+                // stale in-memory session — the guest home
+                // cache, the stream cache, the Online screen's
+                // guest auth snapshot — so the signed-in feed
+                // cannot be shadowed by guest state left over
+                // from before the sign-in.
+                scope.launch {
+                    val auth = OnlineAuthStore.current()
+                    val verification = InnertubeClient.verifySession(auth)
+                    when (verification.status) {
+                        InnertubeClient.SessionVerification.VERIFIED -> {
+                            verification.account?.let { info ->
+                                OnlineAuthStore.saveAccountInfo(
+                                    context, info.name, info.email
+                                )
+                            }
+                            OnlineAuthStore.markVerified(context)
+                            val verifiedAuth = OnlineAuthStore.current()
+                            val homeResult =
+                                InnertubeClient.homeDetailed(verifiedAuth)
+                            if (homeResult.visitorData.isNotBlank()) {
+                                OnlineAuthStore.updateVisitorData(
+                                    context, homeResult.visitorData
+                                )
+                            }
+                            if (homeResult.shelves.isNotEmpty()) {
+                                OnlineHomeCache.store(
+                                    OnlineAuthStore.current(),
+                                    homeResult, emptyList()
+                                )
+                            }
+                            toast(
+                                "Signed in to YouTube Music" +
+                                    verification.account?.name
+                                        ?.takeIf { it.isNotBlank() }
+                                        ?.let { " as $it" }.orEmpty()
+                            )
+                            delay(300)
+                            context.packageManager
+                                .getLaunchIntentForPackage(context.packageName)
+                                ?.apply {
+                                    addFlags(
+                                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                                            Intent.FLAG_ACTIVITY_CLEAR_TASK
+                                    )
+                                }?.let { context.startActivity(it) }
+                        }
+                        InnertubeClient.SessionVerification.REJECTED -> {
+                            OnlineAuthStore.markSessionRejected(context)
+                            toast(
+                                "YouTube rejected this sign-in — " +
+                                    "the session expired or was refused. " +
+                                    "Try signing in again."
+                            )
+                        }
+                        InnertubeClient.SessionVerification.UNKNOWN -> {
+                            toast("Signed in — YouTube hasn't confirmed the session yet")
+                        }
+                    }
+                }
+            },
+            onDismiss = { showOnlineLogin = false }
+        )
+        return
+    }
+
     Scaffold(
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         topBar = {
-            if (!showNowPlaying && !showSettings) {
+            if (!showNowPlaying && !showSettings && !showDownloads) {
                 TopAppBar(
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = androidx.compose.ui.graphics.Color.Transparent
@@ -866,7 +1491,7 @@ private fun HibikiApp(companion: CompanionCharacter) {
                                         .size(40.dp)
                                         .clip(
                                             androidx.compose.foundation
-                                                .shape.RoundedCornerShape(12.dp)
+                                                .shape.CircleShape
                                         )
                                 )
                             } else {
@@ -912,8 +1537,46 @@ private fun HibikiApp(companion: CompanionCharacter) {
             }
         },
         bottomBar = {
-            if (!showNowPlaying && !showSettings) {
+            if (!showNowPlaying && !showSettings && !showDownloads) {
                 Column {
+                    // Resolving indicator (0.5.38): while the
+                    // tapped Online track's stream URL is being
+                    // resolved, the user sees this instead of a
+                    // dead screen — "Loading <title>…" with a
+                    // spinner. It never replaces the mini-player;
+                    // it sits above it and clears on play/fail.
+                    if (onlineResolvingTitle != null) {
+                        Card(
+                            shape = RoundedCornerShape(24.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = com.dparadox.hibiki.ui.glassCardColor(
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                )
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(
+                                    horizontal = 16.dp, vertical = 10.dp
+                                )
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Text(
+                                    text = "Loading ${onlineResolvingTitle}…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
                     AnimatedVisibility(
                         visible = currentSong != null,
                         enter = slideInVertically(
@@ -943,8 +1606,20 @@ private fun HibikiApp(companion: CompanionCharacter) {
                         containerColor = androidx.compose.ui.graphics.Color.Transparent
                     ) {
                         NavigationBarItem(
+                            selected = tab == HibikiTab.ONLINE,
+                            onClick = {
+                                tabManuallyChosen = true
+                                guardEqExit { tab = HibikiTab.ONLINE }
+                            },
+                            icon = {
+                                Icon(Icons.Filled.Cloud, contentDescription = "Online")
+                            },
+                            label = { Text("Online") }
+                        )
+                        NavigationBarItem(
                             selected = tab == HibikiTab.LIBRARY,
                             onClick = {
+                                tabManuallyChosen = true
                                 guardEqExit { tab = HibikiTab.LIBRARY }
                             },
                             icon = {
@@ -954,7 +1629,10 @@ private fun HibikiApp(companion: CompanionCharacter) {
                         )
                         NavigationBarItem(
                             selected = tab == HibikiTab.EQUALIZER,
-                            onClick = { tab = HibikiTab.EQUALIZER },
+                            onClick = {
+                                tabManuallyChosen = true
+                                tab = HibikiTab.EQUALIZER
+                            },
                             icon = {
                                 Icon(Icons.Filled.GraphicEq, contentDescription = "Equalizer")
                             },
@@ -988,7 +1666,7 @@ private fun HibikiApp(companion: CompanionCharacter) {
                         val destination = pendingEqExit
                         pendingEqExit = null
                         if (destination != null) destination()
-                        else tab = HibikiTab.LIBRARY
+                        else tab = homeTab
                     }) { Text("Save") }
                 },
                 dismissButton = {
@@ -998,7 +1676,7 @@ private fun HibikiApp(companion: CompanionCharacter) {
                         val destination = pendingEqExit
                         pendingEqExit = null
                         if (destination != null) destination()
-                        else tab = HibikiTab.LIBRARY
+                        else tab = homeTab
                     }) { Text("Discard") }
                 }
             )
@@ -1012,7 +1690,19 @@ private fun HibikiApp(companion: CompanionCharacter) {
                 SettingsScreen(
                     onClose = {
                         showSettings = false
-                        tab = HibikiTab.LIBRARY
+                        tab = returnTab
+                    }
+                )
+            } else if (showDownloads && !showNowPlaying) {
+                DownloadsScreen(
+                    onPlaySongs = { queue, index ->
+                        controller.playQueue(queue, index)
+                        showNowPlaying = true
+                    },
+                    onOpenEqualizer = { tab = HibikiTab.EQUALIZER },
+                    onClose = {
+                        showDownloads = false
+                        tab = returnTab
                     }
                 )
             } else AnimatedContent(
@@ -1054,10 +1744,14 @@ private fun HibikiApp(companion: CompanionCharacter) {
                         onCycleRepeat = { controller.cycleRepeat() },
                         onOpenEqualizer = {
                             showNowPlaying = false
+                            showDownloads = false
                             tab = HibikiTab.EQUALIZER
                         },
                         onClose = { showNowPlaying = false },
                         onSeekBy = { controller.seekBy(it) },
+                        onSetSpeed = { controller.setSpeed(it) },
+                        onSetPitch = { controller.setPitchSemitones(it) },
+                        onToggleReverse = { controller.toggleReverse() },
                         onPlayNextCurrent = {
                             currentSong?.let {
                                 controller.playNext(it)
@@ -1100,6 +1794,16 @@ private fun HibikiApp(companion: CompanionCharacter) {
                         label = "tabTransition"
                     ) { currentTab ->
                         when (currentTab) {
+                            HibikiTab.ONLINE -> OnlineScreen(
+                                onPlayTrack = { track, queue ->
+                                    playOnlineTrack(track, queue)
+                                },
+                                onOpenEqualizer = { tab = HibikiTab.EQUALIZER },
+                                onOpenLogin = { showOnlineLogin = true },
+                                onOpenDownloads = { showDownloads = true },
+                                onOpenDeviceWindow = { openDeviceWindow() },
+                                backStack = onlineBackStack
+                            )
                             HibikiTab.LIBRARY -> HomeScreen(
                                 songs = songs,
                                 favorites = favorites,
@@ -1107,8 +1811,33 @@ private fun HibikiApp(companion: CompanionCharacter) {
                                 playerState = playerState,
                                 currentSong = currentSong,
                                 onSongClick = { queue, index ->
-                                    controller.playQueue(queue, index)
-                                    showNowPlaying = true
+                                    val clicked = queue.getOrNull(index)
+                                    // Online display songs (source
+                                    // "YouTube Music") carry the watch
+                                    // page as uri, not a playable
+                                    // stream: re-resolve and play
+                                    // them through the Online path
+                                    // instead of handing the watch
+                                    // URL to ExoPlayer. Downloaded
+                                    // copies (source "Downloads")
+                                    // play from their file as usual.
+                                    if (clicked != null &&
+                                        clicked.source == "YouTube Music"
+                                    ) {
+                                        val track =
+                                            OnlineTrackRegistry.trackForId(clicked.id)
+                                        if (track != null) {
+                                            val onlineQueue = queue.mapNotNull {
+                                                OnlineTrackRegistry.trackForId(it.id)
+                                            }
+                                            playOnlineTrack(track, onlineQueue)
+                                        } else {
+                                            toast("Couldn't play this track — its stream expired")
+                                        }
+                                    } else {
+                                        controller.playQueue(queue, index)
+                                        showNowPlaying = true
+                                    }
                                 },
                                 onTogglePlayPause = { controller.togglePlayPause() },
                                 onOpenNowPlaying = { showNowPlaying = true },
@@ -1151,16 +1880,19 @@ private fun HibikiApp(companion: CompanionCharacter) {
                                 playlistListState = playlistListState,
                                 drawerListState = drawerListState,
                                 queryState = homeQueryState,
+                                sortOrderState = homeSortOrderState,
                                 filterState = homeFilterState,
                                 sourceFilterState = homeSourceFilterState,
                                 selectedPlaylistIdState =
                                     homeSelectedPlaylistIdState,
                                 selectedAlbumState = homeSelectedAlbumState,
                                 selectedFolderKeyState =
-                                    homeSelectedFolderKeyState
+                                    homeSelectedFolderKeyState,
+                                onOpenDeviceWindow = { openDeviceWindow() },
+                                onOpenDownloads = { showDownloads = true }
                             )
                             HibikiTab.EQUALIZER -> EqualizerScreen(
-                                onClose = { tab = HibikiTab.LIBRARY }
+                                onClose = { tab = homeTab }
                             )
                         }
                     }
@@ -1296,8 +2028,9 @@ private fun PermissionScreen(
         Spacer(Modifier.height(10.dp))
         Text(
             text = "Allow access to audio files so Hibiki can build your " +
-                "offline library. Nothing leaves your phone — Hibiki has " +
-                "internet only for lyrics you ask it to fetch.",
+                "offline library. Nothing leaves your phone — Hibiki uses " +
+                "the internet only for lyrics you ask it to fetch, update " +
+                "checks, and the optional Online (YouTube Music) section.",
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center
