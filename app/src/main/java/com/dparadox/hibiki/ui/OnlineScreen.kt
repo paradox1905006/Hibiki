@@ -53,6 +53,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.CloudOff
@@ -238,6 +241,8 @@ private fun OnlineTrackRow(
     isDownloading: Boolean,
     downloadProgress: Pair<Long, Long>?,
     onPlay: () -> Unit,
+    onPlayNext: () -> Unit,
+    onAddToQueue: () -> Unit,
     onLike: () -> Unit,
     onDislike: () -> Unit,
     onDownload: () -> Unit,
@@ -322,6 +327,18 @@ private fun OnlineTrackRow(
                             HibikiMenuItem("Play", Icons.Filled.PlayArrow) {
                                 menuOpen = false
                                 onPlay()
+                            }
+                        )
+                        add(
+                            HibikiMenuItem("Play next", Icons.Filled.PlaylistPlay) {
+                                menuOpen = false
+                                onPlayNext()
+                            }
+                        )
+                        add(
+                            HibikiMenuItem("Add to queue", Icons.Filled.PlaylistAdd) {
+                                menuOpen = false
+                                onAddToQueue()
                             }
                         )
                         add(
@@ -459,9 +476,50 @@ class OnlineBackStack {
     val scroll = HashMap<String, androidx.compose.foundation.lazy.LazyListState>()
 }
 
+/**
+ * Edits made in this app that YouTube may not return yet, so a
+ * refetch right after an add / create / delete does not undo them.
+ */
+private object PlaylistEdits {
+    val created = LinkedHashMap<String, OnlinePlaylist>()
+    val deleted = HashSet<String>()
+    private val added = HashMap<String, LinkedHashMap<String, OnlineTrack>>()
+    private val removed = HashMap<String, HashSet<String>>()
+
+    fun add(id: String, track: OnlineTrack) {
+        removed[id]?.remove(track.videoId)
+        added.getOrPut(id) { LinkedHashMap() }[track.videoId] = track.copy(setVideoId = null)
+    }
+
+    fun remove(id: String, videoId: String) {
+        added[id]?.remove(videoId)
+        removed.getOrPut(id) { HashSet() }.add(videoId)
+    }
+
+    fun playlists(fetched: List<OnlinePlaylist>): List<OnlinePlaylist> {
+        fetched.forEach { created.remove(it.id) }
+        return created.values.toList() + fetched.filterNot { it.id in deleted }
+    }
+
+    fun tracks(id: String, fetched: List<OnlineTrack>): List<OnlineTrack> {
+        fetched.forEach { added[id]?.remove(it.videoId) }
+        val gone = removed[id].orEmpty()
+        return fetched.filterNot { it.videoId in gone } + added[id]?.values.orEmpty()
+    }
+
+    fun clear() {
+        created.clear()
+        deleted.clear()
+        added.clear()
+        removed.clear()
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OnlineScreen(
     onPlayTrack: (OnlineTrack, List<OnlineTrack>) -> Unit,
+    onEnqueue: (OnlineTrack, Boolean) -> Unit,
     onOpenEqualizer: () -> Unit,
     onOpenLogin: () -> Unit,
     onOpenDownloads: () -> Unit,
@@ -564,6 +622,7 @@ fun OnlineScreen(
 
     /** Sign out: clear the session and cookies, back to the guest home. */
     fun signOut() {
+        PlaylistEdits.clear()
         OnlineAuthStore.clear(context)
         CookieManager.getInstance().removeAllCookies(null)
         CookieManager.getInstance().flush()
@@ -619,7 +678,7 @@ fun OnlineScreen(
         }
         scope.launch {
             playlistsLoading = true
-            userPlaylists = InnertubeClient.getUserPlaylists(auth)
+            userPlaylists = PlaylistEdits.playlists(InnertubeClient.getUserPlaylists(auth))
             playlistsLoading = false
             patchLikedMusicCount()
             // Keep the cache's playlist copy in step with the
@@ -652,8 +711,12 @@ fun OnlineScreen(
             libraryLoading = true
             val result = InnertubeClient.libraryDetailed(auth)
             libraryLoading = false
-            libraryResult = result
-            if (result.signedIn) OnlineLibraryCache.store(auth, result)
+            val merged = result.copy(
+                playlists = result.playlists.filter { it.id == "LM" } +
+                    PlaylistEdits.playlists(result.playlists.filterNot { it.id == "LM" })
+            )
+            libraryResult = merged
+            if (merged.signedIn) OnlineLibraryCache.store(auth, merged)
         }
     }
 
@@ -818,6 +881,72 @@ fun OnlineScreen(
         }
     }
 
+    var refreshing by remember { mutableStateOf(false) }
+
+    // Push a playlist list to every place that shows it.
+    fun showPlaylists(list: List<OnlinePlaylist>) {
+        userPlaylists = list
+        val cached = OnlineHomeCache.homeResult
+        if (cached != null && shelves.isNotEmpty()) {
+            OnlineHomeCache.store(OnlineAuthStore.current(), cached, list)
+        }
+        OnlineLibraryCache.invalidate()
+        libraryResult = libraryResult?.let { library ->
+            val liked = library.playlists.filter { it.id == "LM" }
+            library.copy(playlists = liked + list.filterNot { it.id == "LM" })
+        }
+    }
+
+    suspend fun syncPlaylists() {
+        val fetched = InnertubeClient.getUserPlaylists(auth)
+        // Empty means the request failed: keep what is on screen.
+        if (fetched.isNotEmpty()) showPlaylists(PlaylistEdits.playlists(fetched))
+    }
+
+    suspend fun syncTracks(id: String) {
+        val fetched = InnertubeClient.getPlaylist(id, auth)
+        if (backStack.loadedPlaylistId != id) return
+        if (fetched.isNotEmpty() || ytPlaylistTracks.size <= 1) {
+            ytPlaylistTracks = PlaylistEdits.tracks(id, fetched)
+        }
+    }
+
+    fun refreshAll() {
+        if (refreshing || !isOnline) return
+        scope.launch {
+            refreshing = true
+            try {
+                val open = openYtPlaylist
+                if (open != null) syncTracks(open.id)
+                if (auth.signedIn) {
+                    syncPlaylists()
+                    likedAlbums = InnertubeClient.getLikedAlbums(auth)
+                    if (showYourLibrary) loadYourLibrary(force = true)
+                }
+                if (open == null && !showYourLibrary && openBrowseTile == null) loadHome()
+            } finally {
+                refreshing = false
+            }
+        }
+    }
+
+    // Show a successful add at once, then confirm with YouTube.
+    fun onAddedToPlaylist(id: String, track: OnlineTrack) {
+        PlaylistEdits.add(id, track)
+        showPlaylists(userPlaylists.map {
+            if (it.id == id && it.id != "LM") it.copy(trackCount = it.trackCount + 1) else it
+        })
+        if (backStack.loadedPlaylistId == id &&
+            ytPlaylistTracks.none { it.videoId == track.videoId }
+        ) {
+            ytPlaylistTracks = ytPlaylistTracks + track.copy(setVideoId = null)
+        }
+        scope.launch {
+            kotlinx.coroutines.delay(2500)
+            syncTracks(id)
+        }
+    }
+
     LaunchedEffect(openYtPlaylist) {
         val playlist = openYtPlaylist ?: return@LaunchedEffect
         // Coming back from the player: keep the loaded list, so
@@ -825,7 +954,7 @@ fun OnlineScreen(
         if (backStack.loadedPlaylistId != playlist.id || ytPlaylistTracks.isEmpty()) {
             ytPlaylistTracks = emptyList()
             ytPlaylistLoading = true
-            ytPlaylistTracks = InnertubeClient.getPlaylist(playlist.id, auth)
+            ytPlaylistTracks = PlaylistEdits.tracks(playlist.id, InnertubeClient.getPlaylist(playlist.id, auth))
             backStack.loadedPlaylistId = playlist.id
             ytPlaylistLoading = false
         }
@@ -1068,6 +1197,7 @@ fun OnlineScreen(
                 playlist.id, track.videoId, track.setVideoId, auth
             )
             if (ok) {
+                PlaylistEdits.remove(playlist.id, track.videoId)
                 ytPlaylistTracks = ytPlaylistTracks.filter { it.videoId != track.videoId }
                 toast("Removed from ${playlist.title}")
             } else toast("Remove failed — check your sign-in")
@@ -1086,6 +1216,8 @@ fun OnlineScreen(
                 track.videoId in downloadProgress,
             downloadProgress = downloadProgress[track.videoId],
             onPlay = { hideKeyboard(); onPlayTrack(track, contextList) },
+            onPlayNext = { onEnqueue(track, true) },
+            onAddToQueue = { onEnqueue(track, false) },
             onLike = { onLike(track) },
             onDislike = { onDislike(track) },
             onDownload = { onDownload(track) },
@@ -1195,12 +1327,16 @@ fun OnlineScreen(
                                 }
                                 val ok = InnertubeClient.addToPlaylist(created, track.videoId, auth)
                                 toast(if (ok) "Added to $title" else "Add failed")
-                                loadUserPlaylists()
+                                val playlist = OnlinePlaylist(created, title, 0, track.thumbnailUrl)
+                                PlaylistEdits.created[created] = playlist
+                                showPlaylists(listOf(playlist) + userPlaylists.filterNot { it.id == created })
+                                if (ok) onAddedToPlaylist(created, track)
                             }
                         } else if (id != null) {
                             scope.launch {
                                 val ok = InnertubeClient.addToPlaylist(id, track.videoId, auth)
                                 toast(if (ok) "Added to playlist" else "Add failed")
+                                if (ok) onAddedToPlaylist(id, track)
                             }
                         }
                     },
@@ -1233,7 +1369,11 @@ fun OnlineScreen(
                     scope.launch {
                         val ok = InnertubeClient.deletePlaylist(playlist.id, auth)
                         toast(if (ok) "Playlist deleted" else "Delete failed")
-                        loadUserPlaylists()
+                        if (ok) {
+                            PlaylistEdits.deleted.add(playlist.id)
+                            PlaylistEdits.created.remove(playlist.id)
+                            showPlaylists(userPlaylists.filterNot { it.id == playlist.id })
+                        }
                     }
                 }) { Text("Delete") }
             },
@@ -1243,9 +1383,14 @@ fun OnlineScreen(
         )
     }
 
+    PullToRefreshBox(
+        isRefreshing = refreshing,
+        onRefresh = { refreshAll() },
+        modifier = modifier.fillMaxSize()
+    ) {
     LazyColumn(
         state = listState,
-        modifier = modifier
+        modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -1409,12 +1554,19 @@ fun OnlineScreen(
         }
         if (!showYourLibrary && openBrowseTile == null && openYtPlaylist == null) {
             item(key = "library-chips") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     FilledTonalButton(onClick = { showYourLibrary = true }) {
                         Text("Your Library")
                     }
                     FilledTonalButton(onClick = onOpenDownloads) {
                         Text("Downloads")
+                    }
+                    Spacer(Modifier.weight(1f))
+                    IconButton(onClick = { refreshAll() }, enabled = !refreshing) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                     }
                 }
             }
@@ -1440,8 +1592,8 @@ fun OnlineScreen(
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.weight(1f)
                     )
-                    TextButton(onClick = { loadYourLibrary(force = true) }) {
-                        Text("Refresh")
+                    IconButton(onClick = { refreshAll() }, enabled = !refreshing) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                     }
                 }
             }
@@ -1698,7 +1850,7 @@ fun OnlineScreen(
                     // is 0, so every other playlist keeps its
                     // subtitle count.
                     val shownTrackCount =
-                        if (playlist.trackCount == 0 && ytPlaylistTracks.isNotEmpty())
+                        if (ytPlaylistTracks.isNotEmpty())
                             ytPlaylistTracks.size
                         else playlist.trackCount
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1718,6 +1870,9 @@ fun OnlineScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                        IconButton(onClick = { refreshAll() }, enabled = !refreshing) {
+                            Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                         }
                         if (playlistDownloading) {
                             TextButton(onClick = {
@@ -1788,6 +1943,8 @@ fun OnlineScreen(
                                 track.videoId in downloadProgress,
                             downloadProgress = downloadProgress[track.videoId],
                             onPlay = { onPlayTrack(track, ytPlaylistTracks) },
+                            onPlayNext = { onEnqueue(track, true) },
+                            onAddToQueue = { onEnqueue(track, false) },
                             onLike = { onLike(track) },
                             onDislike = { onDislike(track) },
                             onDownload = { onDownload(track) },
@@ -2140,6 +2297,7 @@ fun OnlineScreen(
             }
         }
         item(key = "bottomSpace") { Spacer(Modifier.height(110.dp)) }
+    }
     }
 }
 

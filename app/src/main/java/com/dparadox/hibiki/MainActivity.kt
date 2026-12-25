@@ -1014,9 +1014,11 @@ private fun HibikiApp(companion: CompanionCharacter) {
             //    ciphered-only Up Next item simply never joins —
             //    the user never asked to play it yet, so it is
             //    not a failure to count or toast about.
-            val rest = (listOf(track) + queue)
+            // Only what follows the tapped song, in list order.
+            val start = queue.indexOfFirst { it.videoId == track.videoId }
+            val rest = (if (start >= 0) queue.drop(start + 1) else emptyList())
                 .distinctBy { it.videoId }
-                .drop(1)
+                .filterNot { it.videoId == track.videoId }
             for (candidate in rest) {
                 if (generation != onlinePlayGeneration) return@launch
                 val (song, _) = resolveOne(candidate)
@@ -1029,6 +1031,38 @@ private fun HibikiApp(companion: CompanionCharacter) {
                     onlineResolvingTitle = null
                     toast("Couldn't play this track.")
                 }
+            }
+        }
+    }
+
+    /** "Play next" / "Add to queue" from an Online song's menu. */
+    fun enqueueOnline(track: OnlineTrack, next: Boolean) {
+        OnlineTrackRegistry.register(context, track)
+        scope.launch {
+            try {
+                val downloaded = DownloadsStore.find(track.videoId)
+                val song = if (downloaded != null) {
+                    downloaded.toSong(context).also { onlineStreamAges[it.id] = 0L }
+                } else {
+                    val result = InnertubeClient.streamUrlDetailed(
+                        track.videoId, OnlineAuthStore.current(),
+                        OnlineStsStore.currentOrFallback()
+                    )
+                    val stream = result.stream
+                    if (stream == null) {
+                        toast(result.detail)
+                        return@launch
+                    }
+                    track.toSong(stream.url).also {
+                        onlineStreamAges[it.id] = System.currentTimeMillis()
+                    }
+                }
+                if (next) controller.playNext(song) else controller.addToQueue(song)
+                toast(if (next) "Playing next" else "Added to queue")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast("Couldn't add this track.")
             }
         }
     }
@@ -1798,6 +1832,7 @@ private fun HibikiApp(companion: CompanionCharacter) {
                                 onPlayTrack = { track, queue ->
                                     playOnlineTrack(track, queue)
                                 },
+                                onEnqueue = { track, next -> enqueueOnline(track, next) },
                                 onOpenEqualizer = { tab = HibikiTab.EQUALIZER },
                                 onOpenLogin = { showOnlineLogin = true },
                                 onOpenDownloads = { showDownloads = true },

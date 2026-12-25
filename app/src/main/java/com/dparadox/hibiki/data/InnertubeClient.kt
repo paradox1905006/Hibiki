@@ -857,12 +857,30 @@ object InnertubeClient {
         return best?.optString("url")?.takeIf { it.isNotBlank() }
     }
 
+    /**
+     * videoId of a list row. Playlist rows often carry it only in
+     * playlistItemData or on the thumbnail play button.
+     */
+    private fun rowVideoId(item: JSONObject): String? {
+        fun watchId(holder: JSONObject?, key: String): String? =
+            holder?.optJSONObject(key)
+                ?.optJSONObject("watchEndpoint")
+                ?.optString("videoId")
+                ?.takeIf { it.isNotBlank() }
+        watchId(item, "navigationEndpoint")?.let { return it }
+        item.optJSONObject("playlistItemData")
+            ?.optString("videoId")
+            ?.takeIf { it.isNotBlank() }?.let { return it }
+        val playButton = item.optJSONObject("overlay")
+            ?.optJSONObject("musicItemThumbnailOverlayRenderer")
+            ?.optJSONObject("content")
+            ?.optJSONObject("musicPlayButtonRenderer")
+        return watchId(playButton, "playNavigationEndpoint")
+    }
+
     /** Parse one musicResponsiveListItemRenderer into an OnlineTrack. */
     fun parseTrack(item: JSONObject): OnlineTrack? {
-        val videoId = item.optJSONObject("navigationEndpoint")
-            ?.optJSONObject("watchEndpoint")
-            ?.optString("videoId")
-            ?.takeIf { it.isNotBlank() } ?: return null
+        val videoId = rowVideoId(item) ?: return null
         val title = flexText(item, 0).ifBlank { return null }
         val second = flexText(item, 1)
         val secondParts = second.split(" • ")
@@ -1183,6 +1201,20 @@ object InnertubeClient {
                     })
             return JSONArray().put(shelf)
         }
+        // Current playlist paging shape: the next rows arrive as
+        // onResponseReceivedActions[].appendContinuationItemsAction.
+        response.optJSONArray("onResponseReceivedActions")?.let { actions ->
+            for (i in 0 until actions.length()) {
+                val items = actions.optJSONObject(i)
+                    ?.optJSONObject("appendContinuationItemsAction")
+                    ?.optJSONArray("continuationItems") ?: continue
+                val shelf = JSONObject().put(
+                    "musicPlaylistShelfRenderer",
+                    JSONObject().put("contents", items)
+                )
+                return JSONArray().put(shelf)
+            }
+        }
         val tabs = response.optJSONObject("contents")
             ?.optJSONObject("singleColumnBrowseResultsRenderer")
             ?.optJSONArray("tabs") ?: return null
@@ -1197,12 +1229,35 @@ object InnertubeClient {
         return null
     }
 
-    /** Continuation token on a shelf renderer, "" when there is none. */
+    /**
+     * Continuation token on a shelf renderer, "" when there is none.
+     * Old shape: shelf.continuations[].nextContinuationData.
+     * Current shape: a trailing continuationItemRenderer row.
+     */
     private fun shelfContinuation(shelf: JSONObject?): String {
-        val continuations = shelf?.optJSONArray("continuations") ?: return ""
-        return continuations.optJSONObject(0)
+        val old = shelf?.optJSONArray("continuations")
+            ?.optJSONObject(0)
             ?.optJSONObject("nextContinuationData")
-            ?.optString("continuation", "") ?: ""
+            ?.optString("continuation", "").orEmpty()
+        if (old.isNotBlank()) return old
+        val items = shelf?.optJSONArray("contents") ?: return ""
+        val endpoint = items.optJSONObject(items.length() - 1)
+            ?.optJSONObject("continuationItemRenderer")
+            ?.optJSONObject("continuationEndpoint") ?: return ""
+        val direct = endpoint.optJSONObject("continuationCommand")
+            ?.optString("token", "").orEmpty()
+        if (direct.isNotBlank()) return direct
+        // Sometimes nested in a command list.
+        val commands = endpoint.optJSONObject("commandExecutorCommand")
+            ?.optJSONArray("commands") ?: return ""
+        for (i in 0 until commands.length()) {
+            val command = commands.optJSONObject(i)
+                ?.optJSONObject("continuationCommand") ?: continue
+            if (command.optString("request") == "CONTINUATION_REQUEST_TYPE_BROWSE") {
+                return command.optString("token", "")
+            }
+        }
+        return ""
     }
 
     /**
@@ -1480,14 +1535,19 @@ object InnertubeClient {
         for (contents in sectionListContentsAll(response)) {
             collectFrom(contents).takeIf { it.isNotBlank() }?.let { token = it }
         }
-        // 0.5.40: follow the shelf continuation (bounded, 4
-        // pages) — a long playlist / Liked Music used to stop
-        // at the first page and silently lose the rest.
+        // Follow every page. MAX_PLAYLIST_PAGES and the seen-token
+        // set only guard against a server that never stops.
+        val seen = HashSet<String>()
         var pages = 0
-        while (token.isNotBlank() && pages < 4) {
+        while (token.isNotBlank() && pages < MAX_PLAYLIST_PAGES && seen.add(token)) {
             pages++
-            val next = browseContinuationPage(token, auth) ?: break
-            token = collectFrom(next)
+            var next: JSONArray? = null
+            var attempt = 0
+            while (next == null && attempt < 3) {
+                attempt++
+                next = browseContinuationPage(token, auth)
+            }
+            token = collectFrom(next ?: break)
         }
         if (tracks.isNotEmpty()) return@withContext tracks
         collectTracksAnywhere(response)
@@ -1746,6 +1806,7 @@ object InnertubeClient {
     private data class CachedStream(val stream: OnlineStream, val resolvedAtMs: Long)
 
     private const val STREAM_CACHE_MAX_ENTRIES = 64
+    private const val MAX_PLAYLIST_PAGES = 100
     private const val STREAM_CACHE_TTL_MS = 4L * 60L * 60L * 1000L - 10_000L
 
     private val streamCache = LinkedHashMap<String, CachedStream>()

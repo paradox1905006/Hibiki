@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Online song menu: Play next, Add to queue; playlists continue from the tapped song.
+- Online: pull to refresh and a refresh icon; playlist changes show at once.
+- Playlists load every page (not only the first ~100 songs).
 - Like and dislike on the player; downloads saved only in Download/Hibiki (played from there); lyrics fetched on play.
 - Lock screen player: waifu background on top, controls at the bottom; works with the visualizer off.
 - Lock screen player now starts at screen off; online thumbnails restored; duplicate Your Library entries removed; compact action row on the player.
