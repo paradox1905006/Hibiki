@@ -619,8 +619,13 @@ fun HomeScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(
-                        MaterialTheme.colorScheme.surface
-                            .copy(alpha = 0.94f),
+                        // Lighter, clearly see-through bar (2026-12-26
+                        // redesign) instead of the old near-opaque
+                        // 0.94-alpha surface, so the waifu background
+                        // reads through it like every other card.
+                        glassCardColor(
+                            MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
+                        ),
                         RoundedCornerShape(28.dp)
                     )
                     .padding(vertical = 4.dp)

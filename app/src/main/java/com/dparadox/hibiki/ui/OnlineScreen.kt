@@ -23,6 +23,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyRow
@@ -1528,10 +1529,24 @@ fun OnlineScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    FilledTonalButton(onClick = { showYourLibrary = true }) {
+                    FilledTonalButton(
+                        onClick = { showYourLibrary = true },
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = glassCardColor(
+                                MaterialTheme.colorScheme.secondaryContainer
+                            )
+                        )
+                    ) {
                         Text("Your Library")
                     }
-                    FilledTonalButton(onClick = onOpenDownloads) {
+                    FilledTonalButton(
+                        onClick = onOpenDownloads,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = glassCardColor(
+                                MaterialTheme.colorScheme.secondaryContainer
+                            )
+                        )
+                    ) {
                         Text("Downloads")
                     }
                     Spacer(Modifier.weight(1f))

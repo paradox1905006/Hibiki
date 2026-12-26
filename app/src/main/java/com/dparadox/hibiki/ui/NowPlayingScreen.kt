@@ -31,7 +31,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -169,6 +168,20 @@ fun NowPlayingScreen(
     }
     if (showQueue) {
         ModalBottomSheet(
+            // 2026-12-26: was the plain opaque M3 default (no color
+            // override at all), which read as the "too black" Up
+            // Next sheet; now matches the Lyrics sheet's see-through
+            // waifu treatment below.
+            containerColor = if (LocalWaifuTheme.current) {
+                MaterialTheme.colorScheme.surface.copy(alpha = 0.40f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f)
+            },
+            scrimColor = if (LocalWaifuTheme.current) {
+                androidx.compose.ui.graphics.Color.Transparent
+            } else {
+                androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.5f)
+            },
             onDismissRequest = { showQueue = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ) {
@@ -651,19 +664,19 @@ fun NowPlayingScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
+                    // 2026-12-26: the marquee used to let a long
+                    // title scroll past and get clipped mid-word;
+                    // it now shrinks to fit instead, only falling
+                    // back to "..." at the smallest readable size.
+                    ShrinkToFitText(
                         text = song?.title ?: "Nothing playing",
                         style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        modifier = Modifier.basicMarquee()
+                        fontWeight = FontWeight.Bold
                     )
-                    Text(
+                    ShrinkToFitText(
                         text = song?.artist ?: "Pick a song from your library",
                         style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        modifier = Modifier.basicMarquee()
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 IconButton(
@@ -1030,8 +1043,10 @@ private fun LyricsSheet(
     var romanized by remember(song.id) { mutableStateOf(false) }
     ModalBottomSheet(
         // Waifu theme: see-through, so the artwork stays visible.
+        // 2026-12-26: 0.55 alpha still read as "too black" in review,
+        // so the tint is lightened to 0.40.
         containerColor = if (LocalWaifuTheme.current) {
-            MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)
+            MaterialTheme.colorScheme.surface.copy(alpha = 0.40f)
         } else androidx.compose.ui.graphics.Color(0xFF0A1433),
         contentColor = if (LocalWaifuTheme.current) {
             MaterialTheme.colorScheme.onSurface

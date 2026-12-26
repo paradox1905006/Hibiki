@@ -313,10 +313,20 @@ fun HibikiTheme(darkTheme: Boolean, content: @Composable () -> Unit) {
     )
 }
 
-/** Card container color: translucent when Liquid Glass is on. */
+/**
+ * Card container color. Translucent whenever Liquid Glass is on, and
+ * also translucent in Waifu Theme even with Liquid Glass off: per the
+ * premium redesign's transparency rule, cards must stay a light, see
+ * -through tint so the waifu background/artwork reads behind every
+ * surface instead of a heavy opaque block. Outside Waifu Theme (plain
+ * Material You, Liquid Glass off) the color is unchanged.
+ */
 @Composable
-fun glassCardColor(base: Color): Color =
-    if (LocalLiquidGlass.current) base.copy(alpha = 0.45f) else base
+fun glassCardColor(base: Color): Color = when {
+    LocalLiquidGlass.current -> base.copy(alpha = 0.45f)
+    LocalWaifuTheme.current -> base.copy(alpha = 0.62f)
+    else -> base
+}
 
 /**
  * Liquid Glass finish: a soft translucent border plus a slow animated

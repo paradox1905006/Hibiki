@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateDpAsState
@@ -34,8 +35,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Face
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -98,6 +108,59 @@ import java.util.Locale
  * live here: theme, visualizer, floating overlay permission and the
  * lock-screen visualizer. The Equalizer screen stays EQ-only.
  */
+/**
+ * The 8 Settings categories (2026-12-26 redesign): the long single
+ * scroll is now a short menu, each row opening its own compact page.
+ * Launcher icon lives inside Companion (it's per-character), so the
+ * page count matches the 8 categories asked for: Companion,
+ * Appearance, Visualizer, Lock, Widgets, Library, Updates, About.
+ */
+private enum class SettingsPage {
+    ROOT, COMPANION, APPEARANCE, VISUALIZER, LOCK, WIDGETS, LIBRARY, UPDATES, ABOUT
+}
+
+private data class SettingsCategory(
+    val page: SettingsPage,
+    val title: String,
+    val subtitle: String,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector
+)
+
+private val settingsCategories = listOf(
+    SettingsCategory(
+        SettingsPage.COMPANION, "Companion",
+        "Character, waifu theme, launcher icon", Icons.Filled.Face
+    ),
+    SettingsCategory(
+        SettingsPage.APPEARANCE, "Appearance",
+        "Light/Dark/AMOLED, Liquid Glass", Icons.Filled.Palette
+    ),
+    SettingsCategory(
+        SettingsPage.VISUALIZER, "Visualizer",
+        "Style, colour and sensitivity", Icons.Filled.GraphicEq
+    ),
+    SettingsCategory(
+        SettingsPage.LOCK, "Lock screen",
+        "Lock-screen visualizer", Icons.Filled.Lock
+    ),
+    SettingsCategory(
+        SettingsPage.WIDGETS, "Widgets",
+        "Home screen widgets", Icons.Filled.Widgets
+    ),
+    SettingsCategory(
+        SettingsPage.LIBRARY, "Library",
+        "Folders and library source", Icons.Filled.LibraryMusic
+    ),
+    SettingsCategory(
+        SettingsPage.UPDATES, "Updates",
+        "Check for updates", Icons.Filled.SystemUpdate
+    ),
+    SettingsCategory(
+        SettingsPage.ABOUT, "About",
+        "Version, terms and links", Icons.Filled.Info
+    )
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -110,10 +173,27 @@ fun SettingsScreen(
         VisualizerSettingsStore.init(context)
         CompanionStore.init(context)
     }
-    val theme by ThemeSettingsStore.settings.collectAsState()
+    var page by remember { mutableStateOf(SettingsPage.ROOT) }
+    // Back goes to the category menu first, then out of Settings,
+    // same two-step feel as a normal Settings app.
+    BackHandler(enabled = page != SettingsPage.ROOT) { page = SettingsPage.ROOT }
 
+    Box(modifier = modifier.fillMaxSize()) {
+        if (page == SettingsPage.ROOT) {
+            SettingsRootMenu(onClose = onClose, onOpen = { page = it })
+        } else {
+            SettingsSubPage(page = page, onBack = { page = SettingsPage.ROOT })
+        }
+    }
+}
+
+@Composable
+private fun SettingsRootMenu(
+    onClose: () -> Unit,
+    onOpen: (SettingsPage) -> Unit
+) {
     Column(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 12.dp)
@@ -135,181 +215,256 @@ fun SettingsScreen(
                 )
             }
         }
-
-        Spacer(Modifier.height(22.dp))
-        SettingsHeader("Companion")
-        CompanionSettingsSection()
-
-        Spacer(Modifier.height(22.dp))
-        SettingsHeader("Launcher icon")
-        LauncherIconSection()
-
-        Spacer(Modifier.height(22.dp))
-        SettingsHeader("Appearance")
-        Card(
-            shape = RoundedCornerShape(22.dp),
-            colors = CardDefaults.cardColors(
-                containerColor = glassCardColor(
-                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                )
-            ),
-            modifier = Modifier.fillMaxWidth()
-                .liquidGlass(RoundedCornerShape(22.dp))
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-                Text(
-                    text = "Theme",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(18.dp))
+        settingsCategories.forEach { category ->
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = glassCardColor(
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                    )
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp)
+                    .liquidGlass(RoundedCornerShape(20.dp))
+                    .clickable { onOpen(category.page) }
+            ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp)
                 ) {
-                    FilterChip(
-                        selected = theme.mode == ThemeMode.LIGHT,
-                        onClick = {
-                            ThemeSettingsStore.update(
-                                context, theme.copy(mode = ThemeMode.LIGHT)
-                            )
-                        },
-                        label = { Text("Light", maxLines = 1, softWrap = false) }
+                    Icon(
+                        category.icon,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(26.dp)
                     )
-                    FilterChip(
-                        selected = theme.mode == ThemeMode.DARK,
-                        onClick = {
-                            ThemeSettingsStore.update(
-                                context, theme.copy(mode = ThemeMode.DARK)
-                            )
-                        },
-                        label = { Text("Dark", maxLines = 1, softWrap = false) }
-                    )
-                    FilterChip(
-                        selected = theme.mode == ThemeMode.AMOLED,
-                        onClick = {
-                            ThemeSettingsStore.update(
-                                context, theme.copy(mode = ThemeMode.AMOLED)
-                            )
-                        },
-                        label = { Text("AMOLED", maxLines = 1, softWrap = false) }
-                    )
-                }
-                Text(
-                    text = "AMOLED is true black for OLED screens.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.height(14.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Spacer(Modifier.width(16.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Liquid Glass",
-                            style = MaterialTheme.typography.titleSmall,
+                            text = category.title,
+                            style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Translucent glassy cards with a soft " +
-                                "animated sheen. Works with Dark and AMOLED.",
+                            text = category.subtitle,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Switch(
-                        checked = theme.liquidGlass,
-                        onCheckedChange = {
-                            ThemeSettingsStore.update(
-                                context, theme.copy(liquidGlass = it)
-                            )
-                        }
+                    Icon(
+                        Icons.Filled.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
         }
+        Spacer(Modifier.height(32.dp))
+    }
+}
 
-        Spacer(Modifier.height(22.dp))
-        SettingsHeader("Visualizer")
-        VisualizerSettingsSection()
-
-        Spacer(Modifier.height(22.dp))
-        SettingsHeader("Lock screen")
-        LockScreenToggle()
-
-        Spacer(Modifier.height(22.dp))
-        SettingsHeader("Home screen widgets")
-        WidgetSettingsSection()
-
-        Spacer(Modifier.height(22.dp))
-        SettingsHeader("Library")
-        LibrarySettingsSection()
-
-        Spacer(Modifier.height(22.dp))
-        SettingsHeader("Updates")
-        UpdateSettingsSection()
-
-        Spacer(Modifier.height(22.dp))
-        SettingsHeader("About")
-        Card(
-            shape = RoundedCornerShape(22.dp),
-            colors = CardDefaults.cardColors(
-                containerColor = glassCardColor(
-                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                )
-            ),
-            modifier = Modifier.fillMaxWidth()
-                .liquidGlass(RoundedCornerShape(22.dp))
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+@Composable
+private fun SettingsSubPage(
+    page: SettingsPage,
+    onBack: () -> Unit
+) {
+    val category = settingsCategories.firstOrNull { it.page == page }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.Filled.ArrowBack, contentDescription = "Back to Settings")
+            }
+            Column {
                 Text(
-                    text = "Hibiki 0.5.58",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
+                    text = category?.title ?: "Settings",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold
                 )
-                Text(
-                    text = "Music player. Your device library plays " +
-                        "without internet; internet is used only to fetch " +
-                        "lyrics when you ask, to check GitHub for " +
-                        "updates, and for the optional Online " +
-                        "(YouTube Music) section, which can sign in " +
-                        "with your Google account in-app.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.height(8.dp))
-                var showTerms by remember { mutableStateOf(false) }
-                if (showTerms) {
-                    TermsDialog(onDismiss = { showTerms = false })
+                if (category != null) {
+                    Text(
+                        text = category.subtitle,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
-                TextButton(onClick = { showTerms = true }) {
-                    Text("Terms & Conditions")
-                }
-                TextButton(onClick = {
-                    try {
-                        context.startActivity(
-                            android.content.Intent(
-                                android.content.Intent.ACTION_VIEW,
-                                android.net.Uri.parse(
-                                    "https://github.com/paradox1905006/Hibiki"
-                                )
-                            )
-                        )
-                    } catch (e: Exception) { }
-                }) { Text("GitHub repository") }
-                TextButton(onClick = {
-                    try {
-                        context.startActivity(
-                            android.content.Intent(
-                                android.content.Intent.ACTION_VIEW,
-                                android.net.Uri.parse(
-                                    "https://t.me/Parad0x1905006"
-                                )
-                            )
-                        )
-                    } catch (e: Exception) { }
-                }) { Text("Telegram") }
             }
         }
+        Spacer(Modifier.height(18.dp))
+        when (page) {
+            SettingsPage.COMPANION -> {
+                CompanionSettingsSection()
+                Spacer(Modifier.height(22.dp))
+                SettingsHeader("Launcher icon")
+                LauncherIconSection()
+            }
+            SettingsPage.APPEARANCE -> AppearanceSettingsSection()
+            SettingsPage.VISUALIZER -> VisualizerSettingsSection()
+            SettingsPage.LOCK -> LockScreenToggle()
+            SettingsPage.WIDGETS -> WidgetSettingsSection()
+            SettingsPage.LIBRARY -> LibrarySettingsSection()
+            SettingsPage.UPDATES -> UpdateSettingsSection()
+            SettingsPage.ABOUT -> AboutSettingsSection()
+            SettingsPage.ROOT -> {}
+        }
         Spacer(Modifier.height(48.dp))
+    }
+}
+
+@Composable
+private fun AppearanceSettingsSection() {
+    val context = LocalContext.current
+    val theme by ThemeSettingsStore.settings.collectAsState()
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = glassCardColor(
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+            )
+        ),
+        modifier = Modifier.fillMaxWidth()
+            .liquidGlass(RoundedCornerShape(22.dp))
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Text(
+                text = "Theme",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                FilterChip(
+                    selected = theme.mode == ThemeMode.LIGHT,
+                    onClick = {
+                        ThemeSettingsStore.update(
+                            context, theme.copy(mode = ThemeMode.LIGHT)
+                        )
+                    },
+                    label = { Text("Light", maxLines = 1, softWrap = false) }
+                )
+                FilterChip(
+                    selected = theme.mode == ThemeMode.DARK,
+                    onClick = {
+                        ThemeSettingsStore.update(
+                            context, theme.copy(mode = ThemeMode.DARK)
+                        )
+                    },
+                    label = { Text("Dark", maxLines = 1, softWrap = false) }
+                )
+                FilterChip(
+                    selected = theme.mode == ThemeMode.AMOLED,
+                    onClick = {
+                        ThemeSettingsStore.update(
+                            context, theme.copy(mode = ThemeMode.AMOLED)
+                        )
+                    },
+                    label = { Text("AMOLED", maxLines = 1, softWrap = false) }
+                )
+            }
+            Text(
+                text = "AMOLED is true black for OLED screens.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Liquid Glass",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Translucent glassy cards with a soft " +
+                            "animated sheen. Works with Dark and AMOLED.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = theme.liquidGlass,
+                    onCheckedChange = {
+                        ThemeSettingsStore.update(
+                            context, theme.copy(liquidGlass = it)
+                        )
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AboutSettingsSection() {
+    val context = LocalContext.current
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = glassCardColor(
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+            )
+        ),
+        modifier = Modifier.fillMaxWidth()
+            .liquidGlass(RoundedCornerShape(22.dp))
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Text(
+                text = "Hibiki 0.5.59",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "Music player. Your device library plays " +
+                    "without internet; internet is used only to fetch " +
+                    "lyrics when you ask, to check GitHub for " +
+                    "updates, and for the optional Online " +
+                    "(YouTube Music) section, which can sign in " +
+                    "with your Google account in-app.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            var showTerms by remember { mutableStateOf(false) }
+            if (showTerms) {
+                TermsDialog(onDismiss = { showTerms = false })
+            }
+            TextButton(onClick = { showTerms = true }) {
+                Text("Terms & Conditions")
+            }
+            TextButton(onClick = {
+                try {
+                    context.startActivity(
+                        android.content.Intent(
+                            android.content.Intent.ACTION_VIEW,
+                            android.net.Uri.parse(
+                                "https://github.com/paradox1905006/Hibiki"
+                            )
+                        )
+                    )
+                } catch (e: Exception) { }
+            }) { Text("GitHub repository") }
+            TextButton(onClick = {
+                try {
+                    context.startActivity(
+                        android.content.Intent(
+                            android.content.Intent.ACTION_VIEW,
+                            android.net.Uri.parse(
+                                "https://t.me/Parad0x1905006"
+                            )
+                        )
+                    )
+                } catch (e: Exception) { }
+            }) { Text("Telegram") }
+        }
     }
 }
 

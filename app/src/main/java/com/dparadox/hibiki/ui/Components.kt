@@ -1218,3 +1218,39 @@ fun BoxScope.HibikiPopupMenu(
         }
     }
 }
+
+/**
+ * A single line of text that shrinks its own font size, step by
+ * step, until it fits the available width — instead of being cut
+ * off by a scrolling marquee or a static "...". Used for the Now
+ * Playing title (2026-12-26 redesign note: "player title no marquee
+ * cut"); falls back to an ellipsis only once it hits [minScale], so
+ * even a very long title never gets clipped mid-word without one.
+ */
+@Composable
+fun ShrinkToFitText(
+    text: String,
+    style: androidx.compose.ui.text.TextStyle,
+    modifier: Modifier = Modifier,
+    color: androidx.compose.ui.graphics.Color = androidx.compose.ui.graphics.Color.Unspecified,
+    fontWeight: androidx.compose.ui.text.font.FontWeight? = null,
+    minScale: Float = 0.68f
+) {
+    var scale by remember(text) { mutableStateOf(1f) }
+    Text(
+        text = text,
+        style = style,
+        fontSize = style.fontSize * scale,
+        color = color,
+        fontWeight = fontWeight,
+        maxLines = 1,
+        softWrap = false,
+        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+        onTextLayout = { result ->
+            if (result.didOverflowWidth && scale > minScale) {
+                scale = (scale - 0.06f).coerceAtLeast(minScale)
+            }
+        },
+        modifier = modifier
+    )
+}
