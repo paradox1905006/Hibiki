@@ -34,6 +34,8 @@ data class PlayerUiState(
     val connected: Boolean = false,
     val currentSongId: Long? = null,
     val isPlaying: Boolean = false,
+    /** Waiting for data (start or seek into an unloaded part). */
+    val isBuffering: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val shuffleEnabled: Boolean = false,
@@ -135,7 +137,10 @@ class PlayerController(private val context: Context) {
         }
         override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) = refresh()
         override fun onRepeatModeChanged(repeatMode: Int) = refresh()
-        override fun onPlaybackStateChanged(playbackState: Int) = refresh()
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            refresh()
+        }
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = refresh()
         override fun onTimelineChanged(
             timeline: androidx.media3.common.Timeline,
             reason: Int
@@ -555,6 +560,12 @@ class PlayerController(private val context: Context) {
         val c = controller ?: return
         if (_state.value.reversePreparing) return
         if (_state.value.reverse) { restoreReverse(c); return }
+        if (VideoSwitch.active) {
+            android.widget.Toast.makeText(context,
+                "Switch to audio to use Reverse",
+                android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
         val index = c.currentMediaItemIndex
         val item = c.currentMediaItem ?: return
         val uri = item.localConfiguration?.uri ?: return
@@ -665,6 +676,15 @@ class PlayerController(private val context: Context) {
         val dur = c.duration.takeIf { it > 0 } ?: return raw
         return if (_state.value.reverse) (dur - raw).coerceIn(0L, dur) else raw
     }
+    /**
+     * Waiting for data: buffering (start, or a seek into a part not
+     * loaded yet), or the service re-fetching a stream that failed.
+     */
+    private fun isLoading(c: MediaController): Boolean =
+        c.playbackState == Player.STATE_BUFFERING ||
+            (c.playbackState == Player.STATE_IDLE &&
+                c.playerError != null && c.playWhenReady)
+
     private fun refreshPosition() {
         val c = controller ?: return
         // 0.5.41: MediaController getters throw
@@ -673,6 +693,7 @@ class PlayerController(private val context: Context) {
         try {
             _state.value = _state.value.copy(
                 connected = c.isConnected,
+                isBuffering = isLoading(c),
                 positionMs = mappedPosition(c),
                 durationMs = c.duration.takeIf { it > 0 } ?: _state.value.durationMs,
                 isPlaying = c.isPlaying,
@@ -723,6 +744,7 @@ class PlayerController(private val context: Context) {
                 connected = c.isConnected,
                 currentSongId = c.currentMediaItem?.mediaId?.toLongOrNull(),
                 isPlaying = c.isPlaying,
+                isBuffering = isLoading(c),
                 positionMs = mappedPosition(c),
                 durationMs = c.duration.takeIf { it > 0 } ?: 0L,
                 speed = c.playbackParameters.speed,

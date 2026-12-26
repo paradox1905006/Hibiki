@@ -47,7 +47,11 @@ fun SyncedLyricsView(
     currentColor: Color = MaterialTheme.colorScheme.primary,
     otherColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     textAlign: TextAlign = TextAlign.Start,
-    onLineClick: ((Long) -> Unit)? = null
+    onLineClick: ((Long) -> Unit)? = null,
+    /** YouTube Music style: every line large and bold. */
+    large: Boolean = false,
+    /** For small boxes (lock screen): less padding, so lines fit. */
+    compact: Boolean = false
 ) {
     val currentIndex = if (lyrics.isSynced) {
         lyrics.lines.indexOfLast {
@@ -85,7 +89,8 @@ fun SyncedLyricsView(
             // Keep the current line about a third down the view,
             // like YouTube Music, instead of pinned to the top.
             val viewport = listState.layoutInfo.viewportSize.height
-            val offset = if (viewport > 0) -(viewport / 3) else -160
+            val offset = if (viewport <= 0) -160
+            else if (compact) -(viewport / 6) else -(viewport / 3)
             listState.animateScrollToItem(currentIndex, offset)
         } else {
             // Before the first line / seeked back to the start.
@@ -95,7 +100,7 @@ fun SyncedLyricsView(
     LazyColumn(
         state = listState,
         modifier = modifier,
-        contentPadding = PaddingValues(vertical = 120.dp)
+        contentPadding = PaddingValues(vertical = if (compact) 16.dp else 120.dp)
     ) {
         itemsIndexed(
             lyrics.lines,
@@ -133,12 +138,14 @@ fun SyncedLyricsView(
                 )
                 Text(
                     text = line.text,
-                    style = if (isCurrent) {
+                    style = if (large) {
+                        MaterialTheme.typography.headlineMedium
+                    } else if (isCurrent) {
                         MaterialTheme.typography.headlineSmall
                     } else {
                         MaterialTheme.typography.titleMedium
                     },
-                    fontWeight = if (isCurrent) {
+                    fontWeight = if (isCurrent || large) {
                         FontWeight.Bold
                     } else {
                         FontWeight.Medium

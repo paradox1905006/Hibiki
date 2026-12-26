@@ -162,14 +162,17 @@ class PlaybackService : MediaSessionService() {
                     // Put the player up now, so it is already there
                     // when the user turns the screen on.
                     cancelLockNotification()
-                    lockArmed = player.isPlaying && lockVisualizerWanted()
+                    // A video still loading counts as playing.
+                    lockArmed = (player.isPlaying ||
+                        (VideoSwitch.active && player.playWhenReady)) &&
+                        lockVisualizerWanted()
                     if (lockArmed) {
                         lastLockLaunchMs = 0L
                         showLockScreenVisualizer(screenGoingOff = true)
                     }
                 }
                 Intent.ACTION_SCREEN_ON -> {
-                    if (lockArmed && player.isPlaying &&
+                    if (lockArmed && player.playWhenReady &&
                         lockVisualizerWanted()) {
                         lockArmed = false
                         showLockScreenVisualizer()
@@ -194,7 +197,8 @@ class PlaybackService : MediaSessionService() {
     private fun lockVisualizerWanted(): Boolean {
         // The lock screen is a player, so it has its own switch only;
         // the visualizer setting just controls the wave drawn on it.
-        return HibikiPrefs(this).lockVisualizerEnabled()
+        // A playing video always moves to the lock screen.
+        return VideoSwitch.active || HibikiPrefs(this).lockVisualizerEnabled()
     }
 
     /**
@@ -244,8 +248,69 @@ class PlaybackService : MediaSessionService() {
                 true // handle audio focus
             )
             .setHandleAudioBecomingNoisy(true)
-            .setWakeMode(C.WAKE_MODE_LOCAL)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            // Online audio is fetched in short ranges (see
+            // ChunkedStreamDataSource); local files are unaffected.
+            .setMediaSourceFactory(
+                VideoMergeSourceFactory(
+                    androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+                    androidx.media3.datasource.DefaultDataSource.Factory(
+                        this,
+                        ChunkedStreamDataSource.Factory(
+                            androidx.media3.datasource.DefaultHttpDataSource.Factory()
+                                .setAllowCrossProtocolRedirects(true)
+                        )
+                    )
+                )
+                )
+            )
+            // Start after half a second of audio; keep 30 s behind
+            // so skipping back needs no reload.
+            .setLoadControl(
+                androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(30_000, 120_000, 500, 1_500)
+                    .setBackBuffer(30_000, true)
+                    .build()
+            )
             .build()
+
+        VideoSwitch.bind(player)
+        player.addListener(object : Player.Listener {
+            override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
+                VideoSwitch.sync()
+            }
+            override fun onTimelineChanged(
+                timeline: androidx.media3.common.Timeline,
+                reason: Int
+            ) {
+                VideoSwitch.sync()
+            }
+            override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                VideoSwitch.onVideoSize(
+                    videoSize.width, videoSize.height, videoSize.pixelWidthHeightRatio
+                )
+            }
+        })
+
+        // Temporary speed check: how long the audio took to load.
+        player.addListener(object : androidx.media3.common.Player.Listener {
+            private var startMs = 0L
+            override fun onMediaItemTransition(
+                item: androidx.media3.common.MediaItem?, reason: Int
+            ) {
+                val online = item?.localConfiguration?.uri?.scheme?.startsWith("http") == true
+                startMs = if (online) android.os.SystemClock.elapsedRealtime() else 0L
+            }
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state != androidx.media3.common.Player.STATE_READY || startMs == 0L) return
+                val ms = android.os.SystemClock.elapsedRealtime() - startMs
+                startMs = 0L
+                android.widget.Toast.makeText(
+                    this@PlaybackService, "Audio ${ms / 100 / 10.0}s",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+        })
 
         // The 10-band EQ / bass / loudness run as DSP in the PCM
         // pipeline above (audiofx Equalizer had no audible effect on
@@ -348,6 +413,16 @@ class PlaybackService : MediaSessionService() {
             override fun onPlayerError(
                 error: androidx.media3.common.PlaybackException
             ) {
+                // A failed video goes back to audio at the same spot.
+                if (VideoSwitch.isPlayingVideo()) {
+                    VideoSwitch.stop()
+                    player.prepare()
+                    android.widget.Toast.makeText(
+                        this@PlaybackService, "Video could not play, back to audio",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                    return
+                }
                 // Deleted/corrupt/permission-lost song: skip it
                 // instead of stalling the queue in error state.
                 // Cap consecutive skips so an all-broken queue
@@ -399,6 +474,8 @@ class PlaybackService : MediaSessionService() {
                 val erroring = player.currentMediaItem
                 val erroringId = erroring?.mediaId
                 val erroringIndex = player.currentMediaItemIndex
+                // Where the listener was (or had just sought to).
+                val erroringPosition = player.currentPosition
                 val onlineVideoId = erroringId?.toLongOrNull()
                     ?.takeIf { OnlineId.isOnlineId(it) }
                     ?.let { OnlineTrackRegistry.trackForId(it)?.videoId }
@@ -459,7 +536,12 @@ class PlaybackService : MediaSessionService() {
                             val replacement = erroring.buildUpon()
                                 .setUri(android.net.Uri.parse(stream.url))
                                 .build()
+                            // Read before the swap: the user may have
+                            // sought again while the retry ran.
+                            val resumeAt = p.currentPosition
+                                .takeIf { it > 0L } ?: erroringPosition
                             p.replaceMediaItem(erroringIndex, replacement)
+                            p.seekTo(erroringIndex, resumeAt)
                             p.prepare()
                             if (wasPlaying) p.play() else p.pause()
                             consecutivePlayerErrors = 0
@@ -917,6 +999,7 @@ class PlaybackService : MediaSessionService() {
         // The persisted sleep timer is deliberately left in prefs:
         // restoreSleepTimer() picks it up on the next service create.
         exoPlayer = null
+        VideoSwitch.unbind()
         pauseAtEndArmed = false
         try {
             unregisterReceiver(screenOffReceiver)

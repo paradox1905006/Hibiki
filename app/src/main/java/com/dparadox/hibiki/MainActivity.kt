@@ -211,7 +211,17 @@ class MainActivity : ComponentActivity() {
         val playOnlineRequests = MutableStateFlow<String?>(null)
     }
 
+    /** A tapped YouTube Music link waiting to be opened. */
+    private val pendingLink = androidx.compose.runtime.mutableStateOf<android.net.Uri?>(null)
+
+    private fun readLink(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_VIEW &&
+            intent.data?.scheme?.startsWith("http") == true
+        ) pendingLink.value = intent.data
+    }
+
     override fun onNewIntent(intent: Intent) {
+        readLink(intent)
         super.onNewIntent(intent)
         setIntent(intent)
         // singleTop reorder: the activity was already alive, so
@@ -255,6 +265,7 @@ class MainActivity : ComponentActivity() {
         // now if the last check is older than 3 hours.
         UpdateChecker.schedule(this)
         UpdateChecker.checkInBackground(this)
+        if (savedInstanceState == null) readLink(intent)
         setContent {
             val theme by ThemeSettingsStore.settings.collectAsState()
             val waifu by WaifuThemeStore.state.collectAsState()
@@ -300,7 +311,8 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         }
-                        HibikiApp(companion)
+                        HibikiApp(companion, pendingLink)
+                        com.dparadox.hibiki.ui.DownloadStatusBar()
                     }
                 }
             }
@@ -334,7 +346,10 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HibikiApp(companion: CompanionCharacter) {
+private fun HibikiApp(
+    companion: CompanionCharacter,
+    pendingLink: androidx.compose.runtime.MutableState<android.net.Uri?>
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs = remember { HibikiPrefs(context) }
@@ -812,13 +827,10 @@ private fun HibikiApp(companion: CompanionCharacter) {
                 )
             }
     }
-    // Fetch lyrics when a song starts (source first, then LRCLIB).
-    LaunchedEffect(currentSong?.id) {
-        val song = currentSong ?: return@LaunchedEffect
-        val lyrics = com.dparadox.hibiki.data.LyricsRepository
-        if (lyrics.loadLocal(context, song) == null) {
-            lyrics.fetchFromSource(context, song)
-        }
+    // Marks the playing song in the lists.
+    LaunchedEffect(playerState.currentSongId, playerState.isPlaying) {
+        com.dparadox.hibiki.ui.NowPlayingMark.songId = playerState.currentSongId
+        com.dparadox.hibiki.ui.NowPlayingMark.playing = playerState.isPlaying
     }
     LaunchedEffect(playerState.currentSongId) {
         recents = prefs.recents()
@@ -893,6 +905,9 @@ private fun HibikiApp(companion: CompanionCharacter) {
      * playerState.currentIndex below).
      */
     fun playOnlineTrack(track: OnlineTrack, queue: List<OnlineTrack> = listOf(track)) {
+        // Removed songs cannot play, so they stay out of the queue.
+        @Suppress("NAME_SHADOWING")
+        val queue = queue.filterNot { it.unavailable }
         OnlineTrackRegistry.register(context, track)
         val generation = ++onlinePlayGeneration
         // The song playing before this tap: the stay-guard
@@ -972,7 +987,12 @@ private fun HibikiApp(companion: CompanionCharacter) {
             // to A (the "tap doesn't play, goes back to the
             // previous song" bug).
             if (generation != onlinePlayGeneration) return@launch
+            val resolveStart = android.os.SystemClock.elapsedRealtime()
             val (firstSong, firstFailure) = resolveOne(track)
+            // Temporary speed check: how long the link took.
+            if (generation == onlinePlayGeneration) {
+                toast("Link ${(android.os.SystemClock.elapsedRealtime() - resolveStart) / 100 / 10.0}s")
+            }
             if (generation != onlinePlayGeneration) return@launch
             // The tapped track has an answer now — good or bad —
             // so the loading state clears either way. A
@@ -1019,7 +1039,10 @@ private fun HibikiApp(companion: CompanionCharacter) {
             val rest = (if (start >= 0) queue.drop(start + 1) else emptyList())
                 .distinctBy { it.videoId }
                 .filterNot { it.videoId == track.videoId }
-            for (candidate in rest) {
+            for ((index, candidate) in rest.withIndex()) {
+                // The next song is prepared at once; the others wait
+                // so they do not compete with the song now loading.
+                if (index == 1) delay(5_000) else if (index > 1) delay(300)
                 if (generation != onlinePlayGeneration) return@launch
                 val (song, _) = resolveOne(candidate)
                 if (song != null) controller.addToQueue(song)
@@ -1033,6 +1056,54 @@ private fun HibikiApp(companion: CompanionCharacter) {
                 }
             }
         }
+    }
+
+    fun openLink(uri: android.net.Uri) = scope.launch {
+        var link = uri
+        // Share wrappers carry the real address in "link".
+        link.getQueryParameter("link")?.let { link = android.net.Uri.parse(it) }
+        val auth = com.dparadox.hibiki.data.OnlineAuthStore.state.value
+        val segments = link.pathSegments
+        val videoId = link.getQueryParameter("v")
+        val list = link.getQueryParameter("list")
+        val browse = segments.getOrNull(1)?.takeIf { segments[0] == "browse" }
+        val channel = segments.getOrNull(1)?.takeIf { segments[0] == "channel" }
+        if (videoId != null) {
+            val track = com.dparadox.hibiki.data.InnertubeClient.trackInfo(videoId, auth)
+            if (track != null) playOnlineTrack(track)
+            else toast("Couldn't open that song")
+            return@launch
+        }
+        val playlistId = list ?: browse?.takeIf { !it.startsWith("UC") }
+        val artistId = channel ?: browse?.takeIf { it.startsWith("UC") }
+        if (playlistId == null && artistId == null) return@launch
+        onlineBackStack.showYourLibrary.value = false
+        onlineBackStack.openYtPlaylist.value = playlistId?.let {
+            com.dparadox.hibiki.data.OnlinePlaylist(
+                id = it, title = "Shared link", trackCount = 0, thumbnailUrl = null
+            )
+        }
+        onlineBackStack.openBrowseTile.value = artistId?.let {
+            com.dparadox.hibiki.data.OnlineBrowseTile(
+                browseId = it, params = null, title = "Artist", subtitle = "",
+                thumbnailUrl = null,
+                kind = com.dparadox.hibiki.data.BrowseTileKind.ARTIST
+            )
+        }
+        showNowPlaying = false
+        showSettings = false
+        showDownloads = false
+        showOnlineLogin = false
+        tabManuallyChosen = true
+        tab = HibikiTab.ONLINE
+    }
+
+    // The link is opened in its own job: clearing pendingLink restarts
+    // this effect, which must not cancel the load.
+    LaunchedEffect(pendingLink.value) {
+        val link = pendingLink.value ?: return@LaunchedEffect
+        pendingLink.value = null
+        openLink(link)
     }
 
     /** "Play next" / "Add to queue" from an Online song's menu. */
@@ -1208,7 +1279,14 @@ private fun HibikiApp(companion: CompanionCharacter) {
             lastLibraryScanSettings = librarySettings
         }
     }
-    if (showAddCurrentToPlaylist && currentSong != null) {
+    val onlineVideoId = currentSong?.let {
+        com.dparadox.hibiki.data.LyricsRepository.videoIdFor(it)
+    }
+    if (showAddCurrentToPlaylist && onlineVideoId != null) {
+        com.dparadox.hibiki.ui.PlayerPlaylistDialog(onlineVideoId, currentSong?.title.orEmpty()) {
+            showAddCurrentToPlaylist = false
+        }
+    } else if (showAddCurrentToPlaylist && currentSong != null) {
         AddToPlaylistDialog(
             song = currentSong,
             onDismiss = { showAddCurrentToPlaylist = false },

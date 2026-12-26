@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.5.58
+
+- Full screen video: double tap left or right to skip 10 seconds.
+
+## 0.5.57
+
+- White borders trimmed from waifu artwork; lock screen lyrics fit; Up Next shows only upcoming songs.
+
+## 0.5.56
+
+- Removed songs stay counted and greyed; full screen swipe for volume and brightness.
+
+## 0.5.55
+
+- Download progress in app and notification permission; one playlist box with already-added ticks.
+
+## 0.5.54
+
+- Download 403 fix; timed lyrics preferred, translate removed, see-through sheet on Waifu theme; player Add to playlist uses YouTube playlists.
+
+## 0.5.53
+
+- Audio or video download; new lyrics sheet; sign-in welcome page; removed songs shown grey.
+
+## 0.5.52
+
+- Fresh lyrics for streamed songs; search shows YouTube Music top result; playing mark in lists; themed sort menu.
+
+## 0.5.51
+
+- Audio/video switch is one atomic change; full screen rebuilds after rotation.
+
+## 0.5.50
+
+- Fixed video dropping back to audio after loading.
+
+## 0.5.49
+
+- Seeking into a part not loaded yet shows a loading ring; a failed stream resumes at the same position.
+- Search lists songs only (music videos, episodes and Shorts removed).
+- Video button greys out when a song has no video.
+- Bigger video with rounded corners.
+- A playing video continues on the lock screen.
+- Full screen video, with quality and speed settings in and out of full screen.
+- YouTube Music song links now load; links reuse the running app.
+
+## 0.5.48
+
+- Video requests sent signed-out; video button stays active and shows the reason on failure.
+
+## 0.5.47
+
+- Video playback reworked; switch centred; Google account photo.
+
+## 0.5.46
+
+- Audio/video switch is now a pill at the top of the player.
+
+## 0.5.45
+
+- Loading spinner while buffering; search returns songs only; audio/video switch; thumbnail mode only in Now Playing; YouTube Music links.
+
+## 0.5.44
+
+- Faster online start (ranged streaming, shorter start buffer), temporary load-time toasts.
+
 ## Unreleased
 
 - Online song menu: Play next, Add to queue; playlists continue from the tapped song.

@@ -1,0 +1,1 @@
+Loading ring while seeking, songs-only search, bigger rounded video with full screen and settings, video on the lock screen, YouTube Music link fixes.

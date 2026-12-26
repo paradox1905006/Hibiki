@@ -82,6 +82,9 @@ object DownloadsStore {
     private val _progress = MutableStateFlow<Map<String, Pair<Long, Long>>>(emptyMap())
     val progress: StateFlow<Map<String, Pair<Long, Long>>> = _progress.asStateFlow()
 
+    /** videoId -> title, for the in-app progress bar. */
+    val titles = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     fun init(context: Context) {
         _downloads.value = readAll(context)
     }
@@ -203,73 +206,39 @@ object DownloadsStore {
         val fileName = fileNameFor(track.videoId, stream.mimeType)
         val partFile = File(dir, "$fileName.part")
         val finalFile = File(dir, fileName)
-        var connection: HttpURLConnection? = null
         try {
-            // YouTube throttles one long request to about playback
-            // speed, so the file is fetched in short ranges.
-            var downloaded = if (partFile.exists()) partFile.length() else 0L
+            var downloaded = 0L
             var total = -1L
             var lastPercent = -1
-            val buffer = ByteArray(64 * 1024)
             notifyProgress(context, track, 0)
-            while (total < 0L || downloaded < total) {
+            val report = { done: Long, size: Long ->
                 if (track.videoId in cancelled) throw DownloadCancelledException()
-                connection = (URL(stream.url).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 15_000
-                    readTimeout = 30_000
-                    setRequestProperty(
-                        "User-Agent",
-                        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +
-                            "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
-                    )
-                    setRequestProperty(
-                        "Range", "bytes=$downloaded-${downloaded + CHUNK_BYTES - 1}"
-                    )
+                downloaded = done
+                total = size
+                onProgress(done, size)
+                _progress.value = _progress.value + (track.videoId to (done to size))
+                val percent = if (size > 0L) (done * 100 / size).toInt() else 0
+                // Android drops very frequent updates.
+                if (percent >= lastPercent + 5) {
+                    lastPercent = percent
+                    notifyProgress(context, track, percent)
                 }
-                val code = connection.responseCode
-                if (code == 416) {
-                    partFile.delete()
-                    throw DownloadFailedException("Partial file was stale, try again")
+            }
+            try {
+                RangedFetch.fetch(stream.url, partFile, report)
+            } catch (e: Exception) {
+                if (!RangedFetch.isForbidden(e)) throw e
+                // Refused link: drop it and ask another client once.
+                InnertubeClient.reportPlaybackFailure(track.videoId)
+                val fresh = InnertubeClient.streamUrlDetailed(
+                    track.videoId, OnlineAuthStore.state.value
+                ).stream ?: throw e
+                val next = fresh.m4a ?: fresh
+                if (next.mimeType != stream.mimeType) {
+                    throw DownloadFailedException("YouTube refused the download (403)")
                 }
-                if (code != HttpURLConnection.HTTP_OK &&
-                    code != HttpURLConnection.HTTP_PARTIAL
-                ) throw DownloadFailedException("Server answered HTTP $code")
-                // 200 = the range was ignored and the whole file follows.
-                val whole = code == HttpURLConnection.HTTP_OK
-                if (whole) downloaded = 0L
-                total = if (whole) {
-                    connection.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
-                } else {
-                    connection.getHeaderField("Content-Range")
-                        ?.substringAfterLast('/')?.toLongOrNull()
-                        ?: throw DownloadFailedException("Server sent no file size")
-                }
-                val before = downloaded
-                connection.inputStream.use { input ->
-                    FileOutputStream(partFile, !whole).use { output ->
-                        while (true) {
-                            if (track.videoId in cancelled) {
-                                throw DownloadCancelledException()
-                            }
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            output.write(buffer, 0, read)
-                            downloaded += read
-                            onProgress(downloaded, total)
-                            _progress.value =
-                                _progress.value + (track.videoId to (downloaded to total))
-                            val percent =
-                                if (total > 0L) (downloaded * 100 / total).toInt() else 0
-                            // Android drops very frequent updates.
-                            if (percent >= lastPercent + 5) {
-                                lastPercent = percent
-                                notifyProgress(context, track, percent)
-                            }
-                        }
-                    }
-                }
-                if (whole || downloaded == before) break
+                partFile.delete()
+                RangedFetch.fetch(next.url, partFile, report)
             }
             if (track.videoId in cancelled) throw DownloadCancelledException()
             if (total > 0L && downloaded < total) {
@@ -336,7 +305,6 @@ object DownloadsStore {
             val manager = context.getSystemService(android.app.NotificationManager::class.java)
             manager?.cancel(track.videoId.hashCode())
             if (isDownloaded(track.videoId)) notifyProgress(context, track, 100)
-            connection?.disconnect()
         }
     }
 
@@ -378,6 +346,7 @@ object DownloadsStore {
     }
 
     private fun notifyProgress(context: Context, track: OnlineTrack, percent: Int) {
+        titles[track.videoId] = track.title
         val manager = context.getSystemService(android.app.NotificationManager::class.java)
             ?: return
         val done = percent >= 100

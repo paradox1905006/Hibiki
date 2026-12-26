@@ -932,7 +932,13 @@ object LyricsRepository {
         val videoId = videoIdFor(song)
         if (videoId == null) return fetchFromLrclib(context, song)
         val fromYouTube = fetchFromYouTubeMusic(context, song)
-        if (fromYouTube.isSuccess) return fromYouTube
+        if (fromYouTube.isSuccess) {
+            // YouTube Music text has no timings; take timed lines
+            // from LRCLIB when it has them, so the lines can follow.
+            if (fromYouTube.getOrNull()?.isSynced == true) return fromYouTube
+            val timed = fetchFromLrclib(context, song)
+            return if (timed.getOrNull()?.isSynced == true) timed else fromYouTube
+        }
         val youTubeError = fromYouTube.exceptionOrNull()
         // Any source failure: LRCLIB gets its chance.
         if (youTubeError is kotlinx.coroutines.CancellationException) {

@@ -1,5 +1,18 @@
 package com.dparadox.hibiki.ui
 
+import androidx.compose.ui.draw.blur
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Abc
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.background
+import androidx.compose.material.icons.filled.SmartDisplay
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
@@ -95,6 +108,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.requiredSize
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -106,6 +120,7 @@ import com.dparadox.hibiki.data.LyricsSource
 import com.dparadox.hibiki.data.Song
 import com.dparadox.hibiki.data.formatDuration
 import com.dparadox.hibiki.player.PlayerUiState
+import com.dparadox.hibiki.player.VideoSwitch
 import kotlinx.coroutines.launch
 
 /** The art mode is one shared setting (see ThumbnailMode.kt). */
@@ -168,33 +183,21 @@ fun NowPlayingScreen(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "${playerState.queue.size} songs in queue",
+                    text = "${maxOf(0, playerState.queue.size - playerState.currentIndex - 1)} songs in queue",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(12.dp))
-                if (playerState.queue.isEmpty()) {
+                val upNext = playerState.queue.withIndex()
+                    .filter { it.index > playerState.currentIndex }
+                if (upNext.isEmpty()) {
                     Text(
-                        text = "Queue is empty. Play a song first.",
+                        text = "No more songs in the queue.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 24.dp)
                     )
                 } else {
-                    // YouTube Music style: open scrolled to the
-                    // current song, next songs below it, previous
-                    // songs above (scroll up). The state is created
-                    // fresh each time the sheet opens, so the
-                    // initial index is the song playing right now;
-                    // it does not yank the list while browsing if
-                    // the track changes with the sheet open.
-                    val queueListState = rememberLazyListState(
-                        initialFirstVisibleItemIndex =
-                            playerState.currentIndex.coerceIn(
-                                0, playerState.queue.lastIndex
-                            )
-                    )
                     LazyColumn(
-                        state = queueListState,
                         modifier = Modifier.height(
                                 minOf(
                                     420,
@@ -202,8 +205,10 @@ fun NowPlayingScreen(
                                         .screenHeightDp * 0.55f).toInt()
                                 ).dp
                             )) {
-                        itemsIndexed(playerState.queue) { index, item ->
-                            val isCurrent = index == playerState.currentIndex
+                        items(upNext.size) { position ->
+                            val index = upNext[position].index
+                            val item = upNext[position].value
+                            val isCurrent = false
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
@@ -282,13 +287,103 @@ fun NowPlayingScreen(
             }
         )
     }
-    Box(modifier = modifier.fillMaxSize()) {
+    // Soft blur behind the see-through lyrics (Android 12+).
+    val blurBehind = showLyrics && LocalWaifuTheme.current
+    Box(
+        modifier = modifier.fillMaxSize()
+            .then(if (blurBehind) Modifier.blur(16.dp) else Modifier)
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 24.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            // Audio / video switch, visible in every thumbnail mode.
+            val videoId = song?.let { LyricsRepository.videoIdFor(it) }
+            val videoAuth by com.dparadox.hibiki.data.OnlineAuthStore.state.collectAsState()
+            val video by VideoSwitch.state.collectAsState()
+            val videoSelected = video.mediaId != null &&
+                video.mediaId == playerState.currentSongId?.toString()
+            var videoLoading by remember(videoId) { mutableStateOf(false) }
+            // False greys the video button out.
+            var videoAvailable by remember(videoId) { mutableStateOf(videoId != null) }
+            LaunchedEffect(videoId) {
+                if (videoId != null) {
+                    videoAvailable = try {
+                        com.dparadox.hibiki.data.InnertubeClient.hasVideo(videoId, videoAuth)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        true
+                    }
+                }
+            }
+            var showVideoSettings by remember { mutableStateOf(false) }
+            var fullScreen by remember { mutableStateOf(false) }
+            LaunchedEffect(videoSelected) {
+                if (!videoSelected) {
+                    fullScreen = false
+                    showVideoSettings = false
+                }
+            }
+            val videoScope = rememberCoroutineScope()
+            val videoContext = LocalContext.current
+            val latestVideoId by androidx.compose.runtime.rememberUpdatedState(videoId)
+            val latestSongId by androidx.compose.runtime.rememberUpdatedState(
+                playerState.currentSongId
+            )
+            fun openVideo() {
+                val id = videoId ?: return
+                if (videoLoading) return
+                if (playerState.reverse) {
+                    Toast.makeText(
+                        videoContext, "Turn Reverse off to watch the video", Toast.LENGTH_SHORT
+                    ).show()
+                    return
+                }
+                videoLoading = true
+                videoScope.launch {
+                    val result = try {
+                        com.dparadox.hibiki.data.InnertubeClient.videoStreams(id, videoAuth)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        com.dparadox.hibiki.data.VideoResult(
+                            emptyList(), e.message ?: e.javaClass.simpleName
+                        )
+                    }
+                    videoLoading = false
+                    // The song may have changed while loading.
+                    if (latestVideoId != id) return@launch
+                    if (result.qualities.isEmpty()) {
+                        Toast.makeText(
+                            videoContext, "Video: ${result.reason}", Toast.LENGTH_LONG
+                        ).show()
+                    } else {
+                        VideoSwitch.start(
+                            latestSongId?.toString().orEmpty(),
+                            result.qualities,
+                            preferredVideoHeight(videoContext)
+                        )
+                    }
+                }
+            }
+            if (showVideoSettings) {
+                VideoSettingsDialog(video, playerState.speed, onSetSpeed) {
+                    showVideoSettings = false
+                }
+            }
+            if (fullScreen && videoSelected) {
+                FullScreenVideo(
+                    video = video,
+                    playerState = playerState,
+                    onTogglePlayPause = onTogglePlayPause,
+                    onSeek = onSeek,
+                    onSetSpeed = onSetSpeed,
+                    onClose = { fullScreen = false }
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -296,13 +391,20 @@ fun NowPlayingScreen(
                 IconButton(onClick = onClose) {
                     Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Close player")
                 }
-                Text(
-                    text = "Now Playing",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.weight(1f)
-                )
+                // Balances the two buttons on the right, so the
+                // switch sits in the true centre.
+                Spacer(Modifier.size(48.dp))
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AudioVideoSwitch(
+                        videoSelected = videoSelected,
+                        videoEnabled = videoAvailable,
+                        onAudio = { VideoSwitch.stop() },
+                        onVideo = { openVideo() }
+                    )
+                }
                 IconButton(onClick = onOpenEqualizer) {
                     Icon(Icons.Filled.GraphicEq, contentDescription = "Equalizer")
                 }
@@ -482,11 +584,28 @@ fun NowPlayingScreen(
                 contentAlignment = Alignment.Center
             ) {
                 val artSize = minOf(280.dp, maxWidth)
+                // YouTube Music size: a 16:9 box across the screen,
+                // 8 dp from each edge so the round corners show.
+                val videoWidth = maxWidth + 32.dp
                 Box(
-                    modifier = Modifier.size(artSize),
+                    modifier = Modifier.height(artSize).fillMaxWidth(),
                     contentAlignment = Alignment.Center
                 ) {
-                  when (artMode) {
+                  if (videoSelected) {
+                    // Not drawn under full screen: one output only.
+                    if (!fullScreen) {
+                        InlineVideo(
+                            playerState = playerState,
+                            videoAspect = video.aspect,
+                            loading = playerState.isBuffering,
+                            onSettings = { showVideoSettings = true },
+                            onFullScreen = { fullScreen = true },
+                            modifier = Modifier.requiredSize(
+                                videoWidth, videoWidth * (9f / 16f)
+                            )
+                        )
+                    }
+                  } else when (artMode) {
                     ThumbnailMode.HIDDEN -> {
                         // Nothing: no face, no thumbnail, no
                         // card — the empty transparent box above
@@ -511,10 +630,16 @@ fun NowPlayingScreen(
                                 // No thumbnail: companion face instead of
                                 // the plain note; tap cycles her expression.
                                 companionFallback = true,
-                                companionInteractive = true
+                                companionInteractive = true,
+                                useArtMode = true
                             )
                         }
                     }
+                  }
+                  if (((playerState.isBuffering && !videoSelected) || videoLoading) &&
+                      song != null
+                  ) {
+                      LoadingOverlay()
                   }
                 }
             }
@@ -620,10 +745,8 @@ fun NowPlayingScreen(
                 FilledTonalButton(onClick = { showQueue = true }) {
                     Icon(Icons.Filled.QueueMusic, contentDescription = null)
                     Spacer(Modifier.width(4.dp))
-                    Text(
-                        if (playerState.queue.isEmpty()) "Up Next"
-                        else "Up Next (${playerState.queue.size})"
-                    )
+                    val waiting = playerState.queue.size - playerState.currentIndex - 1
+                    Text(if (waiting > 0) "Up Next ($waiting)" else "Up Next")
                 }
                 FilledTonalButton(onClick = { onSeekBy(-10_000L) }, enabled = song != null) {
                     Icon(Icons.Filled.Replay10, contentDescription = "Back 10 seconds")
@@ -777,7 +900,11 @@ private fun LyricsSheet(
         val targetUri = song.uri
         loadingLocal = true
         error = null
-        var local = LyricsRepository.loadLocal(context, song)
+        // Streamed songs are fetched fresh every time: a saved copy
+        // could belong to another song.
+        val streamed = song.uri.scheme?.startsWith("http") == true &&
+            LyricsRepository.videoIdFor(song) != null
+        var local = if (streamed) null else LyricsRepository.loadLocal(context, song)
         if (local == null) {
             local = LyricsRepository.fetchFromSource(context, song).getOrNull()
         }
@@ -900,7 +1027,18 @@ private fun LyricsSheet(
 
     val lyrics = result
 
+    var romanized by remember(song.id) { mutableStateOf(false) }
     ModalBottomSheet(
+        // Waifu theme: see-through, so the artwork stays visible.
+        containerColor = if (LocalWaifuTheme.current) {
+            MaterialTheme.colorScheme.surface.copy(alpha = 0.55f)
+        } else androidx.compose.ui.graphics.Color(0xFF0A1433),
+        contentColor = if (LocalWaifuTheme.current) {
+            MaterialTheme.colorScheme.onSurface
+        } else androidx.compose.ui.graphics.Color.White,
+        scrimColor = if (LocalWaifuTheme.current) {
+            androidx.compose.ui.graphics.Color.Transparent
+        } else androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.5f),
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ) {
@@ -932,53 +1070,8 @@ private fun LyricsSheet(
                         maxLines = 1
                     )
                 }
-                TextButton(onClick = onDismiss) { Text("Close") }
-            }
-            // Picking a .lrc file is always reachable; whenever
-            // saved lyrics exist, re-fetching and removing them
-            // stay reachable too, synced or plain, without
-            // scrolling past the lyrics first.
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.End,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                TextButton(
-                    onClick = {
-                        pickLyricsLauncher.launch(arrayOf("*/*"))
-                    },
-                    enabled = !pickingFile && !fetching && !removingSaved
-                ) {
-                    Text(
-                        if (pickingFile) "Loading file..."
-                        else "Pick .lrc file"
-                    )
-                }
-            }
-            if (hasSaved) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.End,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    TextButton(
-                        onClick = { fetchLyrics() },
-                        enabled = !fetching && !removingSaved && !pickingFile
-                    ) {
-                        Text(
-                            if (fetching) "Fetching..."
-                            else "Re-fetch lyrics"
-                        )
-                    }
-                    TextButton(
-                        onClick = { removeSavedLyrics() },
-                        enabled = !fetching && !removingSaved && !pickingFile
-                    ) {
-                        Text(
-                            if (removingSaved) "Removing..."
-                            else "Remove saved"
-                        )
-                    }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close")
                 }
             }
             if (error != null) {
@@ -1066,8 +1159,23 @@ private fun LyricsSheet(
                     }
                 }
                 else -> {
+                    val shown = if (romanized && android.os.Build.VERSION.SDK_INT >= 29) {
+                        remember(lyrics) {
+                            val latin = android.icu.text.Transliterator.getInstance("Any-Latin")
+                            lyrics.copy(
+                                lines = lyrics.lines.map {
+                                    it.copy(text = latin.transliterate(it.text))
+                                }
+                            )
+                        }
+                    } else lyrics
                     SyncedLyricsView(
-                        lyrics = lyrics,
+                        lyrics = shown,
+                        large = true,
+                        currentColor = if (LocalWaifuTheme.current) MaterialTheme.colorScheme.onSurface
+                        else androidx.compose.ui.graphics.Color.White,
+                        otherColor = if (LocalWaifuTheme.current) MaterialTheme.colorScheme.onSurfaceVariant
+                        else androidx.compose.ui.graphics.Color(0xFF8A93B0),
                         positionMs = positionMs,
                         onLineClick = onSeek,
                         modifier = Modifier.height(
@@ -1092,6 +1200,40 @@ private fun LyricsSheet(
                 }
             }
             Spacer(Modifier.height(16.dp))
+            // Actions under the lyrics, as in YouTube Music.
+            val plain = lyrics?.lines?.joinToString("\n") { it.text }.orEmpty()
+            val busy = fetching || pickingFile || removingSaved
+            Row(
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+            ) {
+                FilledTonalIconButton(
+                    enabled = plain.isNotBlank(),
+                    onClick = {
+                        context.getSystemService(android.content.ClipboardManager::class.java)
+                            ?.setPrimaryClip(
+                                android.content.ClipData.newPlainText("Lyrics", plain)
+                            )
+                        Toast.makeText(context, "Lyrics copied", Toast.LENGTH_SHORT).show()
+                    }
+                ) { Icon(Icons.Filled.ContentCopy, contentDescription = "Copy") }
+                FilledTonalIconButton(
+                    enabled = plain.isNotBlank() && android.os.Build.VERSION.SDK_INT >= 29,
+                    onClick = { romanized = !romanized }
+                ) { Icon(Icons.Filled.Abc, contentDescription = "Romanize") }
+                FilledTonalIconButton(enabled = !busy, onClick = { fetchLyrics() }) {
+                    Icon(Icons.Filled.Refresh, contentDescription = "Fetch again")
+                }
+                FilledTonalIconButton(
+                    enabled = !busy,
+                    onClick = { pickLyricsLauncher.launch(arrayOf("*/*")) }
+                ) { Icon(Icons.Filled.FolderOpen, contentDescription = "Pick .lrc file") }
+                if (hasSaved) {
+                    FilledTonalIconButton(enabled = !busy, onClick = { removeSavedLyrics() }) {
+                        Icon(Icons.Filled.Delete, contentDescription = "Remove saved")
+                    }
+                }
+            }
         }
     }
 }
@@ -1237,5 +1379,53 @@ private fun LikeDislikeRow(song: Song) {
                 contentDescription = "Dislike"
             )
         }
+    }
+}
+
+/** Headphone / video pill, as in YouTube Music. Theme colours. */
+@Composable
+private fun AudioVideoSwitch(
+    videoSelected: Boolean,
+    videoEnabled: Boolean,
+    onAudio: () -> Unit,
+    onVideo: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .background(
+                scheme.surfaceVariant.copy(alpha = 0.6f),
+                androidx.compose.foundation.shape.CircleShape
+            )
+            .padding(3.dp)
+    ) {
+        @Composable
+        fun segment(
+            selected: Boolean,
+            enabled: Boolean,
+            icon: androidx.compose.ui.graphics.vector.ImageVector,
+            label: String,
+            onClick: () -> Unit
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(width = 56.dp, height = 36.dp)
+                    .clip(androidx.compose.foundation.shape.CircleShape)
+                    .background(
+                        if (selected) scheme.secondaryContainer
+                        else androidx.compose.ui.graphics.Color.Transparent
+                    )
+                    .clickable(enabled = enabled && !selected, onClick = onClick)
+            ) {
+                Icon(
+                    icon,
+                    contentDescription = label,
+                    tint = scheme.onSurface.copy(alpha = if (enabled) 1f else 0.35f)
+                )
+            }
+        }
+        segment(!videoSelected, true, Icons.Filled.Headphones, "Audio", onAudio)
+        segment(videoSelected, videoEnabled, Icons.Filled.SmartDisplay, "Video", onVideo)
     }
 }

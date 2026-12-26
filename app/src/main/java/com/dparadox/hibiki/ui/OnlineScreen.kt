@@ -19,6 +19,7 @@
 // (see InnertubeClient).
 package com.dparadox.hibiki.ui
 
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -252,15 +253,41 @@ private fun OnlineTrackRow(
     onRemoveFromPlaylist: (() -> Unit)? = null
 ) {
     var menuOpen by remember { mutableStateOf(false) }
+    var chooseDownload by remember { mutableStateOf(false) }
+    var showRemoved by remember { mutableStateOf(false) }
+    if (chooseDownload) {
+        DownloadChoiceDialog(track, onAudio = onDownload) { chooseDownload = false }
+    }
+    if (showRemoved) {
+        AlertDialog(
+            onDismissRequest = { showRemoved = false },
+            text = { Text("This song is no longer available on YouTube") },
+            confirmButton = {
+                if (onRemoveFromPlaylist != null) {
+                    TextButton(onClick = {
+                        showRemoved = false
+                        onRemoveFromPlaylist()
+                    }) { Text("Remove song") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRemoved = false }) { Text("Close") }
+            }
+        )
+    }
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { onPlay() }
+                .alpha(if (track.unavailable) 0.38f else 1f)
+                .clickable { if (track.unavailable) showRemoved = true else onPlay() }
                 .padding(vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            OnlineThumbnail(track.thumbnailUrl, Modifier.size(52.dp))
+            Box {
+                OnlineThumbnail(track.thumbnailUrl, Modifier.size(52.dp))
+                PlayingOverlay(com.dparadox.hibiki.data.OnlineId.idFor(track.videoId))
+            }
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -377,7 +404,7 @@ private fun OnlineTrackRow(
                                     enabled = !isDownloaded
                                 ) {
                                     menuOpen = false
-                                    onDownload()
+                                    chooseDownload = true
                                 }
                             )
                         }
@@ -1234,118 +1261,42 @@ fun OnlineScreen(
     // typing dialog. No ID ever has to be typed.
     if (playlistDialogTrack != null) {
         val track = playlistDialogTrack!!
-        var newTitle by remember { mutableStateOf("") }
-        var selectedId by remember { mutableStateOf<String?>(null) }
+        val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
         LaunchedEffect(track) {
             if (auth.signedIn && userPlaylists.isEmpty() && !playlistsLoading) {
                 loadUserPlaylists()
             }
         }
-        AlertDialog(
-            onDismissRequest = { playlistDialogTrack = null },
-            title = { Text("Add to YouTube playlist") },
-            text = {
-                Column {
-                    Text(
-                        text = track.title,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    if (!auth.signedIn) {
-                        Text(
-                            text = "Sign in to add tracks to your YouTube playlists.",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                    } else {
-                        if (playlistsLoading) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.Center
-                            ) { CircularProgressIndicator() }
-                        } else if (userPlaylists.isEmpty()) {
-                            Text(
-                                text = "No YouTube playlists yet — create one below.",
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                        } else {
-                            for (playlist in userPlaylists) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { selectedId = playlist.id }
-                                        .padding(vertical = 4.dp)
-                                ) {
-                                    RadioButton(
-                                        selected = selectedId == playlist.id,
-                                        onClick = { selectedId = playlist.id }
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                    Column {
-                                        Text(
-                                            text = playlist.title,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        if (playlist.trackCount > 0) {
-                                            Text(
-                                                text = "${playlist.trackCount} tracks",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+        PlaylistPickerDialog(
+            videoId = track.videoId,
+            songTitle = track.title,
+            playlists = userPlaylists,
+            loading = playlistsLoading,
+            onDismiss = { playlistDialogTrack = null },
+            onConfirm = { ids, title ->
+                playlistDialogTrack = null
+                if (title.isNotEmpty()) {
+                    scope.launch {
+                        val created = InnertubeClient.createPlaylist(title, auth)
+                        if (created == null) {
+                            toast("Could not create the playlist")
+                            return@launch
                         }
-                        Spacer(Modifier.height(12.dp))
-                        OutlinedTextField(
-                            value = newTitle,
-                            onValueChange = { newTitle = it },
-                            label = { Text("…or new playlist name") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        val ok = InnertubeClient.addToPlaylist(created, track.videoId, auth)
+                        toast(if (ok) "Added to $title" else "Add failed")
+                        val playlist = OnlinePlaylist(created, title, 0, track.thumbnailUrl)
+                        PlaylistEdits.created[created] = playlist
+                        showPlaylists(listOf(playlist) + userPlaylists.filterNot { it.id == created })
+                        if (ok) onAddedToPlaylist(created, track)
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val title = newTitle.trim()
-                        val id = selectedId
-                        playlistDialogTrack = null
-                        if (title.isNotEmpty()) {
-                            scope.launch {
-                                val created = InnertubeClient.createPlaylist(title, auth)
-                                if (created == null) {
-                                    toast("Couldn't create the playlist")
-                                    return@launch
-                                }
-                                val ok = InnertubeClient.addToPlaylist(created, track.videoId, auth)
-                                toast(if (ok) "Added to $title" else "Add failed")
-                                val playlist = OnlinePlaylist(created, title, 0, track.thumbnailUrl)
-                                PlaylistEdits.created[created] = playlist
-                                showPlaylists(listOf(playlist) + userPlaylists.filterNot { it.id == created })
-                                if (ok) onAddedToPlaylist(created, track)
-                            }
-                        } else if (id != null) {
-                            scope.launch {
-                                val ok = InnertubeClient.addToPlaylist(id, track.videoId, auth)
-                                toast(if (ok) "Added to playlist" else "Add failed")
-                                if (ok) onAddedToPlaylist(id, track)
-                            }
-                        }
-                    },
-                    enabled = auth.signedIn &&
-                        (newTitle.trim().isNotEmpty() || selectedId != null)
-                ) { Text("Add") }
-            },
-            dismissButton = {
-                TextButton(onClick = { playlistDialogTrack = null }) { Text("Cancel") }
+                ids.forEach { id ->
+                    scope.launch {
+                        val ok = addSongTo(appContext, id, track.videoId)
+                        toast(if (ok) "Added to playlist" else "Add failed")
+                        if (ok) onAddedToPlaylist(id, track)
+                    }
+                }
             }
         )
     }
@@ -1421,11 +1372,30 @@ fun OnlineScreen(
                         modifier = Modifier
                             .clickable { showAccountMenu = true }
                     ) {
+                        // Signed in: the Google account photo.
+                        val photo by androidx.compose.runtime.produceState("", auth) {
+                            value = if (auth.signedIn) {
+                                try {
+                                    InnertubeClient.getAccountInfo(auth)?.thumbnailUrl.orEmpty()
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    ""
+                                }
+                            } else ""
+                        }
+                        if (photo.isNotBlank()) {
+                            OnlineThumbnail(
+                                photo,
+                                Modifier.size(56.dp).clip(CircleShape)
+                            )
+                        } else {
                         CompanionFace(
                             character = companion,
                             size = 56.dp,
                             animated = true
                         )
+                        }
                         Box(
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
@@ -1890,7 +1860,10 @@ fun OnlineScreen(
                         } else {
                             TextButton(
                                 onClick = {
-                                    downloadWholePlaylist(playlist, ytPlaylistTracks)
+                                    downloadWholePlaylist(
+                                        playlist,
+                                        ytPlaylistTracks.filterNot { it.unavailable }
+                                    )
                                 },
                                 enabled = ytPlaylistTracks.isNotEmpty()
                             ) {

@@ -1,5 +1,7 @@
 package com.dparadox.hibiki
 
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.layout.aspectRatio
 import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -488,17 +490,38 @@ private fun LockScreenContent(
                 color = Color.White.copy(alpha = 0.75f)
             )
             Spacer(Modifier.height(if (compact) 14.dp else 36.dp))
+            // A music video keeps playing here after a manual lock.
+            val video by com.dparadox.hibiki.player.VideoSwitch.state.collectAsState()
+            val showVideo = !showLyrics && video.mediaId != null &&
+                video.mediaId == state.currentSongId?.toString()
             // Fixed-size art area, same as the player: hiding the
             // art leaves empty space and controls do not move.
             Box(
                 modifier = if (showLyrics) {
                     Modifier.fillMaxWidth().height(lyricsHeight)
+                } else if (showVideo) {
+                    Modifier.fillMaxWidth().height(artSize)
                 } else {
                     Modifier.size(artSize)
                 },
                 contentAlignment = Alignment.Center
             ) {
-                if (showLyrics) {
+                if (showVideo) {
+                    Box(
+                        modifier = Modifier
+                            .aspectRatio(16f / 9f)
+                            .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+                            .background(Color.Black),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        com.dparadox.hibiki.ui.VideoSurface(Modifier.aspectRatio(video.aspect))
+                        if (state.isBuffering) {
+                            com.dparadox.hibiki.ui.LoadingOverlay(
+                                Modifier.align(Alignment.Center)
+                            )
+                        }
+                    }
+                } else if (showLyrics) {
                     val lyrics = lockLyrics
                     when {
                         lockLyricsLoading -> Text(
@@ -517,6 +540,7 @@ private fun LockScreenContent(
                                 currentColor = Color.White,
                                 otherColor = Color.White,
                                 textAlign = TextAlign.Center,
+                                compact = true,
                                 onLineClick = { controller.seekTo(it) },
                                 modifier = Modifier
                                     .fillMaxWidth()

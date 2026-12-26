@@ -513,6 +513,20 @@ fun HomeScreen(
                         contentDescription = "Sort songs: ${sortOrder.label}"
                     )
                 }
+                // Themed card instead of the plain (AMOLED black) menu.
+                val scheme = MaterialTheme.colorScheme
+                MaterialTheme(
+                    colorScheme = scheme.copy(
+                        surface = scheme.secondaryContainer,
+                        surfaceContainer = scheme.secondaryContainer,
+                        onSurface = scheme.onSecondaryContainer,
+                        onSurfaceVariant = scheme.onSecondaryContainer
+                    ),
+                    shapes = MaterialTheme.shapes.copy(
+                        extraSmall = androidx.compose.foundation.shape.RoundedCornerShape(20.dp)
+                    ),
+                    typography = MaterialTheme.typography
+                ) {
                 DropdownMenu(
                     expanded = sortMenuOpen,
                     onDismissRequest = { sortMenuOpen = false }
@@ -540,6 +554,7 @@ fun HomeScreen(
                             }
                         )
                     }
+                }
                 }
             }
             IconButton(onClick = onRefresh, enabled = !isRefreshing) {
@@ -1126,7 +1141,10 @@ private fun SongRow(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
-            AlbumArt(song = song, size = 52.dp, cornerRadius = 14.dp, companionFallback = true)
+            Box {
+                AlbumArt(song = song, size = 52.dp, cornerRadius = 14.dp, companionFallback = true)
+                PlayingOverlay(song.id)
+            }
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(

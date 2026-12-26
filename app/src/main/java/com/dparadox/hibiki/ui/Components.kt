@@ -120,7 +120,9 @@ fun AlbumArt(
     cornerRadius: Dp = 16.dp,
     modifier: Modifier = Modifier,
     companionFallback: Boolean = false,
-    companionInteractive: Boolean = false
+    companionInteractive: Boolean = false,
+    /** Only Now Playing follows the thumbnail mode; lists show real art. */
+    useArtMode: Boolean = false
 ) {
     val context = LocalContext.current
     // The art mode is one shared setting (see ThumbnailMode.kt):
@@ -131,7 +133,8 @@ fun AlbumArt(
     // is what makes the mode apply in the mini-player too: any
     // write in the Now Playing menu re-emits the flow and every
     // AlbumArt recomposes with the new mode.
-    val artMode = rememberThumbnailMode()
+    val chosenMode = rememberThumbnailMode()
+    val artMode = if (useArtMode) chosenMode else ThumbnailMode.SHOW_THUMBNAIL
     val artKey = song?.let { "${it.id}|${it.uri}|${it.albumId}|${it.thumbnailUrl}" }
     var bitmap by remember(artKey) { mutableStateOf<Bitmap?>(null) }
     // Distinguishes "still loading" from "song truly has no art", so

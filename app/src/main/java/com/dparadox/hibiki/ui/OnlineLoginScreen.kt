@@ -259,6 +259,13 @@ fun OnlineLoginScreen(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    // Welcome page first; the sign-in page below is unchanged.
+    var showIntro by remember { mutableStateOf(true) }
+    if (showIntro) {
+        androidx.activity.compose.BackHandler(onBack = onDismiss)
+        SignInIntro(onSignIn = { showIntro = false }, onDismiss = onDismiss)
+        return
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var webViewRef by remember { mutableStateOf<WebView?>(null) }

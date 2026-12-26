@@ -1,0 +1,1 @@
+Fixed video dropping back to audio after loading.

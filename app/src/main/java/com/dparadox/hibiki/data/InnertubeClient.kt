@@ -108,7 +108,11 @@ data class OnlineTrack(
     /** Artist channel id (browseId), when the row carried one. */
     val channelId: String? = null,
     /** Playlist-item id, only for rows inside a playlist. */
-    val setVideoId: String? = null
+    val setVideoId: String? = null,
+    /** YouTube's kind of row ("MUSIC_VIDEO_TYPE_ATV" = a song), "" if unsaid. */
+    val videoType: String = "",
+    /** Still in the playlist but no longer playable on YouTube. */
+    val unavailable: Boolean = false
 ) {
     /** A local Song that ExoPlayer can play from a resolved stream URL. */
     fun toSong(streamUrl: String): Song {
@@ -134,6 +138,12 @@ data class OnlineTrack(
         )
     }
 }
+
+/** One selectable picture quality; [url] already carries the sound. */
+data class VideoQuality(val height: Int, val label: String, val url: String)
+
+/** Video qualities for a song, or none and the [reason]. */
+data class VideoResult(val qualities: List<VideoQuality>, val reason: String)
 
 /** One subscribed artist in the signed-in user's library. */
 data class OnlineArtist(
@@ -878,6 +888,46 @@ object InnertubeClient {
         return watchId(playButton, "playNavigationEndpoint")
     }
 
+    /** First non-blank string stored under [key] anywhere below [value]. */
+    private fun firstString(value: Any?, key: String): String? {
+        if (value is JSONObject) {
+            value.optString(key, "").takeIf { it.isNotBlank() }?.let { return it }
+            val keys = value.keys()
+            while (keys.hasNext()) firstString(value.opt(keys.next()), key)?.let { return it }
+        } else if (value is JSONArray) {
+            for (i in 0 until value.length()) firstString(value.opt(i), key)?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Songs only: music videos, user uploads, podcast episodes and
+     * Shorts carry another type. A row with no type is kept.
+     */
+    /** The big "top result" card, when it is something playable. */
+    private fun topResult(card: JSONObject): OnlineTrack? {
+        val run = card.optJSONObject("title")?.optJSONArray("runs")?.optJSONObject(0)
+            ?: return null
+        val watch = run.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("watchEndpoint") ?: return null
+        val videoId = watch.optString("videoId").ifBlank { return null }
+        if (watch.toString().contains("PODCAST")) return null
+        // Subtitle reads "Video • Channel • 1:31".
+        val parts = runsText(card.optJSONObject("subtitle")).split(" • ")
+        val time = parts.lastOrNull().orEmpty().split(":").mapNotNull { it.toLongOrNull() }
+        return OnlineTrack(
+            videoId = videoId,
+            title = run.optString("text"),
+            artist = parts.getOrNull(1).orEmpty(),
+            album = "",
+            durationMs = if (time.size > 1) time.fold(0L) { a, b -> a * 60 + b } * 1000 else 0L,
+            thumbnailUrl = bestThumbnail(card)
+        )
+    }
+
+    private fun isSong(track: OnlineTrack): Boolean =
+        track.videoType.isBlank() || track.videoType == "MUSIC_VIDEO_TYPE_ATV"
+
     /** Parse one musicResponsiveListItemRenderer into an OnlineTrack. */
     fun parseTrack(item: JSONObject): OnlineTrack? {
         val videoId = rowVideoId(item) ?: return null
@@ -897,7 +947,11 @@ object InnertubeClient {
             durationMs = parseDurationMs(second),
             thumbnailUrl = bestThumbnail(item),
             channelId = flexChannelId(item),
-            setVideoId = setVideoId
+            setVideoId = setVideoId,
+            unavailable = item.optString("musicItemRendererDisplayPolicy")
+                .contains("GREY_OUT"),
+            videoType = firstString(item.opt("overlay"), "musicVideoType")
+                ?: firstString(item.opt("flexColumns"), "musicVideoType") ?: ""
         )
     }
 
@@ -934,7 +988,8 @@ object InnertubeClient {
             album = album,
             durationMs = parseDurationMs(subtitle),
             thumbnailUrl = bestThumbnail(item),
-            channelId = channelId
+            channelId = channelId,
+            videoType = firstString(item.opt("navigationEndpoint"), "musicVideoType") ?: ""
         )
     }
 
@@ -1462,7 +1517,10 @@ object InnertubeClient {
         query: String,
         auth: OnlineAuthState
     ): SearchLoadResult = withContext(Dispatchers.IO) {
+        // "Songs" filter (value as in Metrolist): no videos,
+        // episodes or Shorts.
         val body = contextJson(auth).put("query", query)
+            .put("params", "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D")
         val outcome = postDetailed("search", body, auth)
         if (outcome.transportError != null) {
             return@withContext SearchLoadResult(
@@ -1480,16 +1538,36 @@ object InnertubeClient {
         }
         val response = outcome.json
         val tracks = ArrayList<OnlineTrack>()
-        for (contents in sectionListContentsAll(response)) {
-            for (shelf in parseShelves(contents)) tracks.addAll(shelf.tracks)
+        // The Songs filter alone can miss the wanted song (it is often
+        // listed as a video), so the unfiltered ranking comes first.
+        val mixed = postDetailed(
+            "search", contextJson(auth).put("query", query), auth
+        ).json
+        if (mixed != null) {
+            val cards = ArrayList<JSONObject>()
+            findObjects(mixed, "musicCardShelfRenderer", cards)
+            cards.firstOrNull()?.let { topResult(it) }?.let { tracks.add(it) }
+            for (contents in sectionListContentsAll(mixed)) {
+                for (shelf in parseShelves(contents)) {
+                    tracks.addAll(shelf.tracks.filter {
+                        isSong(it) || it.videoType == "MUSIC_VIDEO_TYPE_OMV"
+                    })
+                }
+            }
         }
+        for (contents in sectionListContentsAll(response)) {
+            for (shelf in parseShelves(contents)) tracks.addAll(shelf.tracks.filter(::isSong))
+        }
+        val unique = tracks.distinctBy { it.videoId }
+        tracks.clear()
+        tracks.addAll(unique)
         if (tracks.isNotEmpty()) {
             return@withContext SearchLoadResult(
                 tracks, HomeProblem.NONE,
                 "${tracks.size} results.", responseVisitorData(response), outcome.status
             )
         }
-        val walked = collectTracksAnywhere(response)
+        val walked = collectTracksAnywhere(response).filter(::isSong)
         SearchLoadResult(
             walked, HomeProblem.NONE,
             if (walked.isEmpty()) "No results for \"$query\"."
@@ -1523,7 +1601,27 @@ object InnertubeClient {
                 for (j in 0 until items.length()) {
                     val item = items.optJSONObject(j)
                         ?.optJSONObject("musicResponsiveListItemRenderer") ?: continue
-                    parseTrack(item)?.let { tracks.add(it) }
+                    val parsed = parseTrack(item)
+                    if (parsed != null) {
+                        tracks.add(parsed)
+                    } else {
+                        // A removed song has no video id but still
+                        // counts as a playlist entry.
+                        val title = flexText(item, 0)
+                        if (title.isNotBlank()) {
+                            tracks.add(
+                                OnlineTrack(
+                                    videoId = "gone-${tracks.size}",
+                                    title = title,
+                                    artist = flexText(item, 1),
+                                    album = "",
+                                    durationMs = 0L,
+                                    thumbnailUrl = bestThumbnail(item),
+                                    unavailable = true
+                                )
+                            )
+                        }
+                    }
                 }
             }
             return token
@@ -1617,6 +1715,171 @@ object InnertubeClient {
             }
             walk(response)
             albums.values.toList()
+        }
+
+    private fun findObjects(value: Any?, key: String, out: MutableList<JSONObject>) {
+        if (value is JSONArray) {
+            for (i in 0 until value.length()) findObjects(value.opt(i), key, out)
+        } else if (value is JSONObject) {
+            value.optJSONObject(key)?.let { out.add(it) }
+            val keys = value.keys()
+            while (keys.hasNext()) findObjects(value.opt(keys.next()), key, out)
+        }
+    }
+
+    private suspend fun nextRows(videoId: String, auth: OnlineAuthState): JSONObject? =
+        withContext(Dispatchers.IO) {
+            post(
+                "next",
+                contextJson(auth).put("videoId", videoId)
+                    .put("playlistId", "RDAMVM$videoId"),
+                auth
+            )
+        }
+
+    /** Title / artist / art of one video, for opened links. */
+    suspend fun trackInfo(videoId: String, auth: OnlineAuthState): OnlineTrack? {
+        val rows = ArrayList<JSONObject>()
+        findObjects(nextRows(videoId, auth), "playlistPanelVideoRenderer", rows)
+        val row = rows.firstOrNull { it.optString("videoId") == videoId } ?: return null
+        return OnlineTrack(
+            videoId = videoId,
+            title = runsText(row.optJSONObject("title")),
+            artist = runsText(row.optJSONObject("shortBylineText")),
+            album = "",
+            durationMs = 0L,
+            thumbnailUrl = bestThumbnail(row)
+        )
+    }
+
+    /** videoId -> id of its music video, "" when it has none. */
+    private val videoTargets = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * The id to play as video for this song: itself, its music-video
+     * counterpart, "" for none, or null when YouTube did not answer.
+     */
+    private suspend fun videoTarget(videoId: String, auth: OnlineAuthState): String? {
+        videoTargets[videoId]?.let { return it }
+        // The automix playlist makes YouTube include the song's
+        // music-video counterpart.
+        val response = nextRows(videoId, auth) ?: return null
+        val wrappers = ArrayList<JSONObject>()
+        findObjects(response, "playlistPanelVideoWrapperRenderer", wrappers)
+        val counterpart = wrappers.firstOrNull {
+            it.optJSONObject("primaryRenderer")
+                ?.optJSONObject("playlistPanelVideoRenderer")
+                ?.optString("videoId") == videoId
+        }?.optJSONArray("counterpart")?.optJSONObject(0)
+            ?.optJSONObject("counterpartRenderer")
+            ?.optJSONObject("playlistPanelVideoRenderer")
+            ?.optString("videoId")
+        val rows = ArrayList<JSONObject>()
+        findObjects(response, "playlistPanelVideoRenderer", rows)
+        val own = rows.firstOrNull { it.optString("videoId") == videoId }
+            ?.toString() ?: return null
+        val target = when {
+            !own.contains("MUSIC_VIDEO_TYPE_ATV") -> videoId
+            !counterpart.isNullOrBlank() -> counterpart
+            else -> ""
+        }
+        videoTargets[videoId] = target
+        return target
+    }
+
+    /** False only when YouTube clearly says this song has no video. */
+    suspend fun hasVideo(videoId: String, auth: OnlineAuthState): Boolean =
+        withContext(Dispatchers.IO) { videoTarget(videoId, auth) != "" }
+
+    /**
+     * Video qualities (with sound) for this song, highest first, or
+     * an empty list and the reason, which the player shows.
+     */
+    suspend fun videoStreams(videoId: String, auth: OnlineAuthState): VideoResult =
+        withContext(Dispatchers.IO) {
+            val target = videoTarget(videoId, auth) ?: videoId
+            if (target.isEmpty()) {
+                return@withContext VideoResult(emptyList(), "This song has no music video")
+            }
+
+            // Stream requests go out signed-out, exactly like the
+            // audio chain: these clients reject a signed-in cookie.
+            var guest = guestAuth(auth)
+            if (guest.visitorData.isBlank()) {
+                guest = guest.copy(visitorData = refreshVisitorData())
+            }
+            val attempts = listOf(
+                Triple(
+                    "VISIONOS",
+                    visionosContextJson(guest, "1.02", "2.3.21O5565d"),
+                    VISIONOS_USER_AGENT
+                ),
+                Triple("ANDROID", androidContextJson(guest), ANDROID_USER_AGENT),
+                Triple(
+                    "VISIONOS2",
+                    visionosContextJson(guest, "1.04", "26.6.0.23O770"),
+                    VISIONOS_1_04_USER_AGENT
+                )
+            )
+            val reasons = ArrayList<String>()
+            for ((name, context, agent) in attempts) {
+                val outcome = postDetailed(
+                    "player", context.put("videoId", target), guest, agent
+                )
+                val json = outcome.json
+                if (json == null) {
+                    reasons.add("$name: HTTP ${outcome.status}")
+                    continue
+                }
+                val status = json.optJSONObject("playabilityStatus")
+                    ?.optString("status").orEmpty()
+                val data = json.optJSONObject("streamingData")
+                fun list(key: String): List<JSONObject> {
+                    val array = data?.optJSONArray(key) ?: return emptyList()
+                    return (0 until array.length())
+                        .mapNotNull { array.optJSONObject(it) }
+                        .filter { it.optString("url").isNotBlank() }
+                }
+                val adaptive = list("adaptiveFormats")
+                val audio = adaptive
+                    .filter { it.optString("mimeType").startsWith("audio/") }
+                    .maxByOrNull { it.optLong("bitrate") }
+                if (audio != null) {
+                    val sound = "#hibikiaudio=" + android.net.Uri.encode(audio.optString("url"))
+                    // One entry per height; H.264 first: every phone decodes it.
+                    val qualities = adaptive
+                        .filter {
+                            it.optString("mimeType").startsWith("video/") &&
+                                it.optInt("height") in 1..1080
+                        }
+                        .groupBy { it.optInt("height") }
+                        .map { (height, same) ->
+                            val best = same.maxByOrNull {
+                                it.optLong("bitrate") +
+                                    if (it.optString("mimeType").contains("avc1"))
+                                        1_000_000_000L else 0L
+                            }!!
+                            VideoQuality(
+                                height,
+                                best.optString("qualityLabel").ifBlank { "${height}p" },
+                                best.optString("url") + sound
+                            )
+                        }
+                        .sortedByDescending { it.height }
+                    if (qualities.isNotEmpty()) {
+                        return@withContext VideoResult(qualities, "")
+                    }
+                }
+                // One file with picture and sound.
+                list("formats").firstOrNull()?.let {
+                    val height = it.optInt("height", 360)
+                    return@withContext VideoResult(
+                        listOf(VideoQuality(height, "${height}p", it.optString("url"))), ""
+                    )
+                }
+                reasons.add("$name: ${status.ifBlank { "no video link" }}")
+            }
+            VideoResult(emptyList(), reasons.joinToString())
         }
 
     // ---- Signed-in library (0.5.33) ----

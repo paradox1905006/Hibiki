@@ -7,7 +7,7 @@ bottom-wave visualizer, your offline device library — and an
 optional Online (YouTube Music) section. Hibiki means
 "resonance" — let it resonate.
 
-**Version 0.5.41** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
+**Version 0.5.58** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
 
 ## Screenshots
 
