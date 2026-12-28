@@ -87,6 +87,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -598,7 +600,21 @@ fun OnlineScreen(
     var searching by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf<String?>(null) }
     var searchNow by remember { mutableStateOf(0) }
+    // Search tabs (0.5.62, §41): Songs / Albums / Artists, like
+    // YouTube Music. Songs keeps the existing search flow;
+    // Albums/Artists load tiles on first open per query.
+    var searchTab by remember { mutableStateOf(0) }
+    var albumResults by remember { mutableStateOf<List<OnlineBrowseTile>>(emptyList()) }
+    var artistResults by remember { mutableStateOf<List<OnlineBrowseTile>>(emptyList()) }
+    var tileSearching by remember { mutableStateOf(false) }
+    var tileError by remember { mutableStateOf<String?>(null) }
+    // Loaded key per tab, so switching back does not reload.
+    var albumLoadedQuery by remember { mutableStateOf("") }
+    var artistLoadedQuery by remember { mutableStateOf("") }
     var lastSubmittedQuery by remember { mutableStateOf("") }
+    // Search suggestions while typing (0.5.74).
+    var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
+    var suggestionsVisible by remember { mutableStateOf(false) }
     var signInDismissed by remember { mutableStateOf(false) }
     // Profile (account) menu opened from the hero face — the
     // top-corner profile picture is the sign-in control (0.5.31).
@@ -1007,6 +1023,28 @@ fun OnlineScreen(
         }
     }
 
+    // Suggestions while typing (0.5.74): 250 ms debounce,
+    // cancelled by the next keystroke, never shown offline
+    // or after a submit/tap.
+    LaunchedEffect(query, suggestionsVisible) {
+        if (!suggestionsVisible || query.isBlank() || !isOnline) {
+            suggestions = emptyList()
+            return@LaunchedEffect
+        }
+        delay(250)
+        val found = try {
+            InnertubeClient.searchSuggestions(query.trim(), auth)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            emptyList()
+        }
+        // Drop the exact typed text; it adds nothing.
+        suggestions = found.filter {
+            !it.equals(query.trim(), ignoreCase = true)
+        }
+    }
+
     // Search with a 300 ms typing debounce (same as Metrolist).
     // Submitting from the keyboard runs it immediately. Search
     // never runs offline (the old code did, then showed "No
@@ -1045,6 +1083,46 @@ fun OnlineScreen(
         OnlineHomeCache.storeSearch(query.trim(), result.tracks)
         if (result.problem != HomeProblem.NONE) searchError = result.detail
         searching = false
+    }
+
+    // Albums / Artists tab loads (0.5.62, §41): only when that
+    // tab is open, once per query per tab.
+    LaunchedEffect(searchTab, query, searchNow) {
+        if (searchTab == 0 || query.isBlank()) return@LaunchedEffect
+        val q = query.trim()
+        val loaded = if (searchTab == 1) albumLoadedQuery else artistLoadedQuery
+        if (q == loaded) return@LaunchedEffect
+        // Never show the previous query's tiles under a new query.
+        if (searchTab == 1) albumResults = emptyList() else artistResults = emptyList()
+        tileError = null
+        if (!isOnline) {
+            tileError = "You're offline \u2014 search needs internet."
+            tileSearching = false
+            return@LaunchedEffect
+        }
+        tileSearching = true
+        if (q != lastSubmittedQuery) delay(300)
+        val filter = if (searchTab == 1) {
+            InnertubeClient.SearchFilter.ALBUMS
+        } else {
+            InnertubeClient.SearchFilter.ARTISTS
+        }
+        try {
+            val tiles = InnertubeClient.searchTiles(q, filter, auth)
+            if (searchTab == 1) {
+                albumResults = tiles
+                albumLoadedQuery = q
+            } else {
+                artistResults = tiles
+                artistLoadedQuery = q
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            tileError = "Search failed. Check your connection and try again."
+        } finally {
+            tileSearching = false
+        }
     }
 
     fun onLike(track: OnlineTrack) {
@@ -1751,14 +1829,28 @@ fun OnlineScreen(
         item(key = "search") {
             OutlinedTextField(
                 value = query,
-                onValueChange = { query = it },
+                onValueChange = {
+                    query = it
+                    suggestionsVisible = true
+                },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search") },
                 placeholder = { Text("Search YouTube Music") },
                 singleLine = true,
                 shape = RoundedCornerShape(28.dp),
+                // Lighter see-through container (0.5.62): the
+                // default opaque field hid the waifu background.
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = glassCardColor(
+                        MaterialTheme.colorScheme.surface
+                    ),
+                    unfocusedContainerColor = glassCardColor(
+                        MaterialTheme.colorScheme.surface
+                    )
+                ),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = {
                     hideKeyboard()
+                    suggestionsVisible = false
                     lastSubmittedQuery = query.trim()
                     searchNow++
                 }),
@@ -1766,6 +1858,50 @@ fun OnlineScreen(
                     .fillMaxWidth()
                     .padding(vertical = 6.dp)
             )
+        }
+        if (suggestionsVisible && query.isNotBlank() &&
+            suggestions.isNotEmpty() && openBrowseTile == null &&
+            openYtPlaylist == null
+        ) {
+            item(key = "suggestions") {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    for (suggestion in suggestions) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    query = suggestion
+                                    lastSubmittedQuery = suggestion
+                                    suggestionsVisible = false
+                                    searchTab = 0
+                                    hideKeyboard()
+                                    searchNow++
+                                }
+                                .padding(
+                                    horizontal = 8.dp,
+                                    vertical = 10.dp
+                                )
+                        ) {
+                            Icon(
+                                Icons.Filled.Search,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                text = suggestion,
+                                style = MaterialTheme.typography
+                                    .bodyLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
         }
         if (openBrowseTile != null) {
             val tile = openBrowseTile!!
@@ -2032,7 +2168,81 @@ fun OnlineScreen(
             }
         }
         if (openBrowseTile == null && openYtPlaylist == null && query.isNotBlank()) {
-            if (searching) {
+            item(key = "searchTabs") {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(vertical = 6.dp)
+                ) {
+                    listOf("Songs", "Albums", "Artists").forEachIndexed { index, label ->
+                        FilterChip(
+                            selected = searchTab == index,
+                            onClick = { searchTab = index },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+            }
+            if (searchTab != 0) {
+                val tiles = if (searchTab == 1) albumResults else artistResults
+                if (tileSearching) {
+                    item(key = "tileSearching") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 16.dp),
+                            horizontalArrangement = Arrangement.Center
+                        ) { CircularProgressIndicator() }
+                    }
+                } else if (tiles.isEmpty()) {
+                    item(key = "noTiles") {
+                        Text(
+                            text = tileError ?: if (searchTab == 1) {
+                                "No albums for \"$query\""
+                            } else {
+                                "No artists for \"$query\""
+                            },
+                            modifier = Modifier.padding(vertical = 16.dp)
+                        )
+                    }
+                } else {
+                    for (tile in tiles) {
+                        item(key = "searchTile-${tile.browseId}") {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { openBrowseTile = tile }
+                                    .padding(vertical = 8.dp)
+                            ) {
+                                OnlineThumbnail(tile.thumbnailUrl, Modifier.size(52.dp))
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = tile.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = tile.subtitle.ifBlank {
+                                            if (tile.kind == BrowseTileKind.ALBUM) {
+                                                "Album"
+                                            } else {
+                                                "Artist"
+                                            }
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (searching) {
                 item(key = "searching") {
                     Row(
                         modifier = Modifier

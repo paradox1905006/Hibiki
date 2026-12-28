@@ -127,8 +127,11 @@ object VideoSwitch {
         // The saved queue keeps the audio address, not the video one.
         val extras = Bundle(base.mediaMetadata.extras ?: Bundle.EMPTY)
         extras.putString("hibiki_original_uri", base.localConfiguration?.uri?.toString())
+        val key = "video:${base.mediaId}:${url.hashCode()}"
+        StreamCache.registerVideoKey(base.mediaId, key)
         return base.buildUpon()
             .setUri(Uri.parse(url))
+            .setCustomCacheKey(key)
             .setMediaMetadata(base.mediaMetadata.buildUpon().setExtras(extras).build())
             .build()
     }

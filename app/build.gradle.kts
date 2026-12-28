@@ -37,11 +37,13 @@ android {
         applicationId = "com.dparadox.hibiki"
         minSdk = 26
         targetSdk = 35
-        versionCode = 82
-        versionName = "0.5.59"
+        versionCode = 97
+        versionName = "0.5.74"
     }
 
     signingConfigs {
+        // MANDATORY (see AGENTS.md): V1 + V2 + V3 signing, all three,
+        // always enabled in every config. Never remove or disable.
         // Debug builds also sign V1 + V2 + V3 for strict installers.
         getByName("debug") {
             enableV1Signing = true
@@ -113,6 +115,8 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.4.1")
     implementation("androidx.media3:media3-session:1.4.1")
     implementation("androidx.media3:media3-common:1.4.1")
+    implementation("androidx.media3:media3-datasource:1.4.1")
+    implementation("androidx.media3:media3-database:1.4.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.google.guava:guava:32.1.2-android")
     debugImplementation("androidx.compose.ui:ui-tooling")

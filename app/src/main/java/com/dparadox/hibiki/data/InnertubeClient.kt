@@ -294,6 +294,12 @@ object InnertubeClient {
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
+    /** Leading subtitle words that name the row kind, not the artist. */
+    private val SEARCH_KIND_WORDS = setOf(
+        "Song", "Video", "Album", "Artist", "Playlist",
+        "Episode", "Podcast", "Single", "EP"
+    )
+
     private fun contextJson(auth: OnlineAuthState): JSONObject {
         val client = JSONObject()
             .put("clientName", "WEB_REMIX")
@@ -416,6 +422,193 @@ object InnertubeClient {
     }
 
     /**
+     * ANDROID_VR (Oculus) player client (0.5.65): another
+     * tokenless client that returns direct URLs, added after
+     * many songs suddenly stuck loading — if YouTube starts
+     * refusing the VISIONOS/ANDROID media URLs, this gives
+     * the race one more independent client to win with.
+     */
+    private const val ANDROID_VR_USER_AGENT =
+        "com.google.android.apps.youtube.vr.oculus/1.56.21 " +
+            "(Linux; U; Android 12L; Quest 3 Build/SQ3A.220605.009.A1) gzip"
+
+    private fun androidVrContextJson(auth: OnlineAuthState): JSONObject {
+        val client = JSONObject()
+            .put("clientName", "ANDROID_VR")
+            .put("clientVersion", "1.56.21")
+            .put("androidSdkVersion", 32)
+            .put("deviceMake", "Oculus")
+            .put("deviceModel", "Quest 3")
+            .put("osName", "Android")
+            .put("osVersion", "12L")
+            .put("hl", "en")
+            .put("gl", "US")
+        if (auth.visitorData.isNotBlank()) {
+            client.put("visitorData", auth.visitorData)
+        }
+        return JSONObject().put("context", JSONObject().put("client", client))
+    }
+
+    /**
+     * 0.5.69 extra fallback client profiles. A user agent alone
+     * does nothing: googlevideo binds a signed URL to the
+     * InnerTube client that resolved it (the c= parameter), so
+     * each profile is a coherent identity — clientName,
+     * clientVersion, device/OS fields and matching UA together
+     * (versions from Metrolist's YouTubeClient / yt-dlp's client
+     * table, read 2026-12-28). They run only after the main
+     * race fails, one at a time with pacing, so they add no
+     * burst while v102/android are healthy. A profile whose
+     * media fetch 403s or that answers a bot check is
+     * blacklisted for the session like vr/android.
+     */
+    private fun profileContextJson(
+        auth: OnlineAuthState,
+        clientName: String,
+        clientVersion: String,
+        osName: String? = null,
+        osVersion: String? = null,
+        deviceMake: String? = null,
+        deviceModel: String? = null,
+        androidSdkVersion: Int? = null,
+        embedded: Boolean = false
+    ): JSONObject {
+        val client = JSONObject()
+            .put("clientName", clientName)
+            .put("clientVersion", clientVersion)
+            .put("hl", "en")
+            .put("gl", "US")
+        if (osName != null) client.put("osName", osName)
+        if (osVersion != null) client.put("osVersion", osVersion)
+        if (deviceMake != null) client.put("deviceMake", deviceMake)
+        if (deviceModel != null) client.put("deviceModel", deviceModel)
+        if (androidSdkVersion != null) {
+            client.put("androidSdkVersion", androidSdkVersion)
+        }
+        if (auth.visitorData.isNotBlank()) {
+            client.put("visitorData", auth.visitorData)
+        }
+        val context = JSONObject().put("client", client)
+        if (embedded) {
+            context.put(
+                "thirdParty",
+                JSONObject().put("embedUrl", "https://www.youtube.com/")
+            )
+        }
+        return JSONObject().put("context", context)
+    }
+
+    private data class ClientProfile(
+        val tag: String,
+        val context: JSONObject,
+        val userAgent: String,
+        val includeSts: Boolean
+    )
+
+    private fun extraClientProfiles(guest: OnlineAuthState): List<ClientProfile> =
+        listOf(
+            ClientProfile(
+                "ios",
+                profileContextJson(
+                    guest, "IOS", "20.10.4",
+                    osName = "iPhone", osVersion = "18.3.2.22D82",
+                    deviceMake = "Apple", deviceModel = "iPhone16,2"
+                ),
+                "com.google.ios.youtube/20.10.4 " +
+                    "(iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                includeSts = false
+            ),
+            ClientProfile(
+                "android_music",
+                profileContextJson(
+                    guest, "ANDROID_MUSIC", "8.25.52",
+                    osName = "Android", osVersion = "14",
+                    androidSdkVersion = 34
+                ),
+                "com.google.android.apps.youtube.music/8.25.52 " +
+                    "(Linux; U; Android 14) gzip",
+                includeSts = false
+            ),
+            ClientProfile(
+                "tv_embed",
+                profileContextJson(
+                    guest, "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0",
+                    embedded = true
+                ),
+                "Mozilla/5.0 (PlayStation; PlayStation 4/12.02) " +
+                    "AppleWebKit/605.1.15 (KHTML, like Gecko) " +
+                    "Version/15.4 Safari/605.1.15",
+                includeSts = true
+            ),
+            ClientProfile(
+                "tv",
+                profileContextJson(guest, "TVHTML5", "7.20250219.14.00"),
+                "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+                includeSts = true
+            ),
+            ClientProfile(
+                "web_creator",
+                profileContextJson(guest, "WEB_CREATOR", "1.20250312.03.01"),
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) " +
+                    "Gecko/20100101 Firefox/128.0",
+                includeSts = true
+            ),
+            // 0.5.73 Shirabe-fork profiles: iOS Producer
+            // (two device variants), Samsung TV and Web
+            // Safari. Same paced fallback + session
+            // blacklist rules as the profiles above; a
+            // profile YouTube refuses simply falls through.
+            ClientProfile(
+                "ios_producer",
+                profileContextJson(
+                    guest, "IOS_PRODUCER", "20.10.4",
+                    osName = "iPhone", osVersion = "18.3.2.22D82",
+                    deviceMake = "Apple", deviceModel = "iPhone16,2"
+                ),
+                "com.google.ios.ytproducer/20.10.4 " +
+                    "(iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                includeSts = false
+            ),
+            ClientProfile(
+                "ios_producer_ipad",
+                profileContextJson(
+                    guest, "IOS_PRODUCER", "20.10.4",
+                    osName = "iPad", osVersion = "18.3.2.22D82",
+                    deviceMake = "Apple", deviceModel = "iPad16,3"
+                ),
+                "com.google.ios.ytproducer/20.10.4 " +
+                    "(iPad16,3; U; CPU OS 18_3_2 like Mac OS X;)",
+                includeSts = false
+            ),
+            ClientProfile(
+                "tv_samsung",
+                profileContextJson(
+                    guest, "TVHTML5", "7.20250219.14.00",
+                    deviceMake = "Samsung", deviceModel = "QN65Q80C"
+                ),
+                "Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0) " +
+                    "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                    "SamsungBrowser/6.0 Chrome/108.0.5359.1 TV Safari/537.36",
+                includeSts = true
+            ),
+            ClientProfile(
+                "web_safari",
+                profileContextJson(guest, "WEB", "2.20250312.04.00"),
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) " +
+                    "AppleWebKit/605.1.15 (KHTML, like Gecko) " +
+                    "Version/26.0 Safari/605.1.15",
+                includeSts = true
+            ),
+            ClientProfile(
+                "web_plain",
+                profileContextJson(guest, "WEB", "2.20250312.04.00"),
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) " +
+                    "Gecko/20100101 Firefox/128.0",
+                includeSts = true
+            )
+        )
+
+    /**
      * A signed-out copy of a session: cookies and verification
      * flags stripped, visitorData kept. VISIONOS (and the
      * InterTune playback rule) asks for audio anonymously
@@ -451,6 +644,42 @@ object InnertubeClient {
     @Volatile
     private var cachedVisitorData: String = ""
 
+    /**
+     * 0.5.73: persist a refreshed visitorData (Shirabe lesson:
+     * visitorData is kept and reused across restarts, not
+     * re-fetched per session). MainActivity registers the
+     * OnlineAuthStore writer at startup; refreshVisitorData
+     * already kept the value in memory only, so a process
+     * restart paid a homepage fetch again and could start
+     * with a stale stored value.
+     */
+    @Volatile
+    var onVisitorDataRefreshed: ((String) -> Unit)? = null
+
+    /**
+     * 0.5.73: exact resolving-client UA per stream URL. The
+     * c= parameter alone cannot tell VISIONOS 1.02 / 1.04 /
+     * Safari apart, so the media fetch used to wear the 1.02
+     * UA for all three — a client/UA mismatch googlevideo
+     * can 403. Every resolve registers its URLs here; the
+     * datasource asks here first and only falls back to the
+     * c= mapping for URLs it has never seen (e.g. restored
+     * queue after process death).
+     */
+    private val streamUserAgents = LinkedHashMap<String, String>()
+
+    @Synchronized
+    fun registerStreamUserAgent(url: String, userAgent: String) {
+        if (url.isBlank() || userAgent.isBlank()) return
+        streamUserAgents[url] = userAgent
+        while (streamUserAgents.size > 128) {
+            streamUserAgents.remove(streamUserAgents.keys.first())
+        }
+    }
+
+    @Synchronized
+    fun userAgentForStreamUrl(url: String): String? = streamUserAgents[url]
+
     private suspend fun refreshVisitorData(): String = withContext(Dispatchers.IO) {
         var connection: HttpURLConnection? = null
         try {
@@ -473,13 +702,20 @@ object InnertubeClient {
             val end = html.indexOf('"', valueStart)
             if (end < 0) return@withContext ""
             val fresh = html.substring(valueStart, end).takeIf { it.isNotBlank() } ?: ""
-            if (fresh.isNotBlank()) cachedVisitorData = fresh
+            if (fresh.isNotBlank()) {
+                cachedVisitorData = fresh
+                onVisitorDataRefreshed?.invoke(fresh)
+            }
             fresh
         } catch (e: Exception) {
             ""
-        } finally {
-            connection?.disconnect()
         }
+        // 0.5.69: no disconnect() — with streams closed above,
+        // HttpURLConnection returns the socket to its keep-alive
+        // pool, so the next resolve reuses the connection (the
+        // main practical gain OkHttp would have brought, without
+        // a new dependency; HTTP 403 is YouTube judging the
+        // client/IP, not the HTTP library).
     }
 
     /** Raw POST result: HTTP status plus the parsed body (null on failure). */
@@ -573,10 +809,13 @@ object InnertubeClient {
                 // Drain the error body so the connection can close
                 // cleanly; its text is NOT kept (it can echo the
                 // request) — only the status is reported.
-                runCatching { connection.errorStream?.bufferedReader()?.readText() }
+                runCatching {
+                    connection.errorStream?.bufferedReader()?.use { it.readText() }
+                }
                 return PostOutcome(status, null, null)
             }
-            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            val text = connection.inputStream.bufferedReader(Charsets.UTF_8)
+                .use { it.readText() }
             val json = try {
                 JSONObject(text)
             } catch (e: Exception) {
@@ -824,10 +1063,16 @@ object InnertubeClient {
         val renderer = column.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
             ?: return null
         val runs = renderer.optJSONObject("text")?.optJSONArray("runs") ?: return null
-        val first = runs.optJSONObject(0) ?: return null
-        return first.optJSONObject("navigationEndpoint")
-            ?.optJSONObject("browseEndpoint")?.optString("browseId")
-            ?.takeIf { it.isNotBlank() }
+        // 0.5.74: the first run is often the kind word
+        // ("Song"/"Video") with no endpoint; scan them all.
+        for (i in 0 until runs.length()) {
+            val id = runs.optJSONObject(i)
+                ?.optJSONObject("navigationEndpoint")
+                ?.optJSONObject("browseEndpoint")?.optString("browseId")
+                ?.takeIf { it.isNotBlank() }
+            if (id != null) return id
+        }
+        return null
     }
 
     private fun parseDurationMs(text: String): Long {
@@ -928,12 +1173,33 @@ object InnertubeClient {
     private fun isSong(track: OnlineTrack): Boolean =
         track.videoType.isBlank() || track.videoType == "MUSIC_VIDEO_TYPE_ATV"
 
+    /**
+     * Playable in search results (0.5.74): official songs,
+     * official music videos and user uploads. The exact
+     * searched song is very often an upload (UGC); dropping
+     * it made the searched item "not found" while YouTube
+     * Music showed it first. Podcast episodes and Shorts
+     * stay out.
+     */
+    private fun isPlayableSearchTrack(track: OnlineTrack): Boolean =
+        track.videoType.isBlank() ||
+            track.videoType == "MUSIC_VIDEO_TYPE_ATV" ||
+            track.videoType == "MUSIC_VIDEO_TYPE_OMV" ||
+            track.videoType == "MUSIC_VIDEO_TYPE_UGC"
+
     /** Parse one musicResponsiveListItemRenderer into an OnlineTrack. */
     fun parseTrack(item: JSONObject): OnlineTrack? {
         val videoId = rowVideoId(item) ?: return null
         val title = flexText(item, 0).ifBlank { return null }
         val second = flexText(item, 1)
-        val secondParts = second.split(" • ")
+        // 0.5.74: unfiltered search rows read
+        // "Song • Artist • Album • 3:45" / "Video • Channel
+        // • ...". The kind word is not the artist (it showed
+        // as artist "Song"); drop it before splitting.
+        val rawParts = second.split(" • ")
+        val secondParts = if (rawParts.firstOrNull()?.trim() in
+            SEARCH_KIND_WORDS
+        ) rawParts.drop(1) else rawParts
         val artist = secondParts.getOrNull(0) ?: ""
         val album = if (secondParts.size > 2) secondParts[1] else ""
         val setVideoId = item.optJSONObject("playlistItemData")
@@ -1011,7 +1277,8 @@ object InnertubeClient {
         val title = runsText(item.optJSONObject("title")).ifBlank { return null }
         val kind = when {
             browseId.startsWith("VLRD") || browseId.startsWith("RD") -> BrowseTileKind.MIX
-            browseId.startsWith("MPRE") -> BrowseTileKind.ALBUM
+            browseId.startsWith("MPRE") ||
+                browseId.startsWith("OLAK") -> BrowseTileKind.ALBUM
             browseId.startsWith("UC") -> BrowseTileKind.ARTIST
             browseId.startsWith("VL") || browseId.startsWith("PL") -> BrowseTileKind.PLAYLIST
             else -> BrowseTileKind.OTHER
@@ -1523,6 +1790,7 @@ object InnertubeClient {
             .put("params", "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D")
         val outcome = postDetailed("search", body, auth)
         if (outcome.transportError != null) {
+            AppLog.error("Search", "No connection (${outcome.transportError})")
             return@withContext SearchLoadResult(
                 emptyList(), HomeProblem.TRANSPORT,
                 "No connection (${outcome.transportError}).", "", outcome.status
@@ -1549,30 +1817,297 @@ object InnertubeClient {
             cards.firstOrNull()?.let { topResult(it) }?.let { tracks.add(it) }
             for (contents in sectionListContentsAll(mixed)) {
                 for (shelf in parseShelves(contents)) {
-                    tracks.addAll(shelf.tracks.filter {
-                        isSong(it) || it.videoType == "MUSIC_VIDEO_TYPE_OMV"
-                    })
+                    tracks.addAll(
+                        shelf.tracks.filter(::isPlayableSearchTrack)
+                    )
                 }
             }
+            // 0.5.74: also walk the whole tree so rows in
+            // shelf shapes parseShelves does not know are
+            // not silently dropped from results.
+            tracks.addAll(
+                collectTracksAnywhere(mixed)
+                    .filter(::isPlayableSearchTrack)
+            )
         }
         for (contents in sectionListContentsAll(response)) {
-            for (shelf in parseShelves(contents)) tracks.addAll(shelf.tracks.filter(::isSong))
+            for (shelf in parseShelves(contents)) {
+                tracks.addAll(
+                    shelf.tracks.filter(::isPlayableSearchTrack)
+                )
+            }
         }
+        tracks.addAll(
+            collectTracksAnywhere(response)
+                .filter(::isPlayableSearchTrack)
+        )
         val unique = tracks.distinctBy { it.videoId }
         tracks.clear()
-        tracks.addAll(unique)
+        // Exact searched song first, like YouTube Music:
+        // shelf order alone buried it under other shelves.
+        tracks.addAll(rankSearchTracks(query, unique))
         if (tracks.isNotEmpty()) {
+            AppLog.success("Search", "\"$query\" -> ${tracks.size} songs")
             return@withContext SearchLoadResult(
                 tracks, HomeProblem.NONE,
                 "${tracks.size} results.", responseVisitorData(response), outcome.status
             )
         }
-        val walked = collectTracksAnywhere(response).filter(::isSong)
+        val walked = rankSearchTracks(
+            query,
+            collectTracksAnywhere(response)
+                .filter(::isPlayableSearchTrack)
+        )
+        AppLog.info("Search", "\"$query\" -> ${walked.size} songs (fallback)")
         SearchLoadResult(
             walked, HomeProblem.NONE,
             if (walked.isEmpty()) "No results for \"$query\"."
             else "${walked.size} results.",
             responseVisitorData(response), outcome.status
+        )
+    }
+
+    /** Search filter tabs (0.5.62, §41): Albums / Artists. */
+    enum class SearchFilter(val params: String) {
+        ALBUMS("EgWKAQIYAWoKEAkQBRAKEAMQBA%3D%3D"),
+        ARTISTS("EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D")
+    }
+
+    /**
+     * Album / artist search results as browse tiles (0.5.62,
+     * §41). Uses YouTube Music's own search filter params, the
+     * same family as the Songs filter in searchDetailed. Rows
+     * arrive as responsive list items whose navigation endpoint
+     * is a browse endpoint (MPRE… album, UC… artist); two-row
+     * cards are collected too. Tapping a tile reuses the
+     * existing browseTracks navigation.
+     */
+    suspend fun searchTiles(
+        query: String,
+        filter: SearchFilter,
+        auth: OnlineAuthState
+    ): List<OnlineBrowseTile> = withContext(Dispatchers.IO) {
+        val body = contextJson(auth).put("query", query)
+            .put("params", filter.params)
+        val response = postDetailed("search", body, auth).json
+            ?: return@withContext emptyList()
+        val want = when (filter) {
+            SearchFilter.ALBUMS -> BrowseTileKind.ALBUM
+            SearchFilter.ARTISTS -> BrowseTileKind.ARTIST
+        }
+        var tiles = collectTilesAnywhere(response)
+            .filter { it.kind == want }
+        if (tiles.isEmpty()) {
+            // 0.5.74: the filter params are not live-verified;
+            // if they return nothing parseable, the unfiltered
+            // search still carries album/artist rows.
+            val mixed = postDetailed(
+                "search", contextJson(auth).put("query", query), auth
+            ).json
+            if (mixed != null) {
+                tiles = collectTilesAnywhere(mixed)
+                    .filter { it.kind == want }
+            }
+        }
+        rankSearchTiles(query, tiles).also {
+            AppLog.info("Search", "$filter \"$query\" -> ${it.size} results")
+        }
+    }
+
+    /** First browseEndpoint object anywhere below [value]. */
+    private fun findBrowseEndpoint(value: Any?): JSONObject? {
+        when (value) {
+            is JSONObject -> {
+                value.optJSONObject("browseEndpoint")?.let {
+                    if (it.optString("browseId").isNotBlank()) {
+                        return it
+                    }
+                }
+                val keys = value.keys()
+                while (keys.hasNext()) {
+                    findBrowseEndpoint(value.opt(keys.next()))
+                        ?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until value.length()) {
+                    findBrowseEndpoint(value.opt(i))?.let { return it }
+                }
+            }
+        }
+        return null
+    }
+
+    /** Lowercase punctuation-free form for relevance checks. */
+    private fun normalizeForSearch(raw: String): String =
+        raw.lowercase()
+            .replace(Regex("[^\\p{L}\\p{N} ]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    /**
+     * Relevance score of [title]/[artist] for [query]:
+     * exact title beats everything, then title prefix /
+     * containment, exact artist, and shared words. Used to
+     * put the exact searched item first (0.5.74) while
+     * keeping YouTube's own order inside equal scores.
+     */
+    private fun searchRelevance(
+        query: String,
+        title: String,
+        artist: String
+    ): Int {
+        val q = normalizeForSearch(query)
+        if (q.isBlank()) return 0
+        val t = normalizeForSearch(title)
+        val a = normalizeForSearch(artist)
+        var score = 0
+        when {
+            t == q -> score += 100
+            t.startsWith(q) -> score += 70
+            t.contains(q) -> score += 55
+        }
+        when {
+            a == q -> score += 45
+            a.startsWith(q) -> score += 30
+            a.contains(q) -> score += 20
+        }
+        val queryWords = q.split(" ").filter { it.length > 1 }
+        if (queryWords.isNotEmpty()) {
+            val titleWords = t.split(" ").toSet()
+            val artistWords = a.split(" ").toSet()
+            score += 8 * queryWords.count { it in titleWords }
+            score += 5 * queryWords.count { it in artistWords }
+            // Every query word in the title: near-exact.
+            if (queryWords.all { it in titleWords }) score += 25
+        }
+        return score
+    }
+
+    private fun rankSearchTracks(
+        query: String,
+        tracks: List<OnlineTrack>
+    ): List<OnlineTrack> =
+        tracks.withIndex()
+            .sortedWith(
+                compareByDescending<IndexedValue<OnlineTrack>> {
+                    searchRelevance(query, it.value.title, it.value.artist)
+                }.thenBy { it.index }
+            )
+            .map { it.value }
+
+    private fun rankSearchTiles(
+        query: String,
+        tiles: List<OnlineBrowseTile>
+    ): List<OnlineBrowseTile> =
+        tiles.withIndex()
+            .sortedWith(
+                compareByDescending<IndexedValue<OnlineBrowseTile>> {
+                    searchRelevance(
+                        query, it.value.title, it.value.subtitle
+                    )
+                }.thenBy { it.index }
+            )
+            .map { it.value }
+
+    /**
+     * Search suggestions while typing (0.5.74), from
+     * YouTube Music's own suggestions endpoint. Returns
+     * plain suggestion texts, best first; empty on any
+     * failure (suggestions must never break search).
+     */
+    suspend fun searchSuggestions(
+        query: String,
+        auth: OnlineAuthState
+    ): List<String> = withContext(Dispatchers.IO) {
+        if (query.isBlank()) return@withContext emptyList()
+        val body = contextJson(auth).put("input", query)
+        val response = postDetailed(
+            "music/get_search_suggestions", body, auth
+        ).json ?: return@withContext emptyList()
+        val out = LinkedHashSet<String>()
+        fun walk(value: Any?) {
+            when (value) {
+                is JSONObject -> {
+                    value.optJSONObject("searchSuggestionRenderer")
+                        ?.let { renderer ->
+                            val text = runsText(
+                                renderer.optJSONObject("suggestion")
+                            ).trim()
+                            if (text.isNotBlank()) out.add(text)
+                        }
+                    val keys = value.keys()
+                    while (keys.hasNext()) walk(value.opt(keys.next()))
+                }
+                is JSONArray -> {
+                    for (i in 0 until value.length()) {
+                        walk(value.opt(i))
+                    }
+                }
+            }
+        }
+        walk(response)
+        out.take(8)
+    }
+
+    /** Every album/artist/playlist tile anywhere in a response tree. */
+    private fun collectTilesAnywhere(root: JSONObject): List<OnlineBrowseTile> {
+        val found = LinkedHashMap<String, OnlineBrowseTile>()
+        fun walk(value: Any?) {
+            when (value) {
+                is JSONObject -> {
+                    value.optJSONObject("musicResponsiveListItemRenderer")
+                        ?.let { parseResponsiveTile(it) }
+                        ?.let { found.putIfAbsent(it.browseId, it) }
+                    value.optJSONObject("musicTwoRowItemRenderer")
+                        ?.let { parseTwoRowTile(it) }
+                        ?.let { found.putIfAbsent(it.browseId, it) }
+                    val keys = value.keys()
+                    while (keys.hasNext()) walk(value.opt(keys.next()))
+                }
+                is JSONArray -> {
+                    for (i in 0 until value.length()) walk(value.opt(i))
+                }
+            }
+        }
+        walk(root)
+        return found.values.toList()
+    }
+
+    /**
+     * One responsive list row that opens a page instead of
+     * playing: album / artist search rows. Subtitle reads
+     * "Album • Artist • Year" or "Artist • 1.2M subscribers";
+     * the leading kind word is dropped for display.
+     */
+    private fun parseResponsiveTile(item: JSONObject): OnlineBrowseTile? {
+        // 0.5.74: some search rows carry the browse endpoint
+        // only inside a flex-column run or the overlay, not
+        // at item level; find the first album/artist browse
+        // endpoint anywhere in the row.
+        val browse = findBrowseEndpoint(item) ?: return null
+        val browseId = browse.optString("browseId", "")
+            .takeIf { it.isNotBlank() } ?: return null
+        val title = flexText(item, 0).ifBlank { return null }
+        val kind = when {
+            browseId.startsWith("MPRE") ||
+                browseId.startsWith("OLAK") -> BrowseTileKind.ALBUM
+            browseId.startsWith("UC") -> BrowseTileKind.ARTIST
+            browseId.startsWith("VL") || browseId.startsWith("PL") ->
+                BrowseTileKind.PLAYLIST
+            else -> return null
+        }
+        val subtitle = flexText(item, 1)
+            .removePrefix("Album • ").removePrefix("Artist • ")
+            .removePrefix("Playlist • ").removePrefix("Single • ")
+            .removePrefix("EP • ")
+        return OnlineBrowseTile(
+            browseId = browseId,
+            params = browse.optString("params", "").takeIf { it.isNotBlank() },
+            title = title,
+            subtitle = subtitle,
+            thumbnailUrl = bestThumbnail(item),
+            kind = kind
         )
     }
 
@@ -1752,21 +2287,26 @@ object InnertubeClient {
         )
     }
 
-    /** videoId -> id of its music video, "" when it has none. */
+    /**
+     * videoId -> id of its music video. Only positive answers are
+     * cached (0.5.60): a "no video" answer used to be cached for
+     * the whole process, so one incomplete panel response greyed
+     * the video button until the app was killed — while tapping
+     * Video immediately, before that check returned, still worked.
+     */
     private val videoTargets = java.util.concurrent.ConcurrentHashMap<String, String>()
 
-    /**
-     * The id to play as video for this song: itself, its music-video
-     * counterpart, "" for none, or null when YouTube did not answer.
-     */
-    private suspend fun videoTarget(videoId: String, auth: OnlineAuthState): String? {
-        videoTargets[videoId]?.let { return it }
+    /** One panel lookup: target id, "" for none, null for no answer. */
+    private suspend fun fetchVideoTarget(
+        videoId: String,
+        auth: OnlineAuthState
+    ): String? {
         // The automix playlist makes YouTube include the song's
         // music-video counterpart.
         val response = nextRows(videoId, auth) ?: return null
         val wrappers = ArrayList<JSONObject>()
         findObjects(response, "playlistPanelVideoWrapperRenderer", wrappers)
-        val counterpart = wrappers.firstOrNull {
+        var counterpart = wrappers.firstOrNull {
             it.optJSONObject("primaryRenderer")
                 ?.optJSONObject("playlistPanelVideoRenderer")
                 ?.optString("videoId") == videoId
@@ -1774,17 +2314,54 @@ object InnertubeClient {
             ?.optJSONObject("counterpartRenderer")
             ?.optJSONObject("playlistPanelVideoRenderer")
             ?.optString("videoId")
+        if (counterpart.isNullOrBlank()) {
+            // Broader net: any counterpart renderer in the panel
+            // pointing at a different video than the song itself.
+            val counterparts = ArrayList<JSONObject>()
+            findObjects(response, "counterpartRenderer", counterparts)
+            counterpart = counterparts.firstNotNullOfOrNull { node ->
+                node.optJSONObject("playlistPanelVideoRenderer")
+                    ?.optString("videoId")
+                    ?.takeIf { it.isNotBlank() && it != videoId }
+            }
+        }
         val rows = ArrayList<JSONObject>()
         findObjects(response, "playlistPanelVideoRenderer", rows)
         val own = rows.firstOrNull { it.optString("videoId") == videoId }
             ?.toString() ?: return null
-        val target = when {
+        return when {
             !own.contains("MUSIC_VIDEO_TYPE_ATV") -> videoId
             !counterpart.isNullOrBlank() -> counterpart
             else -> ""
         }
-        videoTargets[videoId] = target
-        return target
+    }
+
+    /**
+     * The id to play as video for this song: itself, its music-video
+     * counterpart, "" for none, or null when YouTube did not answer
+     * clearly enough to grey the button out.
+     */
+    private suspend fun videoTarget(videoId: String, auth: OnlineAuthState): String? {
+        videoTargets[videoId]?.let { return it }
+        val first = fetchVideoTarget(videoId, auth)
+        if (first == null) return null
+        if (first.isNotEmpty()) {
+            videoTargets[videoId] = first
+            return first
+        }
+        // "No video" from one panel is not proof: the signed-in
+        // panel sometimes omits the counterpart (the same class of
+        // signed-in rejection the stream chain already avoids by
+        // asking as guest). Confirm as guest before believing it;
+        // a guest failure is transient, so the button stays live
+        // and the next entry re-checks instead of staying grey.
+        var guest = guestAuth(auth)
+        if (guest.visitorData.isBlank()) {
+            guest = guest.copy(visitorData = refreshVisitorData())
+        }
+        val second = fetchVideoTarget(videoId, guest) ?: return null
+        if (second.isNotEmpty()) videoTargets[videoId] = second
+        return second
     }
 
     /** False only when YouTube clearly says this song has no video. */
@@ -1816,6 +2393,11 @@ object InnertubeClient {
                 ),
                 Triple("ANDROID", androidContextJson(guest), ANDROID_USER_AGENT),
                 Triple(
+                    "ANDROID_VR",
+                    androidVrContextJson(guest),
+                    ANDROID_VR_USER_AGENT
+                ),
+                Triple(
                     "VISIONOS2",
                     visionosContextJson(guest, "1.04", "26.6.0.23O770"),
                     VISIONOS_1_04_USER_AGENT
@@ -1823,6 +2405,7 @@ object InnertubeClient {
             )
             val reasons = ArrayList<String>()
             for ((name, context, agent) in attempts) {
+                if (name == "ANDROID_VR" && vrBotCheckedThisSession) continue
                 val outcome = postDetailed(
                     "player", context.put("videoId", target), guest, agent
                 )
@@ -1845,6 +2428,10 @@ object InnertubeClient {
                     .filter { it.optString("mimeType").startsWith("audio/") }
                     .maxByOrNull { it.optLong("bitrate") }
                 if (audio != null) {
+                    registerStreamUserAgent(audio.optString("url"), agent)
+                    adaptive.forEach {
+                        registerStreamUserAgent(it.optString("url"), agent)
+                    }
                     val sound = "#hibikiaudio=" + android.net.Uri.encode(audio.optString("url"))
                     // One entry per height; H.264 first: every phone decodes it.
                     val qualities = adaptive
@@ -1872,10 +2459,14 @@ object InnertubeClient {
                 }
                 // One file with picture and sound.
                 list("formats").firstOrNull()?.let {
+                    registerStreamUserAgent(it.optString("url"), agent)
                     val height = it.optInt("height", 360)
                     return@withContext VideoResult(
                         listOf(VideoQuality(height, "${height}p", it.optString("url"))), ""
                     )
+                }
+                if (name == "ANDROID_VR" && status == "LOGIN_REQUIRED") {
+                    vrBotCheckedThisSession = true
                 }
                 reasons.add("$name: ${status.ifBlank { "no video link" }}")
             }
@@ -2081,7 +2672,28 @@ object InnertubeClient {
         for (key in keys) {
             if (!signedIn && key.endsWith("|acct")) continue
             val cached = streamCache[key] ?: continue
-            if (now - cached.resolvedAtMs < STREAM_CACHE_TTL_MS) return cached.stream
+            // The URL carries its own expiry (expire=<epoch s>):
+            // a cached URL inside its last 10 minutes is treated
+            // as dead even when our 4 h TTL has not run out —
+            // handing the player a dying URL is the stuck-at-0:00
+            // spinner with an instant "Link 0.0s" resolve.
+            val expireSec = Regex("[?&]expire=(\\d+)")
+                .find(cached.stream.url)?.groupValues?.get(1)?.toLongOrNull()
+            val urlAlive = expireSec == null ||
+                expireSec * 1000L - now > 10 * 60_000L
+            // 0.5.68: never serve a cached URL from a client
+            // blacklisted for media-fetch 403 this session.
+            val clientBlacklisted = clientTagsForCParam(
+                Regex("[?&]c=([A-Z_]+)")
+                    .find(cached.stream.url)?.groupValues?.get(1)
+            ).any { it in blacklistedClientTags() }
+            if (clientBlacklisted) {
+                streamCache.remove(key)
+                continue
+            }
+            if (urlAlive && now - cached.resolvedAtMs < STREAM_CACHE_TTL_MS) {
+                return cached.stream
+            }
             streamCache.remove(key)
         }
         return null
@@ -2115,6 +2727,105 @@ object InnertubeClient {
      */
     private const val FAILED_CLIENT_TTL_MS = 120_000L
     private val failedClients = LinkedHashMap<String, MutableMap<String, Long>>()
+
+    /**
+     * 0.5.66: ANDROID_VR answered NOT_PLAYABLE (bot check) on
+     * every attempt in the 2026-12-28 log while android/v102
+     * resolved fine. Once vr bot-checks in a session it is
+     * skipped for the rest of the session instead of joining
+     * every race, failing, and spamming the log; a fresh app
+     * start tries it again.
+     */
+    @Volatile
+    private var vrBotCheckedThisSession = false
+
+    /**
+     * 0.5.68: clients whose MEDIA fetch answered HTTP 403 this
+     * session (log 2026-12-28: ANDROID resolved fine, then
+     * googlevideo 403'd the audio fetch at the same byte over
+     * and over, while v102 re-resolve played). Such a client is
+     * blacklisted for the whole session — resolve, preload and
+     * cache all skip it — instead of winning every race and
+     * 403-ing every song. A fresh app start tries it again.
+     */
+    private val sessionBlacklistedClients = mutableSetOf<String>()
+
+    /** Map a stream URL's c= parameter to resolver client tags. */
+    private fun clientTagsForCParam(c: String?): Set<String> = when (c) {
+        "ANDROID" -> setOf("android")
+        "ANDROID_VR" -> setOf("vr")
+        "VISIONOS" -> setOf("v102", "v104", "safari")
+        "WEB_REMIX" -> setOf("web")
+        "WEB" -> setOf("web_plain", "web_safari")
+        "IOS_PRODUCER" -> setOf("ios_producer", "ios_producer_ipad")
+        "IOS" -> setOf("ios")
+        "ANDROID_MUSIC" -> setOf("android_music")
+        "TVHTML5" -> setOf("tv", "tv_samsung")
+        "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> setOf("tv_embed")
+        "WEB_CREATOR" -> setOf("web_creator")
+        else -> emptySet()
+    }
+
+    /**
+     * Called by the media datasource when a fetch 403s:
+     * blacklist that client for the session and evict every
+     * cached URL it produced, so preload cannot hand the
+     * player another doomed URL from the same client.
+     */
+    /** True only the first time: caller logs the 403 once. */
+    fun reportClientMedia403(cParam: String?): Boolean {
+        val tags = clientTagsForCParam(cParam)
+        if (tags.isEmpty()) return false
+        val fresh = synchronized(sessionBlacklistedClients) {
+            val newTags = tags - sessionBlacklistedClients
+            sessionBlacklistedClients += tags
+            newTags
+        }
+        if (fresh.isEmpty()) return false
+        // 0.5.72: evict under the same monitor as
+        // streamCacheGet/Put (@Synchronized on this object).
+        // The old code evicted under synchronized(streamCache)
+        // while get/put held this object's monitor, so a
+        // concurrent resolve could mutate the map mid-eviction.
+        // Done after releasing the blacklist lock to keep one
+        // lock order (this -> blacklist, as in streamCacheGet).
+        synchronized(this) {
+            streamCache.entries.removeAll { (_, cached) ->
+                clientTagsForCParam(
+                    Regex("[?&]c=([A-Z_]+)")
+                        .find(cached.stream.url)?.groupValues?.get(1)
+                ).any { it in tags }
+            }
+        }
+        AppLog.info(
+            "Stream",
+            "Client ${fresh.joinToString()} media fetch 403; " +
+                "blacklisted for this session"
+        )
+        return true
+    }
+
+    /** Is this URL's client (c=) session-blacklisted for 403? */
+    fun isBlacklistedClient(cParam: String?): Boolean =
+        clientTagsForCParam(cParam).any { it in blacklistedClientTags() }
+
+    /** Blacklist one profile tag for the session (bot check). */
+    private fun blacklistClientTag(tag: String, reason: String) {
+        synchronized(sessionBlacklistedClients) {
+            if (sessionBlacklistedClients.add(tag)) {
+                AppLog.info(
+                    "Stream",
+                    "Client $tag $reason; blacklisted for this session"
+                )
+            }
+        }
+    }
+
+    @Synchronized
+    private fun blacklistedClientTags(): Set<String> =
+        synchronized(sessionBlacklistedClients) {
+            sessionBlacklistedClients.toSet()
+        }
     private val lastClientByVideo = LinkedHashMap<String, String>()
 
     @Synchronized
@@ -2231,7 +2942,10 @@ object InnertubeClient {
         // while one is running waits for it instead of racing
         // YouTube again (Metrolist's flights map). The owner
         // runs the chain; waiters get the same result.
-        val flightKey = videoId + if (auth.signedIn) "|acct" else ""
+        // 0.5.66: key by video only. The old key split on the
+        // signed-in snapshot, so two concurrent resolves for
+        // the same song under different snapshots raced twice.
+        val flightKey = videoId
         val flight: kotlinx.coroutines.CompletableDeferred<StreamResult>
         var owner = false
         synchronized(inFlightResolves) {
@@ -2270,9 +2984,22 @@ object InnertubeClient {
                 ),
                 false
             )
+            if (outcome.result.stream != null) {
+                AppLog.success(
+                    "Stream",
+                    "Resolved $videoId via ${outcome.clientTag ?: "cache"} " +
+                        "itag=${outcome.result.stream.itag}"
+                )
+            } else {
+                AppLog.error(
+                    "Stream",
+                    "Resolve failed: ${outcome.result.problem} " +
+                        outcome.result.detail
+                )
+            }
             outcome.result.stream?.let { streamCachePut(videoId, outcome.signed, it) }
             outcome.clientTag?.let { tag ->
-                synchronized(lastClientByVideo) { lastClientByVideo[videoId] = tag }
+                synchronized(this@InnertubeClient) { lastClientByVideo[videoId] = tag } // 0.5.72: same monitor as reportPlaybackFailure
             }
             flight.complete(outcome.result)
             return@withContext outcome.result
@@ -2308,8 +3035,14 @@ object InnertubeClient {
         // client. If every client were excluded, the exclusion
         // is dropped — a stale exclusion must never make a
         // track unplayable forever.
-        val allTags = setOf("v102", "android", "v104", "safari", "web")
-        val excluded = failedClientTags(videoId)
+        val allTags = setOf(
+            "v102", "android", "vr", "v104", "safari", "web",
+            "ios", "android_music", "tv_embed", "tv",
+            "web_creator", "web_plain", "ios_producer",
+            "ios_producer_ipad", "tv_samsung", "web_safari"
+        )
+        val excluded = (failedClientTags(videoId) +
+            blacklistedClientTags())
             .let { if (it.containsAll(allTags)) emptySet() else it }
 
         suspend fun visionosAttempt(
@@ -2350,8 +3083,20 @@ object InnertubeClient {
             pending += async { visionosAttempt(guest, visionos102) to "v102" }
         }
         if ("android" !in excluded) {
-            pending += async { androidAttempt() to "android" }
+            pending += async {
+                // 0.5.68: v102 gets a head start. ANDROID used
+                // to win the race on speed, then its media
+                // fetch 403'd; v102 URLs fetch reliably.
+                kotlinx.coroutines.delay(1_200L)
+                androidAttempt() to "android"
+            }
         }
+        // 0.5.70: vr no longer joins the opening race. Log
+        // evidence: it bot-checks almost every session while
+        // v102 plays, so racing it only added a third parallel
+        // request (burst = throttle/robot-check bait) for a
+        // client that rarely wins. It is tried sequentially in
+        // phase 1.5 below, only when the main race failed.
         var last: StreamResult? = null
         var visionos102LoginRequired = false
         var ciphered: StreamResult? = null
@@ -2362,6 +3107,7 @@ object InnertubeClient {
         // keep going to the visitor refresh / WEB_REMIX instead
         // of reporting "transport" early.
         var sawNonTransportFailure = false
+        var sawHttpError = false
 
         // The clock for the direct window (declared before
         // the helper below — a local fun may only capture
@@ -2408,8 +3154,28 @@ object InnertubeClient {
                     result.problem == StreamProblem.HTTP_ERROR
                 ) {
                     transportFailures++
+                    if (result.problem == StreamProblem.HTTP_ERROR) {
+                        sawHttpError = true
+                    }
                 } else {
                     sawNonTransportFailure = true
+                }
+                if (tag == "vr" &&
+                    result.problem == StreamProblem.NOT_PLAYABLE
+                ) {
+                    if (!vrBotCheckedThisSession) {
+                        vrBotCheckedThisSession = true
+                        AppLog.info(
+                            "Stream",
+                            "Client vr bot-checked; skipping it " +
+                                "for this session"
+                        )
+                    }
+                } else {
+                    AppLog.error(
+                        "Stream",
+                        "Client $tag failed: ${result.problem} ${result.detail}"
+                    )
                 }
                 if (result.problem == StreamProblem.CIPHERED_ONLY) ciphered = result
                 // Remember the 1.02 answer: a LOGIN_REQUIRED
@@ -2440,6 +3206,72 @@ object InnertubeClient {
             awaitSuccessStartMs = System.currentTimeMillis()
             awaitSuccessWithin(null)?.let { (winner, tag) ->
                 return@coroutineScope ChainOutcome(winner, false, tag)
+            }
+        }
+        // Phase 1.5 — extra client profiles (0.5.69), only
+        // when the main race produced nothing. Sequential and
+        // paced (300 ms apart) instead of another parallel
+        // burst: burst resolves are what invite throttling and
+        // bot checks. First success wins; a bot-checked
+        // profile is blacklisted for the session.
+        if (sawNonTransportFailure || sawHttpError) {
+            // vr as a paced sequential fallback (see phase 1).
+            if ("vr" !in excluded && !vrBotCheckedThisSession) {
+                kotlinx.coroutines.delay(300L)
+                val vrResult = resolveWithContext(
+                    videoId, guest, sts, androidVrContextJson(guest),
+                    userAgent = ANDROID_VR_USER_AGENT, playerTimeout = true
+                )
+                if (vrResult.stream != null) {
+                    return@coroutineScope ChainOutcome(vrResult, false, "vr")
+                }
+                if (vrResult.problem == StreamProblem.NOT_PLAYABLE) {
+                    vrBotCheckedThisSession = true
+                    AppLog.info(
+                        "Stream",
+                        "Client vr bot-checked; skipping it for this session"
+                    )
+                } else {
+                    AppLog.error(
+                        "Stream",
+                        "Client vr failed: ${vrResult.problem} ${vrResult.detail}"
+                    )
+                }
+                if (vrResult.problem == StreamProblem.CIPHERED_ONLY) {
+                    ciphered = vrResult
+                }
+                last = vrResult
+            }
+            for (profile in extraClientProfiles(guest)) {
+                if (profile.tag in excluded) continue
+                if (profile.tag in blacklistedClientTags()) continue
+                kotlinx.coroutines.delay(300L)
+                val result = resolveWithContext(
+                    videoId, guest, sts, profile.context,
+                    userAgent = profile.userAgent,
+                    includeSts = profile.includeSts,
+                    playerTimeout = true
+                )
+                if (result.stream != null) {
+                    return@coroutineScope ChainOutcome(
+                        result, false, profile.tag
+                    )
+                }
+                if (result.problem == StreamProblem.NOT_PLAYABLE &&
+                    result.loginRequired
+                ) {
+                    blacklistClientTag(profile.tag, "bot-checked")
+                } else {
+                    AppLog.error(
+                        "Stream",
+                        "Client ${profile.tag} failed: " +
+                            "${result.problem} ${result.detail}"
+                    )
+                }
+                if (result.problem == StreamProblem.CIPHERED_ONLY) {
+                    ciphered = result
+                }
+                last = result
             }
         }
         if (transportFailures > 0 && !sawNonTransportFailure) {
@@ -2626,6 +3458,8 @@ object InnertubeClient {
             }
         }
         if (best != null) {
+            registerStreamUserAgent(best.url, userAgent)
+            bestM4a?.let { registerStreamUserAgent(it.url, userAgent) }
             return@withContext StreamResult(
                 best.copy(m4a = bestM4a), StreamProblem.NONE, "Stream ready."
             )

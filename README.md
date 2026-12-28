@@ -7,17 +7,30 @@ bottom-wave visualizer, your offline device library — and an
 optional Online (YouTube Music) section. Hibiki means
 "resonance" — let it resonate.
 
-**Version 0.5.58** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
+**Version 0.5.70** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
+
+> Building with an AI model/agent? Read [AGENTS.md](AGENTS.md) first —
+> release build, R8 on, and V1+V2+V3 signing are mandatory.
 
 ## Screenshots
 
-| Home | Drawer | Companion |
-|---|---|---|
-| ![Home](docs/screenshots/screenshot-1.png) | ![Drawer](docs/screenshots/screenshot-2.png) | ![Companion](docs/screenshots/screenshot-3.png) |
-
-| Visualizer | Now Playing | Lock Screen |
-|---|---|---|
-| ![Visualizer](docs/screenshots/screenshot-4.png) | ![Now Playing](docs/screenshots/screenshot-5.png) | ![Lock Screen](docs/screenshots/screenshot-6.png) |
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/online-home.png" width="240" alt="Online home"><br><b>Online</b><br>YouTube Music home, Waifu Theme</td>
+    <td align="center"><img src="docs/screenshots/player-video.png" width="240" alt="Player, video mode"><br><b>Player</b><br>Audio/video switch, wave visualizer</td>
+    <td align="center"><img src="docs/screenshots/lyrics.png" width="240" alt="Synced lyrics"><br><b>Lyrics</b><br>Synced, saved on device</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/library.png" width="240" alt="Library"><br><b>Library</b><br>Device songs and downloads</td>
+    <td align="center"><img src="docs/screenshots/library-list.png" width="240" alt="Library song list"><br><b>Song list</b><br>Offline library</td>
+    <td align="center"><img src="docs/screenshots/companion.png" width="240" alt="Companion picker"><br><b>Companion</b><br>Waifu Theme characters</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/settings.png" width="240" alt="Settings"><br><b>Settings</b><br>Companion, Stats, Appearance and more</td>
+    <td align="center"><img src="docs/screenshots/lock-screen.png" width="240" alt="Lock screen player"><br><b>Lock screen</b><br>Player with visualizer</td>
+    <td align="center"><img src="docs/screenshots/lock-lyrics.png" width="240" alt="Lock screen lyrics"><br><b>Lock lyrics</b><br>Synced lyrics on lock screen</td>
+  </tr>
+</table>
 
 ## Features
 

@@ -188,6 +188,9 @@ class HibikiTileService : TileService() {
             MediaItem.Builder()
                 .setMediaId(item.mediaId)
                 .setUri(android.net.Uri.parse(item.uri))
+                .setCustomCacheKey(
+                    streamCacheKey(item.mediaId, android.net.Uri.parse(item.uri))
+                )
                 .setMediaMetadata(
                     MediaMetadata.Builder()
                         .setTitle(item.title)

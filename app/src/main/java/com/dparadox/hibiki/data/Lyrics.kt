@@ -933,6 +933,7 @@ object LyricsRepository {
         if (videoId == null) return fetchFromLrclib(context, song)
         val fromYouTube = fetchFromYouTubeMusic(context, song)
         if (fromYouTube.isSuccess) {
+            AppLog.success("Lyrics", "Fetched for ${song.title}")
             // YouTube Music text has no timings; take timed lines
             // from LRCLIB when it has them, so the lines can follow.
             if (fromYouTube.getOrNull()?.isSynced == true) return fromYouTube
@@ -945,7 +946,11 @@ object LyricsRepository {
             throw youTubeError
         }
         val fromLrclib = fetchFromLrclib(context, song)
-        if (fromLrclib.isSuccess) return fromLrclib
+        if (fromLrclib.isSuccess) {
+            AppLog.success("Lyrics", "Fetched from LRCLIB for ${song.title}")
+            return fromLrclib
+        }
+        AppLog.error("Lyrics", "No lyrics found for ${song.title}")
         return Result.failure(
             IllegalStateException(
                 "Neither YouTube Music nor LRCLIB has lyrics " +

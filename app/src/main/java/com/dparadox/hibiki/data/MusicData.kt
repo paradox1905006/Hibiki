@@ -773,6 +773,17 @@ class HibikiPrefs(context: Context) {
     }
 
     /** Waifu Theme UI: whole app rethemes to the selected companion. */
+    /**
+     * JioSaavn last-resort fallback (0.5.74): when every
+     * YouTube Music client fails, play the same song from
+     * JioSaavn instead of skipping. Default on.
+     */
+    fun jioSaavnFallbackEnabled(): Boolean =
+        prefs.getBoolean(KEY_JIOSAAVN_FALLBACK, true)
+    fun setJioSaavnFallbackEnabled(v: Boolean) {
+        prefs.edit().putBoolean(KEY_JIOSAAVN_FALLBACK, v).apply()
+    }
+
     fun waifuThemeEnabled(): Boolean = prefs.getBoolean(KEY_WAIFU_THEME, false)
     fun setWaifuThemeEnabled(v: Boolean) {
         prefs.edit().putBoolean(KEY_WAIFU_THEME, v).apply()
@@ -1007,6 +1018,7 @@ class HibikiPrefs(context: Context) {
         private const val KEY_SELECTED_FOLDER = "selected_folder_key"
         private const val KEY_COMPANION = "companion_choice"
         private const val KEY_WAIFU_THEME = "waifu_theme_enabled"
+        private const val KEY_JIOSAAVN_FALLBACK = "jiosaavn_fallback"
         private const val KEY_WAIFU_BG_OPACITY = "waifu_bg_opacity"
         private const val KEY_SLEEP_ENDS_AT = "sleep_ends_at_ms"
         private const val KEY_SLEEP_END_OF_SONG = "sleep_at_end_of_song"

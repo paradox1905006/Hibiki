@@ -33,11 +33,13 @@ import com.dparadox.hibiki.audio.EqualizerManager
 import com.dparadox.hibiki.data.CrashReporter
 import com.dparadox.hibiki.data.HibikiPrefs
 import com.dparadox.hibiki.data.InnertubeClient
+import com.dparadox.hibiki.data.JioSaavnFallback
 import com.dparadox.hibiki.data.OnlineAuthStore
 import com.dparadox.hibiki.data.OnlineId
 import com.dparadox.hibiki.data.OnlineStsStore
 import com.dparadox.hibiki.data.OnlineTrackRegistry
 import com.dparadox.hibiki.data.PersistedQueueItem
+import com.dparadox.hibiki.data.StatsStore
 import com.dparadox.hibiki.data.VisualizerSettingsStore
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -101,6 +103,60 @@ class PlaybackService : MediaSessionService() {
      * retrying forever.
      */
     private var retryingMediaId: String? = null
+    /** In-place re-resolve attempts spent on [retryingMediaId]. */
+    private var retryAttempts = 0
+    /** True while an in-place re-resolve is running. */
+    private var streamRetryInFlight = false
+    /**
+     * MediaId whose JioSaavn last-resort fallback (0.5.74)
+     * was already tried this visit, so a failing fallback
+     * stream can never loop fallback -> fail -> fallback.
+     * Cleared on item change and after sustained playing.
+     */
+    private var jioSaavnTriedMediaId: String? = null
+    /** Buffering watchdog (0.5.65): when buffering started. */
+    private var bufferingSinceMs = 0L
+    private var bufferingMediaId: String? = null
+    private var bufferingPositionMs = 0L
+    /** Last buffered position seen by the watchdog (0.5.72). */
+    private var bufferingBufferedMs = 0L
+    /** Elapsed-realtime start of the current unbroken playing run. */
+    private var sustainedPlayStartMs = 0L
+    /** Song whose stream cache is currently kept (0.5.60). */
+    private var cachedSongId: String? = null
+    /** Last service tick, for stats elapsed time. */
+    private var lastTickElapsedMs = 0L
+    /**
+     * Stats genuine-play counting (0.5.74): a play is counted
+     * only after the song actually plays for a few seconds,
+     * never on resolve/retry/swap. The old transition-time
+     * count also de-duped every playlist-changed transition
+     * of the same id forever, so replaying a song later
+     * never counted again (every song stuck at "1 plays").
+     */
+    private var pendingPlayMediaId: String? = null
+    private var pendingPlayTitle = ""
+    private var pendingPlayArtist = ""
+    private var pendingPlayMs = 0L
+    private var pendingPlayThresholdMs = 10_000L
+    /**
+     * 0.5.60 auto-pause guard: true while a focus-loss pause may
+     * still auto-resume; any user pause cancels it.
+     */
+    private var focusLossResumeArmed = false
+    private val focusLossResumeCheck = Runnable {
+        if (!focusLossResumeArmed) return@Runnable
+        focusLossResumeArmed = false
+        val player = exoPlayer ?: return@Runnable
+        if (player.playWhenReady || player.mediaItemCount == 0) return@Runnable
+        val audio = getSystemService(android.media.AudioManager::class.java)
+        // Resume only when nothing else is using audio now: another
+        // app playing music, or a call in progress, keeps the pause.
+        val busy = audio?.isMusicActive == true ||
+            (audio?.mode ?: android.media.AudioManager.MODE_NORMAL) !=
+                android.media.AudioManager.MODE_NORMAL
+        if (!busy) player.play()
+    }
     private val retryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     /** Last lock-visualizer launch, to avoid double launches. */
     private var lastLockLaunchMs = 0L
@@ -131,6 +187,57 @@ class PlaybackService : MediaSessionService() {
     private val serviceTick = object : Runnable {
         override fun run() {
             pollSleepTimer()
+            // Stats (0.5.60): real elapsed playing time, split
+            // audio/video and in-app/background inside StatsStore.
+            val tickNow = android.os.SystemClock.elapsedRealtime()
+            val tickDelta = if (lastTickElapsedMs > 0L) {
+                tickNow - lastTickElapsedMs
+            } else {
+                0L
+            }
+            lastTickElapsedMs = tickNow
+            val tickPlayer = exoPlayer
+            if (tickPlayer != null && tickPlayer.isPlaying && tickDelta > 0L) {
+                val item = tickPlayer.currentMediaItem
+                // Genuine-play threshold reached: count once.
+                if (pendingPlayMediaId != null &&
+                    item?.mediaId == pendingPlayMediaId
+                ) {
+                    pendingPlayMs += tickDelta.coerceAtMost(10_000L)
+                    if (pendingPlayMs >= pendingPlayThresholdMs) {
+                        StatsStore.recordPlay(
+                            pendingPlayMediaId!!,
+                            pendingPlayTitle,
+                            pendingPlayArtist
+                        )
+                        pendingPlayMediaId = null
+                        pendingPlayMs = 0L
+                    }
+                }
+                StatsStore.addPlaybackTick(
+                    elapsedMs = tickDelta,
+                    video = VideoSwitch.active,
+                    songKey = item?.mediaId,
+                    songTitle = item?.mediaMetadata?.title?.toString().orEmpty(),
+                    songArtist = item?.mediaMetadata?.artist?.toString().orEmpty()
+                )
+            }
+            // 0.5.61: the in-place retry budget is replenished
+            // after 10 s of unbroken playing. Before this it was
+            // spent once per song visit and never refilled, so a
+            // song that had already survived a few seek failures
+            // skipped to the next song on the next failure even
+            // though each individual failure was recoverable.
+            if (tickPlayer != null && tickPlayer.isPlaying) {
+                if (sustainedPlayStartMs == 0L) {
+                    sustainedPlayStartMs = tickNow
+                } else if (tickNow - sustainedPlayStartMs >= 10_000L) {
+                    retryAttempts = 0
+                    jioSaavnTriedMediaId = null
+                }
+            } else {
+                sustainedPlayStartMs = 0L
+            }
             val player = exoPlayer
             if (player != null && player.isPlaying) {
                 HibikiWidgets.updateProgress(
@@ -146,8 +253,424 @@ class PlaybackService : MediaSessionService() {
                     persistQueueState(itemsMayHaveChanged = false)
                 }
             }
+            // Buffering watchdog (0.5.65): a dead/hanging media
+            // URL can leave the player in STATE_BUFFERING at
+            // 0:00 for minutes — the datasource retries below
+            // the player, so onPlayerError never fires and the
+            // song looks stuck loading forever. If an online
+            // song buffers 20 s without the position moving,
+            // treat it as a stream failure: re-resolve in
+            // place with a different client, exactly like a
+            // player error. Downloaded/device songs and a
+            // user pause are never touched.
+            val watchPlayer = exoPlayer
+            if (watchPlayer != null &&
+                watchPlayer.playbackState == Player.STATE_BUFFERING &&
+                watchPlayer.playWhenReady &&
+                !VideoSwitch.isPlayingVideo()
+            ) {
+                val watchId = watchPlayer.currentMediaItem?.mediaId
+                val watchPos = watchPlayer.currentPosition
+                val online = watchPlayer.currentMediaItem
+                    ?.localConfiguration?.uri?.scheme
+                    ?.startsWith("http") == true
+                if (!online || watchId == null) {
+                    bufferingSinceMs = 0L
+                    bufferingMediaId = null
+                    bufferingBufferedMs = 0L
+                } else if (bufferingMediaId != watchId ||
+                    watchPos > bufferingPositionMs + 1_000L ||
+                    // 0.5.72: compare buffered against the last
+                    // BUFFERED value, not the play position. The
+                    // old check (buffered > position + 5s) was
+                    // true on every tick whenever 5s+ was already
+                    // buffered, so the watchdog timer reset
+                    // forever and a stuck song never re-resolved.
+                    watchPlayer.bufferedPosition > bufferingBufferedMs + 5_000L
+                ) {
+                    bufferingMediaId = watchId
+                    bufferingPositionMs = watchPos
+                    bufferingBufferedMs = watchPlayer.bufferedPosition
+                    bufferingSinceMs = tickNow
+                } else if (tickNow - bufferingSinceMs >= 12_000L &&
+                    !streamRetryInFlight
+                ) {
+                    bufferingSinceMs = tickNow
+                    com.dparadox.hibiki.data.AppLog.error(
+                        "Player",
+                        "Buffering watchdog: 12s without progress, " +
+                            "re-resolving stream"
+                    )
+                    handleStreamFailure(watchPlayer)
+                }
+            } else {
+                bufferingSinceMs = 0L
+                bufferingMediaId = null
+                bufferingBufferedMs = 0L
+            }
             handler.postDelayed(this, TICK_MS)
         }
+    }
+
+    /**
+     * A stream failed (player error, or the buffering
+     * watchdog above): re-resolve online items in place,
+     * skip anything else. Main thread only.
+     */
+    private fun handleStreamFailure(
+        player: ExoPlayer,
+        error: androidx.media3.common.PlaybackException? = null
+    ) {
+        // 0.5.66: log WHY the fetch/playback failed (error code
+        // + cause chain, HTTP status when there is one) so the
+        // Logs page shows the real reason instead of only
+        // "re-resolve attempt 1".
+        if (error != null) {
+            val causes = generateSequence(error as Throwable) { it.cause }
+                .take(4)
+                .joinToString(" <- ") { cause ->
+                    val http = (cause as? androidx.media3.datasource
+                        .HttpDataSource.InvalidResponseCodeException)
+                        ?.responseCode
+                    cause.javaClass.simpleName +
+                        (if (http != null) " HTTP $http" else "")
+                }
+            com.dparadox.hibiki.data.AppLog.error(
+                "Player",
+                "Playback error ${error.errorCodeName}: $causes"
+            )
+        }
+        // A failure arriving while an in-place re-resolve is
+        // already running must not spend another retry attempt
+        // or queue a second swap (0.5.68).
+        if (streamRetryInFlight) return
+        consecutivePlayerErrors++
+        val wasPlaying = player.playWhenReady
+        val erroring = player.currentMediaItem
+        val erroringId = erroring?.mediaId
+        val erroringIndex = player.currentMediaItemIndex
+        // Where the listener was (or had just sought to).
+        val erroringPosition = player.currentPosition
+        // Skip to the next item (the old behaviour), used
+        // only when the in-place retry below cannot save
+        // this item.
+        fun skipToNext() {
+            if (player.hasNextMediaItem() &&
+                consecutivePlayerErrors <= player.mediaItemCount
+            ) {
+                // Mark before seeking: the resulting transition
+                // must re-arm (not cancel) end-of-song sleep.
+                errorSkipInProgress = true
+                player.seekToNextMediaItem()
+                player.prepare()
+                // Only resume if it was playing: a paused
+                // restore hitting a deleted file must not
+                // suddenly start audible playback.
+                if (wasPlaying) player.play() else player.pause()
+            } else {
+                // No skip, so no media-item transition is
+                // coming to clear this: a stale flag would
+                // make the next manual transition look like
+                // an error skip (sleep timer re-armed instead
+                // of cancelled). Clear it here.
+                errorSkipInProgress = false
+                player.pause()
+                // Never leave a silent stuck spinner: when
+                // every re-resolve is spent, say so plainly.
+                android.widget.Toast.makeText(
+                    this@PlaybackService,
+                    "Couldn't load this song. Check your " +
+                        "connection, then tap play to retry.",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+        // 0.5.74 — JIOSAAVN LAST RESORT: every YouTube
+        // client has failed (all re-resolves spent). Before
+        // skipping, look for the same song on JioSaavn and
+        // swap it in at the same position, same mediaId, so
+        // queue / Up Next / lyrics / stats never notice.
+        // Tried once per song visit; any failure here falls
+        // through to the exact old toast + skip.
+        fun attemptJioSaavnThenSkip() {
+            val track = erroringId?.toLongOrNull()
+                ?.takeIf { OnlineId.isOnlineId(it) }
+                ?.let { OnlineTrackRegistry.trackForId(it) }
+            if (track == null || erroring == null ||
+                jioSaavnTriedMediaId == erroringId ||
+                !HibikiPrefs(this@PlaybackService)
+                    .jioSaavnFallbackEnabled()
+            ) {
+                if (player.hasNextMediaItem()) {
+                    android.widget.Toast.makeText(
+                        this@PlaybackService,
+                        "Couldn't load this song, moving to next.",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                }
+                skipToNext()
+                return
+            }
+            jioSaavnTriedMediaId = erroringId
+            streamRetryInFlight = true
+            com.dparadox.hibiki.data.AppLog.info(
+                "JioSaavn",
+                "YouTube fetch failed, trying JioSaavn " +
+                    "fallback for ${track.title}"
+            )
+            retryScope.launch {
+                val match = try {
+                    withTimeoutOrNull(20_000) {
+                        JioSaavnFallback.find(
+                            track.title, track.artist,
+                            track.durationMs
+                        )
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    null
+                }
+                handler.post {
+                    streamRetryInFlight = false
+                    val p = exoPlayer ?: return@post
+                    // User moved on while searching: never
+                    // touch their new song.
+                    if (p.currentMediaItem?.mediaId != erroringId ||
+                        p.currentMediaItemIndex != erroringIndex
+                    ) return@post
+                    if (match == null) {
+                        com.dparadox.hibiki.data.AppLog.error(
+                            "JioSaavn",
+                            "No confident match for " +
+                                "${track.title}, skipping"
+                        )
+                        if (p.hasNextMediaItem()) {
+                            android.widget.Toast.makeText(
+                                this@PlaybackService,
+                                "Couldn't load this song, " +
+                                    "moving to next.",
+                                android.widget.Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        skipToNext()
+                        return@post
+                    }
+                    val newUri = android.net.Uri.parse(match.url)
+                    val replacementBuilder = erroring.buildUpon()
+                        .setUri(newUri)
+                    val newKey = erroringId?.let {
+                        streamCacheKey(it, newUri)
+                    }
+                    if (newKey != null) {
+                        replacementBuilder.setCustomCacheKey(newKey)
+                    }
+                    val resumeAt = p.currentPosition
+                        .takeIf { it > 0L } ?: erroringPosition
+                    p.replaceMediaItem(
+                        erroringIndex, replacementBuilder.build()
+                    )
+                    p.seekTo(erroringIndex, resumeAt)
+                    p.prepare()
+                    if (wasPlaying) p.play() else p.pause()
+                    consecutivePlayerErrors = 0
+                    // Fresh retry budget for the fallback
+                    // stream itself; the tried-flag above
+                    // still stops a fallback loop.
+                    retryAttempts = 0
+                    com.dparadox.hibiki.data.AppLog.success(
+                        "JioSaavn",
+                        "Playing from JioSaavn: ${match.title} " +
+                            "by ${match.artist} " +
+                            "(match ${match.score})"
+                    )
+                    showJioSaavnPopup()
+                    HibikiWidgets.refreshAll(this@PlaybackService)
+                }
+            }
+        }
+        // 0.5.39 — IN-PLACE RETRY (Metrolist's
+        // reportPlaybackFailure + refresh): an Online
+        // item whose stream URL just failed (dead /
+        // expired / 403 URL from the resolver race) is
+        // re-resolved ONCE, in place, with the client
+        // that produced the dead URL excluded — the
+        // player then plays the SAME song instead of
+        // silently moving on to another one. This is
+        // the fix for "tapped song doesn't play, but
+        // pressing Next plays it": Next worked because
+        // it re-resolved; now the retry happens
+        // automatically, in place, and the tapped song
+        // stays the current song. A downloaded / device
+        // file, or a second failure on the same item,
+        // skips as before — a broken file must never
+        // retry forever.
+        val onlineVideoId = erroringId?.toLongOrNull()
+            ?.takeIf { OnlineId.isOnlineId(it) }
+            ?.let { OnlineTrackRegistry.trackForId(it)?.videoId }
+        // 0.5.60: up to three in-place re-resolves per
+        // song visit, not one. A seek forward onto a dead
+        // range used to spend the single retry, and the
+        // next failure skipped the song; now the same
+        // position is retried with a fresh URL first.
+        if (retryingMediaId != erroringId) {
+            retryingMediaId = erroringId
+            retryAttempts = 0
+        }
+        if (onlineVideoId != null && retryAttempts < MAX_STREAM_RETRIES) {
+            retryAttempts++
+            // Tell the resolver the URL died: evict the
+            // cached URL and exclude its client, so the
+            // re-resolve below cannot hand back the
+            // same dead URL.
+            InnertubeClient.reportPlaybackFailure(onlineVideoId)
+            val attempt = retryAttempts
+            streamRetryInFlight = true
+            com.dparadox.hibiki.data.AppLog.info(
+                "Player",
+                "Stream failed, re-resolve attempt $attempt of " +
+                    "$MAX_STREAM_RETRIES"
+            )
+            retryScope.launch {
+                // Brief back-off between attempts so a
+                // flapping connection can settle.
+                if (attempt > 1) {
+                    kotlinx.coroutines.delay(1_500L * (attempt - 1))
+                }
+                // Bounded: the old 6 s cap was shorter
+                // than a single slow resolve (a healthy
+                // one lands in <1 s, a slow one can take
+                // 30 s), so the retry almost always
+                // expired and the player skipped to the
+                // next song — the user saw "my tap
+                // didn't play, something else played".
+                // 0.5.40: 30 s (Metrolist's refresh uses
+                // the full resolve timeout); a retry that
+                // still cannot answer falls through to
+                // the skip below instead of leaving the
+                // player paused in error state.
+                // 0.5.41: the resolve can still throw
+                // (auth / sts read, a cancelled flight) —
+                // an uncaught throw here kills the service
+                // process, i.e. the app, mid-playback. A
+                // failed retry falls through to the skip
+                // below instead.
+                // 0.5.68: a failed re-resolve no longer skips
+                // the song on the spot (the mid-song pause ->
+                // next-song symptom). Keep re-resolving in
+                // place, same position, until the generous
+                // retry budget is truly spent; each failure
+                // evicts the cached URL and excludes its
+                // client, so attempts use working clients.
+                var stream: com.dparadox.hibiki.data.OnlineStream? = null
+                var attemptNo = attempt
+                while (stream == null && attemptNo <= MAX_STREAM_RETRIES) {
+                    if (attemptNo > attempt) {
+                        com.dparadox.hibiki.data.AppLog.info(
+                            "Player",
+                            "Stream failed, re-resolve attempt " +
+                                "$attemptNo of $MAX_STREAM_RETRIES"
+                        )
+                        kotlinx.coroutines.delay(1_500L * (attemptNo - 1))
+                        handler.post { retryAttempts = attemptNo }
+                        InnertubeClient.reportPlaybackFailure(onlineVideoId)
+                    }
+                    stream = try {
+                        withTimeoutOrNull(30_000) {
+                            InnertubeClient.streamUrl(
+                                onlineVideoId,
+                                OnlineAuthStore.current(),
+                                OnlineStsStore.currentOrFallback()
+                            )
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
+                    attemptNo++
+                }
+                // ExoPlayer may only be touched on the main
+                // thread, reads included, so the checks and
+                // the swap both run inside this post.
+                handler.post {
+                    streamRetryInFlight = false
+                    val p = exoPlayer ?: return@post
+                    // The user may have skipped or tapped
+                    // another song while the retry ran.
+                    if (p.currentMediaItem?.mediaId != erroringId ||
+                        p.currentMediaItemIndex != erroringIndex
+                    ) return@post
+                    if (stream == null) {
+                        com.dparadox.hibiki.data.AppLog.error(
+                            "Player",
+                            "All $MAX_STREAM_RETRIES re-resolves " +
+                                "failed"
+                        )
+                        attemptJioSaavnThenSkip()
+                        return@post
+                    }
+                    // The fresh URL may be a different
+                    // format than the dead one: its cache
+                    // key must follow the new format, or
+                    // cached ranges of the old file would
+                    // be served as the new file (0.5.61).
+                    val newUri = android.net.Uri.parse(stream.url)
+                    val replacementBuilder = erroring.buildUpon()
+                        .setUri(newUri)
+                    val newKey = erroringId?.let {
+                        streamCacheKey(it, newUri)
+                    }
+                    if (newKey != null) {
+                        replacementBuilder.setCustomCacheKey(newKey)
+                    }
+                    val replacement = replacementBuilder.build()
+                    // Read before the swap: the user may have
+                    // sought again while the retry ran.
+                    val resumeAt = p.currentPosition
+                        .takeIf { it > 0L } ?: erroringPosition
+                    p.replaceMediaItem(erroringIndex, replacement)
+                    p.seekTo(erroringIndex, resumeAt)
+                    p.prepare()
+                    if (wasPlaying) p.play() else p.pause()
+                    consecutivePlayerErrors = 0
+                    com.dparadox.hibiki.data.AppLog.success(
+                        "Player", "Re-resolve worked, playback resumed"
+                    )
+                    HibikiWidgets.refreshAll(this@PlaybackService)
+                }
+            }
+            HibikiWidgets.refreshAll(this@PlaybackService)
+            return
+        }
+        // Online item whose re-resolve budget is already
+        // spent: JioSaavn last resort before the skip.
+        // Device/downloaded files skip exactly as before.
+        if (onlineVideoId != null) {
+            attemptJioSaavnThenSkip()
+        } else {
+            skipToNext()
+        }
+        HibikiWidgets.refreshAll(this@PlaybackService)
+    }
+
+    /**
+     * Bottom popup (0.5.74), shown ~3 s when the JioSaavn
+     * fallback takes over a song YouTube could not fetch.
+     */
+    private fun showJioSaavnPopup() {
+        val popup = android.widget.Toast.makeText(
+            this,
+            "This song couldn't be fetched from YouTube, " +
+                "so we are playing it from JioSaavn",
+            android.widget.Toast.LENGTH_LONG
+        )
+        popup.setGravity(
+            android.view.Gravity.BOTTOM or
+                android.view.Gravity.CENTER_HORIZONTAL,
+            0, 180
+        )
+        popup.show()
     }
 
     private val dspEqProcessor = DspEqAudioProcessor()
@@ -218,6 +741,9 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        StatsStore.init(this)
+        com.dparadox.hibiki.data.AppLog.init(this)
+        StreamCache.init(this)
         EqualizerManager.init(this)
         VisualizerSettingsStore.init(this)
         FloatingVisualizer.init(this)
@@ -251,25 +777,71 @@ class PlaybackService : MediaSessionService() {
             .setWakeMode(C.WAKE_MODE_NETWORK)
             // Online audio is fetched in short ranges (see
             // ChunkedStreamDataSource); local files are unaffected.
+            // Streamed songs go through the temporary cache
+            // (StreamCache): the loader fetches ahead while the
+            // song plays and the fetched ranges are remembered
+            // until the song ends, so seeking forward lands on
+            // already-loaded audio. Chunk-by-chunk range fetching
+            // is unchanged underneath; local files bypass the cache.
             .setMediaSourceFactory(
                 VideoMergeSourceFactory(
                     androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
-                    androidx.media3.datasource.DefaultDataSource.Factory(
-                        this,
-                        ChunkedStreamDataSource.Factory(
-                            androidx.media3.datasource.DefaultHttpDataSource.Factory()
-                                .setAllowCrossProtocolRedirects(true)
-                        )
+                        StreamCache.dataSourceFactory(this)
+                    ).setLoadErrorHandlingPolicy(
+                        // 0.5.71: Media3's default policy RETRIES
+                        // a 403 load with backoff — the chunk
+                        // layer failed fast and blacklisted the
+                        // client, but the loader kept re-opening
+                        // the same dead URL at the same byte for
+                        // minutes. A 4xx (except 408/429) is a
+                        // dead URL: no loader retry, error goes
+                        // straight to the in-place re-resolve.
+                        object : androidx.media3.exoplayer.upstream
+                            .DefaultLoadErrorHandlingPolicy() {
+                            override fun getRetryDelayMsFor(
+                                loadErrorInfo: androidx.media3.exoplayer
+                                    .upstream.LoadErrorHandlingPolicy
+                                    .LoadErrorInfo
+                            ): Long {
+                                val http = generateSequence(
+                                    loadErrorInfo.exception as Throwable
+                                ) { it.cause }.filterIsInstance<
+                                    androidx.media3.datasource.HttpDataSource
+                                        .InvalidResponseCodeException>()
+                                    .firstOrNull()?.responseCode
+                                if (http != null && http in 400..499 &&
+                                    http != 408 && http != 429
+                                ) {
+                                    if (http == 403) {
+                                        InnertubeClient
+                                            .reportClientMedia403(
+                                                loadErrorInfo.loadEventInfo
+                                                    .dataSpec.uri
+                                                    .getQueryParameter("c")
+                                            )
+                                    }
+                                    return C.TIME_UNSET
+                                }
+                                return super.getRetryDelayMsFor(loadErrorInfo)
+                            }
+                        }
                     )
                 )
-                )
             )
-            // Start after half a second of audio; keep 30 s behind
-            // so skipping back needs no reload.
+            // Start after half a second of audio. Load as far
+            // ahead as possible while playing (up to 10 minutes,
+            // capped by a 64 MB in-memory target so video cannot
+            // balloon RAM; a normal song fits whole), and keep
+            // 60 s behind so skipping back needs no reload.
             .setLoadControl(
                 androidx.media3.exoplayer.DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(30_000, 120_000, 500, 1_500)
-                    .setBackBuffer(30_000, true)
+                    .setBufferDurationsMs(30_000, 600_000, 500, 1_500)
+                    .setTargetBufferBytes(64 * 1024 * 1024)
+                    // Time wins over the byte cap: keep loading
+                    // ahead for the full 10 minutes so a seek
+                    // forward lands on cached audio (0.5.61).
+                    .setPrioritizeTimeOverSizeThresholds(true)
+                    .setBackBuffer(60_000, true)
                     .build()
             )
             .build()
@@ -289,26 +861,6 @@ class PlaybackService : MediaSessionService() {
                 VideoSwitch.onVideoSize(
                     videoSize.width, videoSize.height, videoSize.pixelWidthHeightRatio
                 )
-            }
-        })
-
-        // Temporary speed check: how long the audio took to load.
-        player.addListener(object : androidx.media3.common.Player.Listener {
-            private var startMs = 0L
-            override fun onMediaItemTransition(
-                item: androidx.media3.common.MediaItem?, reason: Int
-            ) {
-                val online = item?.localConfiguration?.uri?.scheme?.startsWith("http") == true
-                startMs = if (online) android.os.SystemClock.elapsedRealtime() else 0L
-            }
-            override fun onPlaybackStateChanged(state: Int) {
-                if (state != androidx.media3.common.Player.STATE_READY || startMs == 0L) return
-                val ms = android.os.SystemClock.elapsedRealtime() - startMs
-                startMs = 0L
-                android.widget.Toast.makeText(
-                    this@PlaybackService, "Audio ${ms / 100 / 10.0}s",
-                    android.widget.Toast.LENGTH_SHORT
-                ).show()
             }
         })
 
@@ -372,6 +924,17 @@ class PlaybackService : MediaSessionService() {
                     // (AUTO/REPEAT transition) reset it instead.
                     EqualizerManager.attach(player.audioSessionId)
                 }
+                if (playbackState == Player.STATE_ENDED) {
+                    // Song finished: its temporary cache goes too.
+                    val endedSongId = cachedSongId
+                    handler.postDelayed({
+                        if (exoPlayer?.playbackState == Player.STATE_ENDED &&
+                            cachedSongId == endedSongId
+                        ) {
+                            StreamCache.removeSong(endedSongId)
+                        }
+                    }, 1_000L)
+                }
                 if (playbackState == Player.STATE_ENDED &&
                     HibikiPrefs(this@PlaybackService).sleepAtEndOfSong()
                 ) {
@@ -385,6 +948,31 @@ class PlaybackService : MediaSessionService() {
                 playWhenReady: Boolean,
                 reason: Int
             ) {
+                // 0.5.60 auto-pause guard. ExoPlayer pauses on
+                // permanent audio-focus loss and never resumes,
+                // even when the interrupter was only momentary
+                // (a short sound from another app classified as a
+                // permanent loss): the song just stops and waits
+                // for a manual resume. Arm one delayed check: if
+                // nothing is using audio any more, resume. A user
+                // pause, a headset unplug (becoming noisy) or
+                // another app actually playing music never
+                // auto-resumes.
+                when {
+                    playWhenReady -> {
+                        focusLossResumeArmed = false
+                        handler.removeCallbacks(focusLossResumeCheck)
+                    }
+                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS -> {
+                        focusLossResumeArmed = true
+                        handler.removeCallbacks(focusLossResumeCheck)
+                        handler.postDelayed(focusLossResumeCheck, 4_000L)
+                    }
+                    else -> {
+                        focusLossResumeArmed = false
+                        handler.removeCallbacks(focusLossResumeCheck)
+                    }
+                }
                 if (!playWhenReady &&
                     reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM &&
                     HibikiPrefs(this@PlaybackService).sleepAtEndOfSong()
@@ -427,132 +1015,7 @@ class PlaybackService : MediaSessionService() {
                 // instead of stalling the queue in error state.
                 // Cap consecutive skips so an all-broken queue
                 // pauses instead of looping forever.
-                consecutivePlayerErrors++
-                val wasPlaying = player.playWhenReady
-                // Skip to the next item (the old behaviour), used
-                // only when the in-place retry below cannot save
-                // this item.
-                fun skipToNext() {
-                    if (player.hasNextMediaItem() &&
-                        consecutivePlayerErrors <= player.mediaItemCount
-                    ) {
-                        // Mark before seeking: the resulting transition
-                        // must re-arm (not cancel) end-of-song sleep.
-                        errorSkipInProgress = true
-                        player.seekToNextMediaItem()
-                        player.prepare()
-                        // Only resume if it was playing: a paused
-                        // restore hitting a deleted file must not
-                        // suddenly start audible playback.
-                        if (wasPlaying) player.play() else player.pause()
-                    } else {
-                        // No skip, so no media-item transition is
-                        // coming to clear this: a stale flag would
-                        // make the next manual transition look like
-                        // an error skip (sleep timer re-armed instead
-                        // of cancelled). Clear it here.
-                        errorSkipInProgress = false
-                        player.pause()
-                    }
-                }
-                // 0.5.39 — IN-PLACE RETRY (Metrolist's
-                // reportPlaybackFailure + refresh): an Online
-                // item whose stream URL just failed (dead /
-                // expired / 403 URL from the resolver race) is
-                // re-resolved ONCE, in place, with the client
-                // that produced the dead URL excluded — the
-                // player then plays the SAME song instead of
-                // silently moving on to another one. This is
-                // the fix for "tapped song doesn't play, but
-                // pressing Next plays it": Next worked because
-                // it re-resolved; now the retry happens
-                // automatically, in place, and the tapped song
-                // stays the current song. A downloaded / device
-                // file, or a second failure on the same item,
-                // skips as before — a broken file must never
-                // retry forever.
-                val erroring = player.currentMediaItem
-                val erroringId = erroring?.mediaId
-                val erroringIndex = player.currentMediaItemIndex
-                // Where the listener was (or had just sought to).
-                val erroringPosition = player.currentPosition
-                val onlineVideoId = erroringId?.toLongOrNull()
-                    ?.takeIf { OnlineId.isOnlineId(it) }
-                    ?.let { OnlineTrackRegistry.trackForId(it)?.videoId }
-                if (onlineVideoId != null && retryingMediaId != erroringId) {
-                    retryingMediaId = erroringId
-                    // Tell the resolver the URL died: evict the
-                    // cached URL and exclude its client, so the
-                    // re-resolve below cannot hand back the
-                    // same dead URL.
-                    InnertubeClient.reportPlaybackFailure(onlineVideoId)
-                    retryScope.launch {
-                        // Bounded: the old 6 s cap was shorter
-                        // than a single slow resolve (a healthy
-                        // one lands in <1 s, a slow one can take
-                        // 30 s), so the retry almost always
-                        // expired and the player skipped to the
-                        // next song — the user saw "my tap
-                        // didn't play, something else played".
-                        // 0.5.40: 30 s (Metrolist's refresh uses
-                        // the full resolve timeout); a retry that
-                        // still cannot answer falls through to
-                        // the skip below instead of leaving the
-                        // player paused in error state.
-                        // 0.5.41: the resolve can still throw
-                        // (auth / sts read, a cancelled flight) —
-                        // an uncaught throw here kills the service
-                        // process, i.e. the app, mid-playback. A
-                        // failed retry falls through to the skip
-                        // below instead.
-                        val stream = try {
-                            withTimeoutOrNull(30_000) {
-                                InnertubeClient.streamUrl(
-                                    onlineVideoId,
-                                    OnlineAuthStore.current(),
-                                    OnlineStsStore.currentOrFallback()
-                                )
-                            }
-                        } catch (e: kotlinx.coroutines.CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            null
-                        }
-                        // ExoPlayer may only be touched on the main
-                        // thread, reads included, so the checks and
-                        // the swap both run inside this post.
-                        handler.post {
-                            val p = exoPlayer ?: return@post
-                            // The user may have skipped or tapped
-                            // another song while the retry ran.
-                            if (p.currentMediaItem?.mediaId != erroringId ||
-                                p.currentMediaItemIndex != erroringIndex
-                            ) return@post
-                            if (stream == null) {
-                                // Retry failed too: skip.
-                                skipToNext()
-                                return@post
-                            }
-                            val replacement = erroring.buildUpon()
-                                .setUri(android.net.Uri.parse(stream.url))
-                                .build()
-                            // Read before the swap: the user may have
-                            // sought again while the retry ran.
-                            val resumeAt = p.currentPosition
-                                .takeIf { it > 0L } ?: erroringPosition
-                            p.replaceMediaItem(erroringIndex, replacement)
-                            p.seekTo(erroringIndex, resumeAt)
-                            p.prepare()
-                            if (wasPlaying) p.play() else p.pause()
-                            consecutivePlayerErrors = 0
-                            HibikiWidgets.refreshAll(this@PlaybackService)
-                        }
-                    }
-                    HibikiWidgets.refreshAll(this@PlaybackService)
-                    return
-                }
-                skipToNext()
-                HibikiWidgets.refreshAll(this@PlaybackService)
+                handleStreamFailure(player, error)
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -568,7 +1031,62 @@ class PlaybackService : MediaSessionService() {
                 // A retry belongs to one item only: once playback
                 // has moved to a different item, that item may
                 // retry again if it fails later.
-                if (mediaItem?.mediaId != retryingMediaId) retryingMediaId = null
+                if (mediaItem?.mediaId != retryingMediaId) {
+                    retryingMediaId = null
+                    retryAttempts = 0
+                }
+                if (mediaItem?.mediaId != jioSaavnTriedMediaId) {
+                    jioSaavnTriedMediaId = null
+                }
+                // Temporary stream cache: leaving a song deletes
+                // its cached ranges (delayed a little so the old
+                // source has closed; re-checked so coming straight
+                // back to the same song keeps its cache).
+                val newSongId = mediaItem?.mediaId
+                val oldSongId = cachedSongId
+                if (oldSongId != null && oldSongId != newSongId) {
+                    handler.postDelayed({
+                        if (cachedSongId != oldSongId) {
+                            StreamCache.removeSong(oldSongId)
+                        }
+                    }, 3_000L)
+                }
+                if (newSongId != null) cachedSongId = newSongId
+                // Stats genuine play (0.5.74): arm a pending
+                // count; the service tick counts it only after
+                // real playing time. A same-id playlist change
+                // (re-resolve swap, video swap) does not re-arm
+                // unless playback restarted near zero (the user
+                // replayed the song), so swaps never recount
+                // and replays always can.
+                val statsPlayer = exoPlayer
+                if (mediaItem != null &&
+                    statsPlayer?.playWhenReady == true
+                ) {
+                    val restarted = (statsPlayer.currentPosition) < 3_000L
+                    val rearm = mediaItem.mediaId != pendingPlayMediaId &&
+                        (reason !=
+                            Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED ||
+                            restarted)
+                    if (rearm) {
+                        pendingPlayMediaId = mediaItem.mediaId
+                        pendingPlayTitle = mediaItem.mediaMetadata
+                            .title?.toString().orEmpty()
+                        pendingPlayArtist = mediaItem.mediaMetadata
+                            .artist?.toString().orEmpty()
+                        pendingPlayMs = 0L
+                        val duration = statsPlayer.duration
+                        pendingPlayThresholdMs = if (duration > 0L) {
+                            minOf(10_000L, duration / 2)
+                                .coerceAtLeast(2_000L)
+                        } else {
+                            10_000L
+                        }
+                    }
+                } else if (mediaItem == null) {
+                    pendingPlayMediaId = null
+                    pendingPlayMs = 0L
+                }
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
                     reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
                 ) {
@@ -936,6 +1454,9 @@ class PlaybackService : MediaSessionService() {
                 MediaItem.Builder()
                     .setMediaId(item.mediaId)
                     .setUri(android.net.Uri.parse(item.uri))
+                    .setCustomCacheKey(
+                        streamCacheKey(item.mediaId, android.net.Uri.parse(item.uri))
+                    )
                     .setMediaMetadata(
                         MediaMetadata.Builder()
                             .setTitle(item.title)
@@ -994,6 +1515,11 @@ class PlaybackService : MediaSessionService() {
         // The persisted queue itself is deliberately kept: widget
         // play/next/previous restores it into the next service.
         persistQueueState(itemsMayHaveChanged = false)
+        // Playback is ending: the temporary cache goes with it.
+        StreamCache.removeSong(cachedSongId)
+        cachedSongId = null
+        focusLossResumeArmed = false
+        handler.removeCallbacks(focusLossResumeCheck)
         handler.removeCallbacks(serviceTick)
         retryScope.cancel()
         // The persisted sleep timer is deliberately left in prefs:
@@ -1024,6 +1550,9 @@ class PlaybackService : MediaSessionService() {
         private const val LOCK_CHANNEL_ID = "hibiki_lock_visualizer_silent"
         private const val LOCK_NOTIFICATION_ID = 2001
         private const val TICK_MS = 2_000L
+
+        /** In-place stream re-resolves per song visit (0.5.60). */
+        private const val MAX_STREAM_RETRIES = 6
 
         /** Persist position every Nth 2s tick while playing (~10s). */
         private const val POSITION_PERSIST_EVERY_TICKS = 5

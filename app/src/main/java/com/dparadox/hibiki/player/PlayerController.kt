@@ -243,6 +243,9 @@ class PlayerController(private val context: Context) {
             MediaItem.Builder()
                 .setMediaId(item.mediaId)
                 .setUri(android.net.Uri.parse(item.uri))
+                .setCustomCacheKey(
+                    streamCacheKey(item.mediaId, android.net.Uri.parse(item.uri))
+                )
                 .setMediaMetadata(
                     MediaMetadata.Builder()
                         .setTitle(item.title)
@@ -387,6 +390,7 @@ class PlayerController(private val context: Context) {
     private fun mediaItemFor(song: Song): MediaItem = MediaItem.Builder()
         .setMediaId(song.id.toString())
         .setUri(song.uri)
+        .setCustomCacheKey(streamCacheKey(song.id.toString(), song.uri))
         .setMediaMetadata(
             MediaMetadata.Builder()
                 .setTitle(song.title)
@@ -569,7 +573,7 @@ class PlayerController(private val context: Context) {
         val index = c.currentMediaItemIndex
         val item = c.currentMediaItem ?: return
         val uri = item.localConfiguration?.uri ?: return
-        val wasPlaying = c.isPlaying
+        val wasPlaying = c.playWhenReady
         val position = c.currentPosition
         val duration = c.duration.takeIf { it > 0 } ?: 0L
         if (duration > 12 * 60_000L) {
@@ -627,7 +631,7 @@ class PlayerController(private val context: Context) {
             c.getMediaItemAt(index).mediaId == original.mediaId) {
             val duration = c.duration.takeIf { it > 0 } ?: 0L
             val position = c.currentPosition
-            val wasPlaying = c.isPlaying
+            val wasPlaying = c.playWhenReady
             c.replaceMediaItem(index, original)
             c.prepare()
             if (duration > 0) c.seekTo(index, (duration - position).coerceAtLeast(0L))

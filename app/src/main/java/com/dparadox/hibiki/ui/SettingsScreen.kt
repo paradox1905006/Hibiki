@@ -35,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CreateNewFolder
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -112,11 +114,12 @@ import java.util.Locale
  * The 8 Settings categories (2026-12-26 redesign): the long single
  * scroll is now a short menu, each row opening its own compact page.
  * Launcher icon lives inside Companion (it's per-character), so the
- * page count matches the 8 categories asked for: Companion,
- * Appearance, Visualizer, Lock, Widgets, Library, Updates, About.
+ * page count matches the categories asked for: Companion,
+ * Stats, Appearance, Visualizer, Lock, Widgets, Library,
+ * Updates, About.
  */
 private enum class SettingsPage {
-    ROOT, COMPANION, APPEARANCE, VISUALIZER, LOCK, WIDGETS, LIBRARY, UPDATES, ABOUT
+    ROOT, COMPANION, STATS, APPEARANCE, VISUALIZER, LOCK, WIDGETS, LIBRARY, UPDATES, LOGS, ABOUT
 }
 
 private data class SettingsCategory(
@@ -130,6 +133,10 @@ private val settingsCategories = listOf(
     SettingsCategory(
         SettingsPage.COMPANION, "Companion",
         "Character, waifu theme, launcher icon", Icons.Filled.Face
+    ),
+    SettingsCategory(
+        SettingsPage.STATS, "Stats",
+        "Listening time and most played song", Icons.Filled.BarChart
     ),
     SettingsCategory(
         SettingsPage.APPEARANCE, "Appearance",
@@ -154,6 +161,10 @@ private val settingsCategories = listOf(
     SettingsCategory(
         SettingsPage.UPDATES, "Updates",
         "Check for updates", Icons.Filled.SystemUpdate
+    ),
+    SettingsCategory(
+        SettingsPage.LOGS, "Logs",
+        "App events, errors and retries", Icons.Filled.List
     ),
     SettingsCategory(
         SettingsPage.ABOUT, "About",
@@ -304,12 +315,14 @@ private fun SettingsSubPage(
                 SettingsHeader("Launcher icon")
                 LauncherIconSection()
             }
+            SettingsPage.STATS -> StatsSettingsSection()
             SettingsPage.APPEARANCE -> AppearanceSettingsSection()
             SettingsPage.VISUALIZER -> VisualizerSettingsSection()
             SettingsPage.LOCK -> LockScreenToggle()
             SettingsPage.WIDGETS -> WidgetSettingsSection()
             SettingsPage.LIBRARY -> LibrarySettingsSection()
             SettingsPage.UPDATES -> UpdateSettingsSection()
+            SettingsPage.LOGS -> LogsSettingsSection()
             SettingsPage.ABOUT -> AboutSettingsSection()
             SettingsPage.ROOT -> {}
         }
@@ -417,8 +430,21 @@ private fun AboutSettingsSection() {
             .liquidGlass(RoundedCornerShape(22.dp))
     ) {
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            // Version always from the installed app info,
+            // never hardcoded (0.5.68: About showed 0.5.59
+            // while 0.5.67 was installed).
+            val appVersion = remember {
+                try {
+                    context.packageManager
+                        .getPackageInfo(context.packageName, 0)
+                        .versionName ?: ""
+                } catch (e: Exception) {
+                    ""
+                }
+            }
             Text(
-                text = "Hibiki 0.5.59",
+                text = if (appVersion.isBlank()) "Hibiki"
+                else "Hibiki $appVersion",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold
             )
@@ -1766,6 +1792,55 @@ fun LibrarySettingsSection() {
                     }
                 }
             }
+        }
+    }
+    Spacer(Modifier.height(14.dp))
+    // JioSaavn last-resort fallback (0.5.74).
+    var jioSaavnFallback by remember {
+        mutableStateOf(
+            HibikiPrefs(context).jioSaavnFallbackEnabled()
+        )
+    }
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = glassCardColor(
+                MaterialTheme.colorScheme.surfaceVariant
+                    .copy(alpha = 0.55f)
+            )
+        ),
+        modifier = Modifier.fillMaxWidth()
+            .liquidGlass(RoundedCornerShape(22.dp))
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(
+                horizontal = 16.dp, vertical = 14.dp
+            )
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "JioSaavn fallback",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "If a song cannot be fetched from " +
+                        "YouTube Music, play the same song " +
+                        "from JioSaavn instead of skipping it.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = jioSaavnFallback,
+                onCheckedChange = {
+                    jioSaavnFallback = it
+                    HibikiPrefs(context)
+                        .setJioSaavnFallbackEnabled(it)
+                }
+            )
         }
     }
 }

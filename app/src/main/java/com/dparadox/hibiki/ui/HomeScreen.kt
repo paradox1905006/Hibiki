@@ -81,6 +81,7 @@ import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -657,6 +658,12 @@ fun HomeScreen(
                     placeholder = { Text("Search songs, artists, albums") },
                     singleLine = true,
                     shape = RoundedCornerShape(28.dp),
+                    // Transparent field container (0.5.62): the
+                    // glass wrapper behind it must show through.
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = Color.Transparent,
+                        unfocusedContainerColor = Color.Transparent
+                    ),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = {
                         // 0.5.35: hide the keyboard on submit so

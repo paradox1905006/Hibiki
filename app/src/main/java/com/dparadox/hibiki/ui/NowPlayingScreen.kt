@@ -321,7 +321,13 @@ fun NowPlayingScreen(
             var videoLoading by remember(videoId) { mutableStateOf(false) }
             // False greys the video button out.
             var videoAvailable by remember(videoId) { mutableStateOf(videoId != null) }
-            LaunchedEffect(videoId) {
+            // Re-check when sign-in state lands too: a check made
+            // with a half-loaded session must not grey the button
+            // for the rest of the song. hasVideo itself only
+            // answers false on a confirmed no-video (guest
+            // confirmation inside InnertubeClient); transient
+            // failures keep the button live.
+            LaunchedEffect(videoId, videoAuth.signedIn) {
                 if (videoId != null) {
                     videoAvailable = try {
                         com.dparadox.hibiki.data.InnertubeClient.hasVideo(videoId, videoAuth)
@@ -374,6 +380,8 @@ fun NowPlayingScreen(
                             videoContext, "Video: ${result.reason}", Toast.LENGTH_LONG
                         ).show()
                     } else {
+                        // It plays, so it exists: never grey after this.
+                        videoAvailable = true
                         VideoSwitch.start(
                             latestSongId?.toString().orEmpty(),
                             result.qualities,

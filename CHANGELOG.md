@@ -1,5 +1,88 @@
 # Changelog
 
+## 0.5.74
+
+- JioSaavn last-resort fallback: when a song cannot be fetched from YouTube Music at all (every stream client failed), Hibiki now looks for the same song on JioSaavn and plays it from there instead of skipping, with a short popup saying so. Matching is strict (title, artist and duration), so a weak match is never played. Can be turned off in Settings > Library.
+- Search suggestions while typing, from YouTube Music, with tap-to-search.
+- Stats now shows Top 5 songs and Top 5 artists, and play counting is fixed: a play counts after the song genuinely plays for a few seconds (never on resolve/retry), and replaying a song counts again instead of staying at 1 play forever.
+- Search relevance: the exact searched song, album or artist now comes first. User-upload results are no longer dropped, rows in unfamiliar shelf shapes are collected instead of lost, and the artist name no longer shows the row kind ("Song"/"Video").
+
+## 0.5.73
+
+- Media fetches now wear the exact user agent of the client that resolved the link (the VISIONOS variants used to share one), on every path: playback, video and downloads.
+- Four more paced fallback client profiles (iOS Producer iPhone/iPad, Samsung TV, Web Safari) join the stream chain with the same session-blacklist rules.
+- A refreshed visitorData is now saved and reused across restarts instead of being fetched again every session.
+
+## 0.5.72
+
+- Deep audit fixes: the buffering watchdog now measures real buffered progress (it could reset its own timer forever when a few seconds were already buffered, leaving a stuck song loading), and the resolved-stream cache eviction on a 403 now uses the same lock as cache reads/writes.
+
+## 0.5.71
+
+- A refused stream (HTTP 403) is no longer retried over and over at the same byte: the player now stops that load immediately, blacklists the client for the session, and re-resolves the song through a working client. Queued songs already resolved through a blacklisted client are swapped to a fresh link before they start.
+
+## 0.5.70
+
+- Final stream tuning from real logs: the reliable VISIONOS client gets a longer head start, the bot-checked VR client no longer joins every opening race (it is a paced fallback now), and the extra client profiles also run when the main clients answer with an HTTP error instead of giving up early. Fewer parallel requests means fewer robot checks and throttled first fetches.
+- The buffering watchdog now re-resolves after 12 seconds without progress (counting buffered progress too) instead of leaving a song stuck for 20.
+- Up Next preparation and lyrics prefetch no longer compete with the tapped song's first fetch; temporary speed-check toasts removed.
+
+## 0.5.69
+
+- Six more stream client profiles (iOS, Android Music, TV embedded, TV, Web Creator, Web) join as paced fallbacks when the main clients fail, each a full client identity with matching user agent. A profile that is bot-checked or whose media fetch is refused (HTTP 403) is blacklisted for the session, so the next song goes straight to a working client.
+- Stream requests reuse connections (keep-alive) instead of opening a fresh one every resolve.
+
+## 0.5.68
+
+- A stream client whose media fetch is refused (HTTP 403) is now blacklisted for the rest of the session: resolve, preload and the stream cache all skip it, its cached URLs are evicted, and the reliable VISIONOS client gets a head start in every resolve. No more repeated 403 at the same byte.
+- A song whose stream fails mid-playback now keeps re-resolving in place at the same position until all retries are spent, instead of pausing and silently shifting to the next song after one failed re-resolve. Skipping only happens after every retry fails, with a clear message.
+- Settings > About now shows the installed app version automatically instead of a hardcoded old version.
+
+## 0.5.66
+
+- The ANDROID_VR stream client is skipped for the rest of the session after its first bot-check refusal, instead of failing in every resolve and filling the log.
+- Queue songs resolve at a gentler pace so preparing Up Next no longer hammers YouTube while the tapped song is loading, and duplicate resolves for the same song always share one request.
+- Logs now show the real reason a stream fetch failed (HTTP status, byte position, client) and the player error behind each re-resolve.
+
+## 0.5.65
+
+- Online songs stuck loading at 0:00: the media fetch now uses the resolving client's user agent, hanging fetches time out in seconds, a 20-second buffering watchdog re-resolves with a different client (new ANDROID_VR fallback added), and a clear message shows if every retry fails instead of an endless spinner.
+- New Settings > Logs page: timestamped app events (stream resolve per client, playback retries, search, lyrics, downloads, sign-in), kept across restarts, with Copy all and Delete. Secrets are redacted before storing.
+
+## 0.5.64
+
+- Tapping a Stats graph bar no longer shows a pale box behind the column.
+
+## 0.5.63
+
+- Search tabs no longer show the previous search's albums or artists, switching tabs does not reload, and offline or failed searches say so instead of showing an empty list.
+- Lyrics prefetch retries on the next play if it failed (for example offline at song start) and skips the network when synced lyrics are already saved.
+- Reinstall download recovery runs in the background and a deleted download can no longer come back on the next start.
+
+## 0.5.62
+
+- Search results now come in Songs, Albums and Artists tabs, like YouTube Music. Tapping an album or artist opens its page.
+- Lyrics for an online song are fetched in the background as soon as it starts playing, so they are ready the moment you open Lyrics.
+- Stats graph bars are tappable: tap a day, week, month or year to see that period's listening detail.
+- Search bars are lighter and see-through, so the waifu background shows through.
+- Downloads in the Download/Hibiki folder are picked up again after a reinstall.
+
+## 0.5.61
+
+- Seek forward holds on the same song much longer instead of skipping to the next: the stream cache key now follows the exact format, so a re-resolved stream never mixes with cached ranges of a different format; the in-place retry budget refills after the song plays steadily, with more attempts and faster recovery from a dead stream URL.
+- Stats hero card is compact again, so the graphs and totals are visible right below it.
+
+## 0.5.60
+
+- Seek forward no longer skips the song: streamed songs load ahead while playing into a temporary cache (deleted when the song ends), failed ranges retry in place, and a dead stream is re-resolved up to three times at the same position before giving up.
+- New Stats page in Settings: listening time by day, week, month and year with graphs, audio/video and in-app/background totals, most active day and most played song. Counting starts with this update.
+- Video button no longer greys out after the audio loads when the song does have a video.
+- A momentary audio-focus interruption no longer leaves the song paused forever; playback resumes by itself when nothing else is using audio.
+
+## 0.5.59
+
+- Playback fix release.
+
 ## 0.5.58
 
 - Full screen video: double tap left or right to skip 10 seconds.

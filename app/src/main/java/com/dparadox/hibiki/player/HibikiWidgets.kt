@@ -531,6 +531,7 @@ abstract class HibikiWidgetProvider internal constructor(
         MediaItem.Builder()
             .setMediaId(item.mediaId)
             .setUri(Uri.parse(item.uri))
+            .setCustomCacheKey(streamCacheKey(item.mediaId, Uri.parse(item.uri)))
             .setMediaMetadata(
                 MediaMetadata.Builder()
                     .setTitle(item.title)

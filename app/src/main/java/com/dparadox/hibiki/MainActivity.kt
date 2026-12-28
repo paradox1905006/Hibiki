@@ -95,6 +95,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.dparadox.hibiki.audio.EqualizerManager
 import com.dparadox.hibiki.data.HibikiPrefs
+import com.dparadox.hibiki.data.StatsStore
 import com.dparadox.hibiki.data.MusicRepository
 import com.dparadox.hibiki.data.Song
 import com.dparadox.hibiki.data.CompanionStore
@@ -107,6 +108,8 @@ import com.dparadox.hibiki.data.ThemeSettingsStore
 import com.dparadox.hibiki.data.VisualizerSettingsStore
 import com.dparadox.hibiki.data.DownloadsStore
 import com.dparadox.hibiki.data.InnertubeClient
+import com.dparadox.hibiki.data.AppLog
+import com.dparadox.hibiki.data.JioSaavnFallback
 import com.dparadox.hibiki.data.LyricsRepository
 import com.dparadox.hibiki.data.OnlineAuthStore
 import com.dparadox.hibiki.data.OnlineStsStore
@@ -245,7 +248,23 @@ class MainActivity : ComponentActivity() {
         CompanionStore.init(this)
         WaifuThemeStore.init(this)
         PlaylistStore.init(this)
+        com.dparadox.hibiki.data.AppLog.init(this)
         OnlineAuthStore.init(this)
+        // 0.5.73: a visitorData refreshed inside the stream
+        // chain is persisted too, so the next process start
+        // reuses it instead of fetching the homepage again.
+        com.dparadox.hibiki.data.InnertubeClient
+            .onVisitorDataRefreshed = { fresh ->
+                OnlineAuthStore.updateVisitorData(applicationContext, fresh)
+            }
+        com.dparadox.hibiki.data.AppLog.info(
+            "Auth",
+            if (OnlineAuthStore.current().signedIn) {
+                "Signed in to YouTube Music"
+            } else {
+                "Guest mode (not signed in)"
+            }
+        )
         OnlineLikesStore.init(this)
         OnlineSubscriptionsStore.init(this)
         OnlineStsStore.init(this)
@@ -321,6 +340,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        // Stats: in-app time + foreground/background playback split.
+        StatsStore.init(this)
+        StatsStore.setAppForeground(true)
         // Hibiki is visible: hide the floating overlay so it doesn't
         // double up with the in-app bottom visualizer. Started/stopped
         // (not resumed/paused) so dialogs and multi-window focus loss
@@ -337,6 +359,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        StatsStore.setAppForeground(false)
         // User left Hibiki (home / other app / screen off): the overlay
         // may now show over other apps while music keeps playing.
         FloatingVisualizer.setAppForeground(false)
@@ -426,9 +449,6 @@ private fun HibikiApp(
     // publishes its sub-view back handler here; MainActivity's
     // BackHandler asks it first while the Online tab is showing.
     val onlineBackStack = remember { OnlineBackStack() }
-    // Downloads opened by a back press from Library (offline):
-    // a further back exits instead of looping to Library.
-    var downloadsOpenedByBack by remember { mutableStateOf(false) }
     var showEqUnsavedDialog by remember { mutableStateOf(false) }
     // Tab to return to when an overlay (Settings / Downloads /
     // Online login) closes: the tab that was showing when it
@@ -439,7 +459,6 @@ private fun HibikiApp(
     LaunchedEffect(showSettings) { if (showSettings) returnTab = tab }
     LaunchedEffect(showDownloads) {
         if (showDownloads) returnTab = tab
-        else downloadsOpenedByBack = false
     }
     LaunchedEffect(showOnlineLogin) { if (showOnlineLogin) returnTab = tab }
     // Where the user was heading when the unsaved-EQ dialog
@@ -785,6 +804,10 @@ private fun HibikiApp(
     // (epoch ms); 0 = downloaded file, never expires. Used by
     // the re-resolve LaunchedEffect below.
     val onlineStreamAges = remember { mutableStateMapOf<Long, Long>() }
+    // Resolving client (URL c=) per queued Online track, so a
+    // session-blacklisted client's queued URL is re-resolved
+    // before it starts instead of 403-ing (0.5.71).
+    val onlineStreamClients = remember { mutableStateMapOf<Long, String>() }
     // Guards the playOnlineTrack race: tapping two Online tracks
     // in quick succession starts two resolving coroutines; only
     // the newest generation may touch the queue, the older one
@@ -834,6 +857,48 @@ private fun HibikiApp(
     }
     LaunchedEffect(playerState.currentSongId) {
         recents = prefs.recents()
+    }
+    // Lyrics prefetch (0.5.62, §42): as soon as an online song
+    // starts playing, fetch its lyrics in the background (saved
+    // store), so tapping Lyrics shows them instantly with no
+    // fetch tap. Fresh per song, once per song per process;
+    // the sheet only ever reads the current song's lyrics.
+    val lyricsPrefetched = remember { mutableSetOf<Long>() }
+    LaunchedEffect(
+        playerState.currentSongId, playerState.isPlaying, currentSong?.id
+    ) {
+        val song = currentSong ?: return@LaunchedEffect
+        if (!playerState.isPlaying) return@LaunchedEffect
+        if (song.id != playerState.currentSongId) return@LaunchedEffect
+        if (com.dparadox.hibiki.data.LyricsRepository.videoIdFor(song) == null) {
+            return@LaunchedEffect
+        }
+        if (!lyricsPrefetched.add(song.id)) return@LaunchedEffect
+        // 0.5.70: let the song's first media fetch win the
+        // network first; lyrics are still ready long before
+        // anyone taps the Lyrics tab.
+        delay(3_000)
+        if (song.id != playerState.currentSongId) {
+            lyricsPrefetched.remove(song.id)
+            return@LaunchedEffect
+        }
+        try {
+            // Synced lyrics already saved: nothing to prefetch.
+            val local = com.dparadox.hibiki.data.LyricsRepository
+                .loadLocal(context, song)
+            if (local?.isSynced != true) {
+                val result = com.dparadox.hibiki.data.LyricsRepository
+                    .fetchFromSource(context, song)
+                // Failure (e.g. offline at song start) must not
+                // block a retry on the next play of this song.
+                if (result.isFailure) lyricsPrefetched.remove(song.id)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            lyricsPrefetched.remove(song.id)
+            throw e
+        } catch (e: Exception) {
+            lyricsPrefetched.remove(song.id)
+        }
     }
     fun toast(message: String) {
         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
@@ -974,6 +1039,9 @@ private fun HibikiApp(
                 val stream = result.stream ?: return null to result.detail
                 val song = candidate.toSong(stream.url)
                 onlineStreamAges[song.id] = System.currentTimeMillis()
+                android.net.Uri.parse(stream.url)
+                    .getQueryParameter("c")
+                    ?.let { onlineStreamClients[song.id] = it }
                 return song to null
             }
 
@@ -987,13 +1055,62 @@ private fun HibikiApp(
             // to A (the "tap doesn't play, goes back to the
             // previous song" bug).
             if (generation != onlinePlayGeneration) return@launch
-            val resolveStart = android.os.SystemClock.elapsedRealtime()
-            val (firstSong, firstFailure) = resolveOne(track)
-            // Temporary speed check: how long the link took.
-            if (generation == onlinePlayGeneration) {
-                toast("Link ${(android.os.SystemClock.elapsedRealtime() - resolveStart) / 100 / 10.0}s")
-            }
+            val (resolvedSong, firstFailure) = resolveOne(track)
             if (generation != onlinePlayGeneration) return@launch
+            var firstSong = resolvedSong
+            // 0.5.74 JioSaavn last resort: YouTube could not
+            // fetch the tapped song at all (every client
+            // failed). Play the same song from JioSaavn
+            // instead of only toasting the failure. The
+            // loading title stays up during the search.
+            if (firstSong == null &&
+                prefs.jioSaavnFallbackEnabled()
+            ) {
+                AppLog.info(
+                    "JioSaavn",
+                    "YouTube fetch failed, trying JioSaavn " +
+                        "fallback for ${track.title}"
+                )
+                val match = withTimeoutOrNull(20_000) {
+                    JioSaavnFallback.find(
+                        track.title, track.artist,
+                        track.durationMs
+                    )
+                }
+                if (generation != onlinePlayGeneration) {
+                    return@launch
+                }
+                if (match != null) {
+                    val song = track.toSong(match.url)
+                    onlineStreamAges[song.id] =
+                        System.currentTimeMillis()
+                    firstSong = song
+                    AppLog.success(
+                        "JioSaavn",
+                        "Playing from JioSaavn: ${match.title} " +
+                            "by ${match.artist} " +
+                            "(match ${match.score})"
+                    )
+                    val popup = Toast.makeText(
+                        context,
+                        "This song couldn't be fetched from " +
+                            "YouTube, so we are playing it " +
+                            "from JioSaavn",
+                        Toast.LENGTH_LONG
+                    )
+                    popup.setGravity(
+                        android.view.Gravity.BOTTOM or
+                            android.view.Gravity.CENTER_HORIZONTAL,
+                        0, 180
+                    )
+                    popup.show()
+                } else {
+                    AppLog.error(
+                        "JioSaavn",
+                        "No confident match for ${track.title}"
+                    )
+                }
+            }
             // The tapped track has an answer now — good or bad —
             // so the loading state clears either way. A
             // superseded generation clears it too: the newer tap
@@ -1007,7 +1124,8 @@ private fun HibikiApp(
                 }
                 return@launch
             }
-            controller.playQueue(listOf(firstSong), 0)
+            val songToPlay = firstSong
+            controller.playQueue(listOf(songToPlay), 0)
             showNowPlaying = true
             // STAY GUARD (0.5.39, bug 2): the tapped song must
             // actually BECOME the current song. If the queue
@@ -1024,8 +1142,8 @@ private fun HibikiApp(
                 delay(2_500)
                 if (generation != onlinePlayGeneration) return@launch
                 val nowId = controller.currentSongIdNow()
-                if (nowId != firstSong.id && nowId == previousSongId) {
-                    controller.playQueue(listOf(firstSong), 0)
+                if (nowId != songToPlay.id && nowId == previousSongId) {
+                    controller.playQueue(listOf(songToPlay), 0)
                 }
             }
 
@@ -1042,7 +1160,17 @@ private fun HibikiApp(
             for ((index, candidate) in rest.withIndex()) {
                 // The next song is prepared at once; the others wait
                 // so they do not compete with the song now loading.
-                if (index == 1) delay(5_000) else if (index > 1) delay(300)
+                // 0.5.66: pace the queue resolves (was 300 ms).
+                // Resolving the whole shelf back-to-back hammered
+                // YouTube while the tapped song was still loading
+                // its first bytes — the same burst pattern that
+                // earns bot checks and throttled first fetches.
+                // 0.5.70: even the next song waits 1.5 s so its
+                // resolve never competes with the tapped song's
+                // first media fetch.
+                if (index == 0) delay(1_500)
+                else if (index == 1) delay(5_000)
+                else delay(1_500)
                 if (generation != onlinePlayGeneration) return@launch
                 val (song, _) = resolveOne(candidate)
                 if (song != null) controller.addToQueue(song)
@@ -1126,6 +1254,9 @@ private fun HibikiApp(
                     }
                     track.toSong(stream.url).also {
                         onlineStreamAges[it.id] = System.currentTimeMillis()
+                        android.net.Uri.parse(stream.url)
+                            .getQueryParameter("c")
+                            ?.let { c -> onlineStreamClients[it.id] = c }
                     }
                 }
                 if (next) controller.playNext(song) else controller.addToQueue(song)
@@ -1148,34 +1279,57 @@ private fun HibikiApp(
      * and never re-resolved.
      */
     LaunchedEffect(playerState.currentIndex, playerState.queue.size) {
-        val nextIndex = playerState.currentIndex + 1
-        if (nextIndex !in playerState.queue.indices) return@LaunchedEffect
-        val nextId = playerState.queue[nextIndex].songId ?: return@LaunchedEffect
-        if (!OnlineId.isOnlineId(nextId)) return@LaunchedEffect
-        val resolvedAt = onlineStreamAges[nextId] ?: return@LaunchedEffect
-        if (resolvedAt == 0L) return@LaunchedEffect // downloaded file
-        if (System.currentTimeMillis() - resolvedAt < ONLINE_STREAM_MAX_AGE_MS) {
+        // Poll while this next item is next: its client can be
+        // blacklisted mid-song (403 on the current track), and
+        // the already-resolved queued URL must then be swapped
+        // before it starts, not left to 403 (0.5.71).
+        while (true) {
+            val nextIndex = playerState.currentIndex + 1
+            if (nextIndex !in playerState.queue.indices) return@LaunchedEffect
+            val nextId = playerState.queue[nextIndex].songId
+                ?: return@LaunchedEffect
+            if (!OnlineId.isOnlineId(nextId)) return@LaunchedEffect
+            val resolvedAt = onlineStreamAges[nextId]
+                ?: return@LaunchedEffect
+            if (resolvedAt == 0L) return@LaunchedEffect // downloaded
+            val blacklisted = InnertubeClient.isBlacklistedClient(
+                onlineStreamClients[nextId]
+            )
+            val expired = System.currentTimeMillis() - resolvedAt >=
+                ONLINE_STREAM_MAX_AGE_MS
+            if (!blacklisted && !expired) {
+                delay(5_000)
+                continue
+            }
+            val track = OnlineTrackRegistry.trackForId(nextId)
+                ?: return@LaunchedEffect
+            if (DownloadsStore.find(track.videoId) != null) {
+                return@LaunchedEffect
+            }
+            val stream = try {
+                InnertubeClient.streamUrl(
+                    track.videoId, OnlineAuthStore.current(),
+                    OnlineStsStore.currentOrFallback()
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+            if (stream == null) {
+                // Retry later; the in-place re-resolve in the
+                // service is the backstop if it still fails.
+                delay(15_000)
+                continue
+            }
+            onlineStreamAges[nextId] = System.currentTimeMillis()
+            android.net.Uri.parse(stream.url).getQueryParameter("c")
+                ?.let { onlineStreamClients[nextId] = it }
+                ?: onlineStreamClients.remove(nextId)
+            controller.replaceQueueItem(nextIndex, track.toSong(stream.url))
             return@LaunchedEffect
         }
-        val track = OnlineTrackRegistry.trackForId(nextId) ?: return@LaunchedEffect
-        if (DownloadsStore.find(track.videoId) != null) return@LaunchedEffect
-        // 0.5.41: an unguarded throw here used to crash the app
-        // out of this LaunchedEffect when the next queue item's
-        // stream had expired (the "play one more song" path).
-        val stream = try {
-            InnertubeClient.streamUrl(
-                track.videoId, OnlineAuthStore.current(),
-                OnlineStsStore.currentOrFallback()
-            )
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            null
-        } ?: return@LaunchedEffect
-        onlineStreamAges[nextId] = System.currentTimeMillis()
-        controller.replaceQueueItem(nextIndex, track.toSong(stream.url))
     }
-
     // Play request from the Device window: an online favourite /
     // recent tapped there. The track metadata comes from the
     // registry (persisted), so it survives even if the main
@@ -1341,7 +1495,6 @@ private fun HibikiApp(
                     if (OnlineConnectivity.isOnline(context)) {
                         tab = HibikiTab.ONLINE
                     } else {
-                        downloadsOpenedByBack = true
                         showDownloads = true
                     }
                 } else {
@@ -1357,7 +1510,6 @@ private fun HibikiApp(
                 if (OnlineConnectivity.isOnline(context)) {
                     tab = HibikiTab.ONLINE
                 } else {
-                    downloadsOpenedByBack = true
                     showDownloads = true
                 }
             }

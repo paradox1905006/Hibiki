@@ -18,6 +18,9 @@ package com.dparadox.hibiki.data
 import android.content.Context
 import android.net.Uri
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -70,6 +73,9 @@ data class DownloadedTrack(
 object DownloadsStore {
     private const val PREFS = "hibiki_downloads"
     private const val KEY_LIST = "downloads_json"
+    private const val KEY_IGNORED_URIS = "ignored_public_uris"
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var rescanned = false
     private const val CHUNK_BYTES = 1024L * 1024L
 
     private val _downloads = MutableStateFlow<List<DownloadedTrack>>(emptyList())
@@ -87,6 +93,116 @@ object DownloadsStore {
 
     fun init(context: Context) {
         _downloads.value = readAll(context)
+        // MediaStore query off the main thread, once per process.
+        if (!rescanned) {
+            rescanned = true
+            val appContext = context.applicationContext
+            scope.launch { rescanPublicDownloads(appContext) }
+        }
+    }
+
+    /**
+     * Re-add Download/Hibiki files after a reinstall (0.5.62):
+     * the public copies survive uninstall, but the prefs list
+     * does not. Query MediaStore for the folder and adopt any
+     * file not already listed (matched by public URI and by
+     * artist-title). Public names are "Artist - Title.ext", so
+     * adopted entries carry a synthetic local id; they play
+     * from the public URI like normal downloads.
+     */
+    private fun rescanPublicDownloads(context: Context) {
+        if (android.os.Build.VERSION.SDK_INT <
+            android.os.Build.VERSION_CODES.Q
+        ) return
+        runCatching {
+            val resolver = context.contentResolver
+            val collection =
+                android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val projection = arrayOf(
+                android.provider.MediaStore.Downloads._ID,
+                android.provider.MediaStore.Downloads.DISPLAY_NAME,
+                android.provider.MediaStore.Downloads.SIZE,
+                android.provider.MediaStore.Downloads.DATE_ADDED
+            )
+            val ignoredUris = context
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getStringSet(KEY_IGNORED_URIS, emptySet()) ?: emptySet()
+            val knownUris = _downloads.value.mapNotNull { it.publicUri }.toSet()
+            val knownNames = _downloads.value
+                .map { "${it.artist} - ${it.title}".lowercase() }.toSet()
+            val adopted = ArrayList<DownloadedTrack>()
+            resolver.query(
+                collection, projection,
+                "${android.provider.MediaStore.Downloads.RELATIVE_PATH} IN (?, ?)",
+                arrayOf("Download/Hibiki/", "Download/Hibiki"), null
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(
+                    android.provider.MediaStore.Downloads._ID
+                )
+                val nameCol = cursor.getColumnIndexOrThrow(
+                    android.provider.MediaStore.Downloads.DISPLAY_NAME
+                )
+                val sizeCol = cursor.getColumnIndexOrThrow(
+                    android.provider.MediaStore.Downloads.SIZE
+                )
+                val dateCol = cursor.getColumnIndexOrThrow(
+                    android.provider.MediaStore.Downloads.DATE_ADDED
+                )
+                while (cursor.moveToNext()) {
+                    val uri = android.content.ContentUris
+                        .withAppendedId(collection, cursor.getLong(idCol))
+                    if (uri.toString() in knownUris) continue
+                    if (uri.toString() in ignoredUris) continue
+                    val display = cursor.getString(nameCol) ?: continue
+                    val base = display.substringBeforeLast('.')
+                    if (base.lowercase() in knownNames) continue
+                    if (adopted.any {
+                            "${it.artist} - ${it.title}".lowercase() ==
+                                base.lowercase()
+                        }
+                    ) continue
+                    val ext = display.substringAfterLast('.', "")
+                        .lowercase()
+                    if (ext !in setOf("m4a", "opus", "webm", "mp3")) continue
+                    val artist = base.substringBefore(" - ", "")
+                    val title = base.substringAfter(" - ", base)
+                    adopted.add(
+                        DownloadedTrack(
+                            videoId = "local-" +
+                                uri.toString().hashCode().toUInt().toString(16),
+                            title = title.ifBlank { base },
+                            artist = artist,
+                            album = "",
+                            durationMs = 0L,
+                            fileName = display,
+                            sizeBytes = cursor.getLong(sizeCol),
+                            downloadedAtMs = cursor.getLong(dateCol) * 1000L,
+                            thumbnailUrl = null,
+                            publicUri = uri.toString()
+                        )
+                    )
+                }
+            }
+            if (adopted.isNotEmpty()) {
+                // Re-check against the live list: a download may
+                // have completed while the scan was running.
+                val current = _downloads.value
+                val fresh = adopted.filter { candidate ->
+                    current.none {
+                        it.publicUri == candidate.publicUri ||
+                            "${it.artist} - ${it.title}".lowercase() ==
+                            "${candidate.artist} - ${candidate.title}".lowercase()
+                    }
+                }
+                if (fresh.isNotEmpty()) {
+                    persist(
+                        context,
+                        (current + fresh)
+                            .sortedByDescending { it.downloadedAtMs }
+                    )
+                }
+            }
+        }
     }
 
     /** Cancel a running download. The partial file is kept for a later retry. */
@@ -160,6 +276,7 @@ object DownloadsStore {
         return out.sortedByDescending { it.downloadedAtMs }
     }
 
+    @Synchronized
     private fun persist(context: Context, list: List<DownloadedTrack>) {
         val array = JSONArray()
         for (track in list) {
@@ -282,6 +399,7 @@ object DownloadsStore {
                 .sortedByDescending { it.downloadedAtMs }
             persist(context, updated)
             _progress.value = _progress.value - track.videoId
+            AppLog.success("Download", "Downloaded ${track.title}")
             saved
         } catch (e: DownloadCancelledException) {
             cancelled.remove(track.videoId)
@@ -289,6 +407,7 @@ object DownloadsStore {
             throw e
         } catch (e: DownloadFailedException) {
             _progress.value = _progress.value - track.videoId
+            AppLog.error("Download", "Failed ${track.title}: ${e.message}")
             throw e
         } catch (e: CancellationException) {
             // Never swallow coroutine cancellation (a generic
@@ -384,9 +503,22 @@ object DownloadsStore {
     fun remove(context: Context, videoId: String) {
         val entry = find(videoId) ?: return
         File(downloadsDir(context), entry.fileName).delete()
-        entry.publicUri?.let {
-            // Fails after a reinstall (no longer the owner): keep going.
-            runCatching { context.contentResolver.delete(Uri.parse(it), null, null) }
+        entry.publicUri?.let { publicUri ->
+            // Fails after a reinstall (no longer the owner): keep
+            // going, but remember the URI so the rescan cannot
+            // resurrect an entry the user just deleted.
+            val deleted = runCatching {
+                context.contentResolver.delete(Uri.parse(publicUri), null, null)
+            }.getOrDefault(0)
+            if (deleted == 0) {
+                val prefs = context.getSharedPreferences(
+                    PREFS, Context.MODE_PRIVATE
+                )
+                val ignored = (prefs.getStringSet(
+                    KEY_IGNORED_URIS, emptySet()
+                ) ?: emptySet()) + publicUri
+                prefs.edit().putStringSet(KEY_IGNORED_URIS, ignored).apply()
+            }
         }
         File(downloadsDir(context), entry.fileName + ".part").delete()
         persist(context, _downloads.value.filter { it.videoId != videoId })
