@@ -7,7 +7,11 @@ bottom-wave visualizer, your offline device library — and an
 optional Online (YouTube Music) section. Hibiki means
 "resonance" — let it resonate.
 
-**Version 0.5.70** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
+Hibiki is **fully free, with no premium tier**. Online playback is
+**YouTube Music only**; offline playback is your device library and
+your downloads.
+
+**Version 0.5.74** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
 
 > Building with an AI model/agent? Read [AGENTS.md](AGENTS.md) first —
 > release build, R8 on, and V1+V2+V3 signing are mandatory.
@@ -33,6 +37,38 @@ optional Online (YouTube Music) section. Hibiki means
 </table>
 
 ## Features
+
+- **Search like YouTube Music**: suggestions while typing
+  (debounced, so typing does not spam requests), and results in
+  **Songs / Albums / Artists** tabs with exact matches first.
+  Albums and artists open their own pages.
+- **Stats** (Settings > Stats): listening time by day, week, month
+  and year as graphs — audio vs video, in-app vs background, total
+  listening time, most active day, and **Top 5 songs / Top 5
+  artists**. Tap any graph bar to see that period's own stats.
+- **Lyrics ready when you tap**: when an online song starts, its
+  lyrics are fetched in the background, so opening the lyrics tab
+  shows them right away with no waiting.
+- **Resilient online playback**: several client profiles are tried
+  with exact user-agent matching; a client that hits HTTP 403 or a
+  bot-check is skipped for the rest of the session and playback
+  recovers through another client instead of getting stuck. Seek
+  uses progressive load-while-playing with a temporary cache that
+  is deleted when the song ends.
+- **JioSaavn last-resort fallback** (Settings > Library, on by
+  default): only if a song cannot be fetched from YouTube at all,
+  Hibiki looks for the same song on JioSaavn with a strict
+  title/artist/duration match and shows a small popup while it
+  plays from there. Weak matches are rejected rather than playing
+  the wrong song. No account or API key is needed.
+- **Logs** (Settings > Logs): timestamped success/failure events
+  for playback, search, lyrics, downloads and sign-in, with
+  **Copy all** and **Delete** — handy when reporting a problem.
+  Secrets, cookies and signed URLs are never written to the log.
+- **Downloads survive reinstall**: songs in `Download/Hibiki` are
+  rescanned and adopted back into the library after a reinstall.
+- **About shows the real version**: read automatically from the
+  installed app info, never hardcoded.
 
 - **Lyrics**: embedded lyrics, synced .lrc files, and optional
   in-app fetch saved with each song for offline use. Online
@@ -167,8 +203,8 @@ optional Online (YouTube Music) section. Hibiki means
   true-black theme, **Liquid Glass** translucent cards with an
   animated sheen), **Visualizer** (on/off, Beam/Box style, static
   color or Auto RGB, size and speed sliders, live preview, and
-  "Show visualizer anywhere"), **Lock screen** toggle, **Library**
-  source (below), and About. All settings persist.
+  "Show visualizer anywhere"), **Stats** (above), **Lock screen** toggle, **Library**
+  source (below), **Logs**, **Updates**, and About. All settings persist.
 - **Library source selection** (Settings > Library): **All**,
   **Internal storage only**, **SD card only**, or **specific
   folder(s)** picked with the system folder picker (SAF
@@ -274,7 +310,7 @@ still installs for testing. Never commit your keystore or passwords.
 
 ## Credits
 
-Hibiki is written for D.Paradox and builds on two open-source
+Hibiki is written for D.Paradox and builds on open-source
 projects:
 
 - **Lune** — Compose music player: structure, animation feel and
@@ -332,6 +368,11 @@ projects:
   from InterTune's public docs (docs/403.md, FAQ) and
   YouTubeClient.kt on the web, and re-implemented in Hibiki's own
   Innertube client. Thank you, InterTune.
+- **Shirabe** (GPL-3.0, https://github.com/saha-likhon/shirabe) — a
+  Hibiki fork whose stream lessons came back upstream: exact
+  user-agent matching for the resolving client, a wider client
+  fallback list (iOS Producer, Samsung TV, Web Safari) and
+  persisted visitorData reuse. Thank you, Shirabe.
 
 ## Online — known limits
 
@@ -380,8 +421,8 @@ projects:
   death still has its old URL and may fail once — re-tap it to
   re-resolve.
 - The Online client is a minimal port, not the full Metrolist app:
-  no Listen Together, casting, Last.fm scrobbling, Shazam, video
-  playback, or Metrolist's KMP shared code — only the home/search,
+  no Listen Together, casting, Last.fm scrobbling, Shazam, or
+  Metrolist's KMP shared code — only the home/search,
   like, subscribe, playlist edits and audio downloads listed above.
   Like state shown in the UI is the locally persisted state (the
   server has no cheap per-track like-status endpoint for the web
