@@ -1171,6 +1171,14 @@ private fun HibikiApp(
                 if (index == 0) delay(1_500)
                 else if (index == 1) delay(5_000)
                 else delay(1_500)
+                // 0.5.74 debounce fix: while the user is
+                // actively typing/searching, hold preload
+                // resolves so they do not stack on search
+                // traffic. Resumes automatically after.
+                while (InnertubeClient.searchRecentlyActive()) {
+                    if (generation != onlinePlayGeneration) return@launch
+                    delay(500)
+                }
                 if (generation != onlinePlayGeneration) return@launch
                 val (song, _) = resolveOne(candidate)
                 if (song != null) controller.addToQueue(song)

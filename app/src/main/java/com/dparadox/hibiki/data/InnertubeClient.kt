@@ -294,6 +294,22 @@ object InnertubeClient {
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
+    // Search-activity gate (0.5.74 debounce fix): while the
+    // user is actively typing/searching, background Up Next
+    // preload resolves pause so they do not stack extra
+    // requests on top of search traffic (burst = throttle /
+    // bot-check risk). Updated by the search UI on every
+    // keystroke; preload loops poll [searchRecentlyActive].
+    @Volatile
+    private var lastSearchActivityMs: Long = 0L
+
+    fun noteSearchActivity() {
+        lastSearchActivityMs = System.currentTimeMillis()
+    }
+
+    fun searchRecentlyActive(withinMs: Long = 4_000L): Boolean =
+        System.currentTimeMillis() - lastSearchActivityMs < withinMs
+
     /** Leading subtitle words that name the row kind, not the artist. */
     private val SEARCH_KIND_WORDS = setOf(
         "Song", "Video", "Album", "Artist", "Playlist",
