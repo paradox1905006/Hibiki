@@ -615,8 +615,6 @@ fun OnlineScreen(
     // Search suggestions while typing (0.5.74).
     var suggestions by remember { mutableStateOf<List<String>>(emptyList()) }
     var suggestionsVisible by remember { mutableStateOf(false) }
-    // Dedupe: identical suggestion query never refetches.
-    var lastSuggestionQuery by remember { mutableStateOf("") }
     var signInDismissed by remember { mutableStateOf(false) }
     // Profile (account) menu opened from the hero face — the
     // top-corner profile picture is the sign-in control (0.5.31).
@@ -1025,22 +1023,15 @@ fun OnlineScreen(
         }
     }
 
-    // Suggestions while typing (0.5.74): 350 ms debounce,
+    // Suggestions while typing (0.5.74): 250 ms debounce,
     // cancelled by the next keystroke, never shown offline
-    // or after a submit/tap. One-character queries fetch
-    // nothing (useless suggestions, wasted request). Every
-    // keystroke also pauses background preload resolves.
+    // or after a submit/tap.
     LaunchedEffect(query, suggestionsVisible) {
-        InnertubeClient.noteSearchActivity()
-        if (!suggestionsVisible || query.trim().length < 2 || !isOnline) {
+        if (!suggestionsVisible || query.isBlank() || !isOnline) {
             suggestions = emptyList()
             return@LaunchedEffect
         }
-        if (query.trim() == lastSuggestionQuery && suggestions.isNotEmpty()) {
-            return@LaunchedEffect
-        }
-        delay(350)
-        lastSuggestionQuery = query.trim()
+        delay(250)
         val found = try {
             InnertubeClient.searchSuggestions(query.trim(), auth)
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1054,10 +1045,8 @@ fun OnlineScreen(
         }
     }
 
-    // Search with a 900 ms typing debounce: full search does
-    // NOT run per keystroke (suggestions cover typing), only
-    // when typing pauses. Submitting from the keyboard or
-    // tapping a suggestion runs it immediately. Search
+    // Search with a 300 ms typing debounce (same as Metrolist).
+    // Submitting from the keyboard runs it immediately. Search
     // never runs offline (the old code did, then showed "No
     // results" for a request that never happened).
     LaunchedEffect(query, searchNow) {
@@ -1078,7 +1067,7 @@ fun OnlineScreen(
             searching = false
             return@LaunchedEffect
         }
-        if (query.trim() != lastSubmittedQuery) delay(900)
+        if (query.trim() != lastSubmittedQuery) delay(300)
         if (!isOnline) {
             searchError = "You're offline — search needs internet."
             searching = false
@@ -1112,7 +1101,7 @@ fun OnlineScreen(
             return@LaunchedEffect
         }
         tileSearching = true
-        if (q != lastSubmittedQuery) delay(900)
+        if (q != lastSubmittedQuery) delay(300)
         val filter = if (searchTab == 1) {
             InnertubeClient.SearchFilter.ALBUMS
         } else {

@@ -67,11 +67,31 @@ object JioSaavnFallback {
             // Title + artist first (most precise); title alone
             // second, because YouTube artist names are often
             // channel names JioSaavn does not carry.
-            val queries = listOf(
-                listOf(cleanTitle, cleanArtist)
-                    .filter { it.isNotBlank() }.joinToString(" "),
-                cleanTitle
-            ).distinct()
+            // 0.5.75 romaji/English variants: Japanese titles
+            // often arrive as "kanji - Romaji" or with the
+            // English name after a dash; JioSaavn indexes the
+            // romaji/English form, not the kanji.
+            val titleVariants = buildList {
+                add(cleanTitle)
+                cleanTitle.split(" - ", " – ", " | ")
+                    .map { it.trim() }
+                    .filter { it.length >= 3 }
+                    .forEach { add(it) }
+                val ascii = cleanTitle
+                    .replace(Regex("[^\\x00-\\x7F]"), " ")
+                    .replace(Regex("\\s+"), " ").trim()
+                if (ascii.length >= 3) add(ascii)
+            }.distinct()
+            val queries = buildList {
+                for (variant in titleVariants) {
+                    add(
+                        listOf(variant, cleanArtist)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" ")
+                    )
+                    add(variant)
+                }
+            }.distinct()
             var best: Match? = null
             for (query in queries) {
                 val candidates = search(query)
@@ -157,9 +177,32 @@ object JioSaavnFallback {
         artist: String,
         durationMs: Long
     ): Match? {
-        val titleScore = similarity(
-            normalize(cleanForSearch(title)),
-            normalize(cleanForSearch(candidate.title))
+        // 0.5.75: a karaoke/cover/guide-vocal upload is NOT
+        // the same song (log: a karaoke match scored 86 and
+        // played). Reject unless the original itself is one.
+        val variantMarkers = listOf(
+            "karaoke", "cover", "instrumental", "guide vocal",
+            "ガイド", "カラオケ", "tribute", "remix", "sped up",
+            "slowed", "nightcore", "8d audio"
+        )
+        val candidateText = normalize(
+            candidate.title + " " + candidate.artist
+        )
+        val originalText = normalize(title + " " + artist)
+        if (variantMarkers.any {
+                it in candidateText && it !in originalText
+            }
+        ) return null
+        val wantedTitle = normalize(cleanForSearch(title))
+        val gotTitle = normalize(cleanForSearch(candidate.title))
+        val titleScore = maxOf(
+            similarity(wantedTitle, gotTitle),
+            // Romaji/English half of a bilingual title.
+            cleanForSearch(title)
+                .split(" - ", " – ", " | ")
+                .maxOfOrNull {
+                    similarity(normalize(it.trim()), gotTitle)
+                } ?: 0.0
         )
         if (titleScore < MIN_TITLE_SIMILARITY) return null
         var points = titleScore * 60.0

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.75
+- Ciphered-only tracks: every client profile is now genuinely tried (v104/Safari, extra profiles, blacklisted clients last) with a per-client outcome log line; muxed-format fallback when audio-only formats are ciphered.
+- Fixed re-resolve looping on the failed web client without trying other clients.
+- JioSaavn fallback: romaji/English title variants; karaoke/cover/guide-vocal matches rejected.
+
 ## 0.5.74
 
 - JioSaavn last-resort fallback: when a song cannot be fetched from YouTube Music at all (every stream client failed), Hibiki now looks for the same song on JioSaavn and plays it from there instead of skipping, with a short popup saying so. Matching is strict (title, artist and duration), so a weak match is never played. Can be turned off in Settings > Library.

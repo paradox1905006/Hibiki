@@ -294,22 +294,6 @@ object InnertubeClient {
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
-    // Search-activity gate (0.5.74 debounce fix): while the
-    // user is actively typing/searching, background Up Next
-    // preload resolves pause so they do not stack extra
-    // requests on top of search traffic (burst = throttle /
-    // bot-check risk). Updated by the search UI on every
-    // keystroke; preload loops poll [searchRecentlyActive].
-    @Volatile
-    private var lastSearchActivityMs: Long = 0L
-
-    fun noteSearchActivity() {
-        lastSearchActivityMs = System.currentTimeMillis()
-    }
-
-    fun searchRecentlyActive(withinMs: Long = 4_000L): Boolean =
-        System.currentTimeMillis() - lastSearchActivityMs < withinMs
-
     /** Leading subtitle words that name the row kind, not the artist. */
     private val SEARCH_KIND_WORDS = setOf(
         "Song", "Video", "Album", "Artist", "Playlist",
@@ -3060,6 +3044,14 @@ object InnertubeClient {
         val excluded = (failedClientTags(videoId) +
             blacklistedClientTags())
             .let { if (it.containsAll(allTags)) emptySet() else it }
+        // 0.5.75: every client actually tried, with its
+        // outcome, so the final sweep can try the rest and
+        // the log can prove who was tried (ciphered tracks
+        // used to give up with profiles never attempted).
+        val outcomes = LinkedHashMap<String, StreamProblem>()
+        fun record(tag: String, result: StreamResult) {
+            outcomes[tag] = result.problem
+        }
 
         suspend fun visionosAttempt(
             attemptAuth: OnlineAuthState,
@@ -3162,6 +3154,7 @@ object InnertubeClient {
                 val (completed, outcome) = completedOutcome ?: return null
                 pending.remove(completed)
                 val (result, tag) = outcome
+                record(tag, result)
                 if (result.stream != null) {
                     pending.forEach { it.cancel() }
                     return result to tag
@@ -3210,15 +3203,17 @@ object InnertubeClient {
         awaitSuccessWithin(4_000L)?.let { (winner, tag) ->
             return@coroutineScope ChainOutcome(winner, false, tag)
         }
+        // 0.5.75: v104/Safari join whenever the opening race
+        // produced nothing — including when v102/android
+        // failed FAST (ciphered), which used to leave pending
+        // empty and these two never tried.
+        if ("v104" !in excluded && "v104" !in outcomes) {
+            pending += async { visionosAttempt(guest, visionos104) to "v104" }
+        }
+        if ("safari" !in excluded && "safari" !in outcomes) {
+            pending += async { visionosAttempt(guest, visionosSafari) to "safari" }
+        }
         if (pending.isNotEmpty()) {
-            // The direct window expired with attempts still
-            // hanging: the fallbacks join the race.
-            if ("v104" !in excluded) {
-                pending += async { visionosAttempt(guest, visionos104) to "v104" }
-            }
-            if ("safari" !in excluded) {
-                pending += async { visionosAttempt(guest, visionosSafari) to "safari" }
-            }
             awaitSuccessStartMs = System.currentTimeMillis()
             awaitSuccessWithin(null)?.let { (winner, tag) ->
                 return@coroutineScope ChainOutcome(winner, false, tag)
@@ -3230,7 +3225,11 @@ object InnertubeClient {
         // burst: burst resolves are what invite throttling and
         // bot checks. First success wins; a bot-checked
         // profile is blacklisted for the session.
-        if (sawNonTransportFailure || sawHttpError) {
+        // 0.5.75: always run the paced profiles when nothing
+        // played yet. Gating on the flags skipped them all
+        // when the opening clients were excluded/blacklisted
+        // (flags stayed false) — the web-loop log.
+        if (true) {
             // vr as a paced sequential fallback (see phase 1).
             if ("vr" !in excluded && !vrBotCheckedThisSession) {
                 kotlinx.coroutines.delay(300L)
@@ -3238,6 +3237,7 @@ object InnertubeClient {
                     videoId, guest, sts, androidVrContextJson(guest),
                     userAgent = ANDROID_VR_USER_AGENT, playerTimeout = true
                 )
+                record("vr", vrResult)
                 if (vrResult.stream != null) {
                     return@coroutineScope ChainOutcome(vrResult, false, "vr")
                 }
@@ -3268,6 +3268,7 @@ object InnertubeClient {
                     includeSts = profile.includeSts,
                     playerTimeout = true
                 )
+                record(profile.tag, result)
                 if (result.stream != null) {
                     return@coroutineScope ChainOutcome(
                         result, false, profile.tag
@@ -3290,7 +3291,7 @@ object InnertubeClient {
                 last = result
             }
         }
-        if (transportFailures > 0 && !sawNonTransportFailure) {
+        if (transportFailures > 0 && !sawNonTransportFailure && ciphered == null && outcomes.size >= allTags.size - 1) {
             // Every client failed on the network — say so
             // instead of blaming the track.
             return@coroutineScope ChainOutcome(
@@ -3306,6 +3307,7 @@ object InnertubeClient {
             if (fresh.isNotBlank()) {
                 val retryAuth = guest.copy(visitorData = fresh)
                 val retry = visionosAttempt(retryAuth, visionos102)
+                record("v102", retry)
                 if (retry.stream != null) {
                     return@coroutineScope ChainOutcome(retry, false, "v102")
                 }
@@ -3318,28 +3320,90 @@ object InnertubeClient {
         // a session it is the account attempt InterTune calls
         // "Use my account to play — only when a song is
         // refused".
-        val web = if ("web" in excluded) {
-            StreamResult(
-                null, StreamProblem.TRANSPORT,
-                "The web client was already reported as failed for this track."
+        var web: StreamResult? = null
+        if ("web" !in excluded) {
+            val webResult = resolveWithContext(
+                videoId, auth, sts, contextJson(auth), playerTimeout = true
             )
-        } else {
+            web = webResult
+            record("web", webResult)
+            if (webResult.stream != null) {
+                return@coroutineScope ChainOutcome(webResult, auth.signedIn, "web")
+            }
+            if (webResult.problem == StreamProblem.CIPHERED_ONLY) ciphered = webResult
+            last = webResult
+        }
+        // 0.5.75 final sweep: try EVERY client not yet tried
+        // this resolve — excluded/blacklisted/vr included,
+        // last. A blacklisted client is only skipped while
+        // alternatives exist; when nothing played, one paced
+        // attempt each beats giving up (and beats looping
+        // re-resolve on the same failed web client, which
+        // never tried anyone else). Sequential, 300 ms pace.
+        suspend fun sweepAttempt(
+            tag: String,
+            attempt: suspend () -> StreamResult
+        ): ChainOutcome? {
+            if (tag in outcomes) return null
+            kotlinx.coroutines.delay(300L)
+            val result = attempt()
+            record(tag, result)
+            if (result.stream != null) {
+                return ChainOutcome(result, tag == "web" && auth.signedIn, tag)
+            }
+            AppLog.error(
+                "Stream",
+                "Client $tag failed (sweep): ${result.problem} ${result.detail}"
+            )
+            if (result.problem == StreamProblem.CIPHERED_ONLY) ciphered = result
+            last = result
+            return null
+        }
+        sweepAttempt("v104") { visionosAttempt(guest, visionos104) }
+            ?.let { return@coroutineScope it }
+        sweepAttempt("safari") { visionosAttempt(guest, visionosSafari) }
+            ?.let { return@coroutineScope it }
+        sweepAttempt("vr") {
+            resolveWithContext(
+                videoId, guest, sts, androidVrContextJson(guest),
+                userAgent = ANDROID_VR_USER_AGENT, playerTimeout = true
+            )
+        }?.let { return@coroutineScope it }
+        sweepAttempt("v102") { visionosAttempt(guest, visionos102) }
+            ?.let { return@coroutineScope it }
+        sweepAttempt("android") { androidAttempt() }
+            ?.let { return@coroutineScope it }
+        for (profile in extraClientProfiles(guest)) {
+            sweepAttempt(profile.tag) {
+                resolveWithContext(
+                    videoId, guest, sts, profile.context,
+                    userAgent = profile.userAgent,
+                    includeSts = profile.includeSts,
+                    playerTimeout = true
+                )
+            }?.let { return@coroutineScope it }
+        }
+        sweepAttempt("web") {
             resolveWithContext(
                 videoId, auth, sts, contextJson(auth), playerTimeout = true
             )
-        }
-        if (web.stream != null) {
-            return@coroutineScope ChainOutcome(web, auth.signedIn, "web")
-        }
-        // Nothing played: report the most specific failure. A
-        // ciphered-only answer from any client beats a generic
-        // "no audio" one.
+        }?.let { return@coroutineScope it }
+        // Nothing played: one outcome line proving who was
+        // tried, then the most specific failure.
+        AppLog.error(
+            "Stream",
+            "Resolve outcomes $videoId: " + outcomes.entries
+                .joinToString(", ") { "${it.key}=${it.value}" }
+        )
         if (ciphered != null) {
             ChainOutcome(ciphered, false)
-        } else if (web.problem == StreamProblem.CIPHERED_ONLY) {
-            ChainOutcome(web, auth.signedIn)
         } else {
-            ChainOutcome(last ?: web, false)
+            ChainOutcome(
+                last ?: web ?: StreamResult(
+                    null, StreamProblem.TRANSPORT, "No connection."
+                ),
+                false
+            )
         }
     }
 
@@ -3441,11 +3505,32 @@ object InnertubeClient {
         }
         var best: OnlineStream? = null
         var bestM4a: OnlineStream? = null
+        var bestMuxed: OnlineStream? = null
         var cipheredAudio = 0
         for (i in 0 until formats.length()) {
             val format = formats.optJSONObject(i) ?: continue
             val mime = format.optString("mimeType", "")
-            if (!mime.startsWith("audio/")) continue
+            if (!mime.startsWith("audio/")) {
+                // 0.5.75 muxed fallback: a direct-URL video
+                // format still carries an audio track
+                // ExoPlayer can play when every audio-only
+                // format is ciphered.
+                val muxedUrl = format.optString("url", "")
+                    .takeIf { it.isNotBlank() }
+                if (muxedUrl != null && mime.startsWith("video/")) {
+                    val muxed = OnlineStream(
+                        url = muxedUrl,
+                        mimeType = mime.substringBefore(";"),
+                        itag = format.optInt("itag", 0),
+                        bitrate = format.optLong("bitrate", 0L)
+                    )
+                    val currentMuxed = bestMuxed
+                    if (currentMuxed == null ||
+                        muxed.bitrate < currentMuxed.bitrate
+                    ) bestMuxed = muxed
+                }
+                continue
+            }
             // Ciphered formats have no direct URL.
             val url = format.optString("url", "").takeIf { it.isNotBlank() }
             if (url == null) {
@@ -3478,6 +3563,13 @@ object InnertubeClient {
             bestM4a?.let { registerStreamUserAgent(it.url, userAgent) }
             return@withContext StreamResult(
                 best.copy(m4a = bestM4a), StreamProblem.NONE, "Stream ready."
+            )
+        }
+        val muxedFallback = bestMuxed
+        if (muxedFallback != null) {
+            registerStreamUserAgent(muxedFallback.url, userAgent)
+            return@withContext StreamResult(
+                muxedFallback, StreamProblem.NONE, "Stream ready."
             )
         }
         if (cipheredAudio > 0) {

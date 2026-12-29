@@ -37,8 +37,8 @@ android {
         applicationId = "com.dparadox.hibiki"
         minSdk = 26
         targetSdk = 35
-        versionCode = 97
-        versionName = "0.5.74"
+        versionCode = 99
+        versionName = "0.5.76"
     }
 
     signingConfigs {
