@@ -7,7 +7,11 @@ bottom-wave visualizer, your offline device library — and an
 optional Online (YouTube Music) section. Hibiki means
 "resonance" — let it resonate.
 
-**Version 0.5.70** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
+**Fully free, no premium tier.** Online playback is YouTube
+Music only, with JioSaavn used strictly as a last-resort
+fallback when a song cannot be fetched from YouTube at all.
+
+**Version 0.5.76** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
 
 > Building with an AI model/agent? Read [AGENTS.md](AGENTS.md) first —
 > release build, R8 on, and V1+V2+V3 signing are mandatory.
@@ -33,6 +37,41 @@ optional Online (YouTube Music) section. Hibiki means
 </table>
 
 ## Features
+
+- **Search (Online)**: Songs / Albums / Artists tabs like
+  YouTube Music, search suggestions while typing (debounced, so
+  typing does not spam requests), and the exact searched song,
+  album or artist ranked first. Tapping an album or artist opens
+  its page.
+- **Stats** (Settings > Stats): listening time by day, week,
+  month and year with Digital-Wellbeing-style graphs — audio vs
+  video, in-app vs background, total listening time, most active
+  day, and **Top 5 songs / Top 5 artists**. Tap any graph bar to
+  see that period's individual stats.
+- **Lyrics prefetch**: an online song's lyrics are fetched in
+  the background as soon as it starts playing, so they are ready
+  the moment you open Lyrics — no fetch tap, no waiting.
+- **Resilient streaming**: many client profiles with exact
+  user-agent matching per resolving client, session blacklist
+  for clients that hit HTTP 403 or bot-check, a ciphered-track
+  sweep that genuinely tries every profile (blacklisted last)
+  with a muxed-format fallback, in-place re-resolve at the same
+  position instead of silently skipping, and a buffering
+  watchdog. Seek forward loads ahead into a temporary cache that
+  is deleted when the song ends.
+- **JioSaavn last-resort fallback**: only when YouTube cannot
+  serve a song at all, Hibiki looks for the same song on
+  JioSaavn (strict title/artist/duration match; karaoke, cover
+  and guide-vocal matches are rejected) and plays it with a
+  short popup saying so. Toggle in Settings > Library.
+- **Logs** (Settings > Logs): timestamped app events (stream
+  resolve per client, playback retries, search, lyrics,
+  downloads, sign-in) kept across restarts, with Copy all and
+  Delete. Secrets are redacted before storing.
+- **Downloads survive reinstall**: songs in Download/Hibiki are
+  picked up again after a reinstall; a deleted download does
+  not come back.
+- **About** shows the installed app version automatically.
 
 - **Lyrics**: embedded lyrics, synced .lrc files, and optional
   in-app fetch saved with each song for offline use. Online
@@ -163,7 +202,7 @@ optional Online (YouTube Music) section. Hibiki means
   The Equalizer tab is EQ-only.
 - **Settings screen** (gear icon, top corner): everything else lives
   there, in sections - **Companion** (character selector, above),
-  **Appearance** (Light / Dark / **AMOLED**
+  **Stats**, **Logs**, **Updates**, **Appearance** (Light / Dark / **AMOLED**
   true-black theme, **Liquid Glass** translucent cards with an
   animated sheen), **Visualizer** (on/off, Beam/Box style, static
   color or Auto RGB, size and speed sliders, live preview, and
@@ -332,6 +371,11 @@ projects:
   from InterTune's public docs (docs/403.md, FAQ) and
   YouTubeClient.kt on the web, and re-implemented in Hibiki's own
   Innertube client. Thank you, InterTune.
+- **Shirabe** (GPL-3.0, https://github.com/saha-likhon/shirabe) —
+  a Hibiki fork whose instant-play streaming taught two lessons
+  adopted here: exact user-agent matching per resolving client
+  (a mismatch is a classic HTTP 403 cause) and persisted
+  visitorData reuse. Thank you, Shirabe.
 
 ## Online — known limits
 
@@ -343,15 +387,11 @@ projects:
   a direct audio URL (usually Opus/AAC). The player sends the
   current signatureTimestamp from base.js (0.5.31, live-verified):
   without it YouTube answers UNPLAYABLE with no formats at all.
-  CORRECTION (0.5.33): ciphered-only tracks DO play now. When
-  WEB_REMIX returns only ciphered formats, the player retries
-  the same videoId with the ANDROID player client (20.10.38),
-  which returns direct audio URLs for those tracks — live-probed
-  2026-12-24 for ER DRIFT, the Avash episode and a direct track
-  (all returned direct URLs, and a Range GET answered HTTP 206
-  audio/mp4). No signature decipher or PO token is needed for
-  this path. Only if BOTH clients answer ciphered-only does a
-  track fail, and the app says so on the track.
+  Ciphered-only tracks are retried across every client profile
+  (0.5.75 sweep, blacklisted clients last) with a muxed-format
+  fallback; Hibiki has no signature decipher, so a track every
+  client serves ciphered-only still cannot play, and the app
+  says so — then the JioSaavn fallback may cover it.
   CORRECTION (0.5.34, InterTune lesson, live-probed 2026-12-24):
   VISIONOS (Apple Vision Pro, client id 101) is now tried FIRST,
   before ANDROID: with a fresh visitorData from the
@@ -380,8 +420,8 @@ projects:
   death still has its old URL and may fail once — re-tap it to
   re-resolve.
 - The Online client is a minimal port, not the full Metrolist app:
-  no Listen Together, casting, Last.fm scrobbling, Shazam, video
-  playback, or Metrolist's KMP shared code — only the home/search,
+  no Listen Together, casting, Last.fm scrobbling, Shazam, or
+  Metrolist's KMP shared code — only the home/search,
   like, subscribe, playlist edits and audio downloads listed above.
   Like state shown in the UI is the locally persisted state (the
   server has no cheap per-track like-status endpoint for the web
