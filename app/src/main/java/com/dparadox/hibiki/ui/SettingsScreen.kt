@@ -1256,8 +1256,10 @@ private fun UpdateSettingsSection() {
                             is UpdateChecker.Result.UpToDate ->
                                 status = "You are on the latest version."
                             is UpdateChecker.Result.Failed ->
-                                status = "Could not check for updates. " +
-                                    "Check your internet and try again."
+                                status = "Could not check for updates " +
+                                    "(${result.message}). " +
+                                    "Check your internet and try again. " +
+                                    "Details are in Settings > Logs."
                         }
                     }
                 }

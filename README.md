@@ -11,7 +11,7 @@ optional Online (YouTube Music) section. Hibiki means
 Music only, with JioSaavn used strictly as a last-resort
 fallback when a song cannot be fetched from YouTube at all.
 
-**Version 0.5.100** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
+**Version 0.5.101** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
 
 > Building with an AI model/agent? Read [AGENTS.md](AGENTS.md) first —
 > release build, R8 on, and V1+V2+V3 signing are mandatory.

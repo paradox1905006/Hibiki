@@ -29,6 +29,14 @@ object UpdateChecker {
     const val RELEASES_URL = "https://github.com/paradox1905006/Hibiki/releases"
     private const val API_URL =
         "https://api.github.com/repos/paradox1905006/Hibiki/releases/latest"
+    // Fallback that does not use the GitHub API at all: this URL
+    // redirects to .../releases/tag/<tag>. The unauthenticated API
+    // is rate-limited per IP (60/hour) and api.github.com can be
+    // blocked/throttled on some networks, which made every check
+    // fail with "Could not check" even though the release existed
+    // (user report 2026-12-31, old and new build, same network).
+    private const val LATEST_REDIRECT_URL =
+        "https://github.com/paradox1905006/Hibiki/releases/latest"
     private const val PREFS = "hibiki_updates"
     private const val KEY_AUTO = "auto_check"
     private const val KEY_LAST_CHECK = "last_check_ms"
@@ -86,11 +94,40 @@ object UpdateChecker {
 
     /** Blocking network call; always run off the main thread. */
     fun check(context: Context): Result {
+        val api = checkViaApi(context)
+        if (api !is Result.Failed) return api
+        AppLog.error("Updates", "GitHub API check failed: ${api.message}")
+        val redirect = checkViaRedirect(context)
+        if (redirect !is Result.Failed) return redirect
+        AppLog.error(
+            "Updates",
+            "Release redirect check failed: ${redirect.message}"
+        )
+        return Result.Failed(
+            "GitHub API: ${api.message}; release page: ${redirect.message}"
+        )
+    }
+
+    private fun finish(context: Context, tag: String, url: String): Result {
+        prefs(context).edit()
+            .putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
+        val current = currentVersion(context)
+        return if (tag.isNotBlank() && isNewer(tag, current)) {
+            AppLog.success("Updates", "Update available: $tag (current $current)")
+            Result.Available(UpdateInfo(tag, url))
+        } else {
+            AppLog.info("Updates", "Up to date: latest $tag, current $current")
+            Result.UpToDate
+        }
+    }
+
+    private fun checkViaApi(context: Context): Result {
         return try {
             val connection = URL(API_URL).openConnection() as HttpURLConnection
             connection.connectTimeout = 15000
             connection.readTimeout = 15000
             connection.setRequestProperty("Accept", "application/vnd.github+json")
+            connection.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
             connection.setRequestProperty("User-Agent", "Hibiki-Android")
             val code = connection.responseCode
             if (code != 200) {
@@ -108,15 +145,38 @@ object UpdateChecker {
             val tag = json.optString("tag_name").trim()
             val url = json.optString("html_url").trim()
                 .ifBlank { RELEASES_URL }
-            prefs(context).edit()
-                .putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply()
-            if (tag.isNotBlank() && isNewer(tag, currentVersion(context))) {
-                Result.Available(UpdateInfo(tag, url))
+            if (tag.isBlank()) return Result.Failed("No release tag in answer")
+            finish(context, tag, url)
+        } catch (e: Exception) {
+            Result.Failed(e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    /** Parse the tag out of the /releases/latest redirect target. */
+    private fun checkViaRedirect(context: Context): Result {
+        return try {
+            val connection =
+                URL(LATEST_REDIRECT_URL).openConnection() as HttpURLConnection
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 15000
+            connection.readTimeout = 15000
+            connection.setRequestProperty("User-Agent", "Hibiki-Android")
+            val code = connection.responseCode
+            val location = connection.getHeaderField("Location").orEmpty()
+            connection.disconnect()
+            val tag = location.substringAfter("/releases/tag/", "")
+                .substringBefore('?').substringBefore('#')
+                .trim().trim('/')
+                .let { java.net.URLDecoder.decode(it, "UTF-8") }
+            if ((code == 301 || code == 302 || code == 307 || code == 308) &&
+                tag.isNotBlank()
+            ) {
+                finish(context, tag, location)
             } else {
-                Result.UpToDate
+                Result.Failed("GitHub returned $code")
             }
         } catch (e: Exception) {
-            Result.Failed(e.message ?: "Network error")
+            Result.Failed(e.message ?: e.javaClass.simpleName)
         }
     }
 
