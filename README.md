@@ -11,7 +11,7 @@ optional Online (YouTube Music) section. Hibiki means
 Music only, with JioSaavn used strictly as a last-resort
 fallback when a song cannot be fetched from YouTube at all.
 
-**Version 0.5.76** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
+**Version 0.5.100** · Package `com.dparadox.hibiki` · minSdk 26 · targetSdk 35
 
 > Building with an AI model/agent? Read [AGENTS.md](AGENTS.md) first —
 > release build, R8 on, and V1+V2+V3 signing are mandatory.
@@ -37,6 +37,394 @@ fallback when a song cannot be fetched from YouTube at all.
 </table>
 
 ## Features
+
+- **Speed pill centred in every identity (0.5.100)**: the
+  **Speed** pill now sits at the exact centre of the
+  like/dislike row in Waifu Theme, Hibiki Main and Blazify
+  alike, Light / Dark / AMOLED. In Blazify it used to sit
+  off toward the like corner with empty space beside it;
+  the like and dislike corners now live in equal-weight
+  side boxes, so neither count's width (30K on one side,
+  296 on the other) can push the pill off-centre. Hibiki
+  Main and Waifu Theme previously had no visible Speed
+  button in the player at all - Speed was hidden in the
+  three-dot menu; they now show the same centred pill as
+  Blazify, and the duplicate three-dot-menu Speed entry is
+  removed, so Speed lives in exactly one place. Tapping
+  the pill cycles the same speeds (0.25x to 4x) through
+  the same saved setting as before. A device song or no
+  song still hides the like/dislike thumbs (no YouTube
+  rating exists, none invented), but the centred Speed
+  pill still shows in every identity. The like/dislike
+  corner buttons and counts, the visualizer over the
+  bottom card, the single Queue button, Pitch & Reverse
+  in the Equalizer screen, and all playback, streaming,
+  lyrics, EQ/presets/preamp, autoplay, rating/count and
+  backup logic are unchanged. UI layout only.
+- **Pitch & Reverse moved to the Equalizer (0.5.99)**: the
+  Pitch - / Pitch + and Reverse controls no longer sit in
+  Now Playing - not in Blazify's pill row between the
+  like/dislike corners, and not in the Hibiki Main / Waifu
+  Theme three-dot menu. They now live in a **Pitch &
+  Reverse** card at the top of the Equalizer screen, the
+  same in Waifu Theme, Hibiki Main and Blazify, Light /
+  Dark / AMOLED alike, reachable from the player's
+  Equalizer button/menu entry or the Equalizer tab.
+  Nothing about how they work changed: pitch still steps
+  by semitones (-12 to +12), is saved automatically and
+  applies to the next song too, and Reverse still plays
+  the current song backwards (disabled with no song or
+  while it is preparing, same video-mode and 12-minute
+  guards). **Speed stays exactly where it was** - the
+  Blazify pill between the like/dislike corners, and the
+  three-dot menu in Main / Waifu. The like/dislike corner
+  buttons and counts, the visualizer over the bottom card
+  and the single Queue button are unchanged, as are all
+  playback, streaming, lyrics, EQ/presets/preamp,
+  autoplay, rating/count and backup logic. UI relocation
+  only.
+- **Compact player: like / dislike at the corners (0.5.98)**:
+  YouTube Music style - the like button is fixed at the
+  left corner of the player's action row and the dislike
+  button at the right corner, in Waifu Theme, Hibiki Main
+  and Blazify alike, Light / Dark / AMOLED. Each count
+  stays beside its thumb on the inner side, so the thumbs
+  anchor the corners whether or not a count has loaded,
+  and the weighted middle keeps them pinned at any width
+  or font scale (Blazify's speed / pitch / reverse pills
+  swipe in that middle space with their exact callbacks,
+  and still render full width for a device song, whose
+  thumbs stay hidden as before; in Main / Waifu the
+  middle stays empty, as in YouTube Music). The seek
+  capsule is slightly smaller and more compact - tighter
+  padding and corner, a shorter slider, smaller time
+  labels - and the like/dislike row sits tight under it,
+  pulled up out of the old empty middle space, with the
+  artwork cap growing a little so the freed height is
+  absorbed by the artwork instead of becoming more empty
+  space (short screens / large fonts still shrink the
+  artwork first, so the bottom labels never clip). The
+  wave visualizer still plays over the bottom card with
+  readable Queue / Equalizer / Sleep timer / Lyrics
+  labels, Queue is still the single queue entry, and all
+  playback, streaming, search, lyrics, EQ/presets/
+  preamp, autoplay, rating/count and backup logic are
+  untouched. Layout only.
+- **Like/dislike no longer disappear (0.5.97)**: the player
+  thumbs sometimes hid after an appearance/identity change
+  (which recreates the activity) and only came back after a
+  manual song/identity change. Root cause: the row resolved
+  the song's YouTube videoId imperatively, with no
+  subscription, and only the tapped Online track was
+  registered - a queue-advanced Up Next song, an autoplay
+  song, or a download with no registry entry had no videoId,
+  so the whole row hid and nothing recomposed it. Queued
+  tracks are now registered (persisted) when they join the
+  queue, downloads resolve their videoId through the
+  download store, watch-page links (Music / plain YouTube /
+  youtu.be) resolve too, and the row collects the registry
+  and download flows so it appears the moment the id lands.
+  Like state was already persisted and restores across the
+  recreate; counts are now persisted too (real answers only,
+  same 6 h freshness, keyed by the Return YouTube Dislike
+  toggle, carried in backups), so an identity switch shows
+  the last real counts at once and a failed re-fetch never
+  wipes them back to hidden. Thumbs + counts show for
+  YouTube Music songs in Waifu Theme, Hibiki Main and
+  Blazify alike, including on song change (queue advance,
+  next/previous, autoplay) - the buttons render immediately
+  and only the counts fill in asynchronously beside them.
+  A device song still hides them (no YouTube
+  rating exists to show, and none is invented). Playback,
+  streaming, lyrics, EQ/presets/preamp, autoplay,
+  visualizer and backup logic are otherwise untouched.
+- **One Queue entry + Blazify like/dislike (0.5.96)**: the
+  player had two controls doing the same job - an Up Next
+  pill (Blazify) / Up Next card (Hibiki Main and Waifu
+  Theme), plus an "Up Next queue" three-dot menu entry, all
+  opening the same sheet as the bottom Queue button. All
+  three duplicates are removed in every identity and theme
+  (Light / Dark / AMOLED): the bottom **Queue** button is
+  now the one queue entry, and the sheet it opens is titled
+  Queue and names the next song ("Next: title - artist") at
+  the top, above the tappable/removable queue list, so no
+  next-song info is lost. Blazify also gains the player
+  like/dislike buttons with counts, matching Hibiki Main
+  and Waifu Theme exactly (same YouTube Music rating logic,
+  same count source, same tap-again-to-undo toggle): they
+  sit fixed at the left of the action row and can no longer
+  be scrolled away or crowded out by the speed/pitch/reverse
+  pills, which swipe in the space left. Like/dislike show
+  for YouTube Music songs, as in the other identities (a
+  device song has no YouTube rating to show). The wave
+  visualizer still plays over the bottom card with readable
+  labels, double-tap seek is unchanged, and playback,
+  streaming, lyrics, EQ/presets/preamp, autoplay and backup
+  logic are untouched. Layout only.
+- **Visualizer over the bottom card again (0.5.95)**: the
+  Now Playing wave visualizer draws over the Queue /
+  Equalizer / Sleep timer / Lyrics card, as it did in
+  0.5.74, in every identity and theme - with the icon/
+  label layer above the bars so they stay readable while
+  it plays. Layout only.
+- **Blazify header truly centred (0.5.94)**: the centred
+  Hibiki logo/wordmark in the Blazify top bar sat visibly
+  off-centre against the punch-hole camera, because it was
+  centred inside the Material TopAppBar title slot (not the
+  full screen width) with a start padding that pushed it
+  further right. The header is now a plain full-width bar
+  and the logo/wordmark group is centred inside symmetric
+  side insets that account for the Settings gear, so its
+  centre is the exact screen centre. Hibiki Main and Waifu
+  Theme keep their left-aligned slim header by design, with
+  clearance so the wordmark/tagline truncate instead of
+  sliding under the Settings gear at large font scales.
+  Layout only - no playback or feature logic changed.
+- **Like / dislike counts that actually show (0.5.93)**:
+  the count beside the player thumbs still never appeared,
+  because the YouTube Music /next answer carries no count
+  field at all (confirmed from a real log: likeStatus is
+  there, the segmented like button / likeCountEntity /
+  accessibility text are not). Counts now come from a real
+  fallback chain: YouTube Music /next first, then the
+  plain YouTube WEB /next answer (which does carry the
+  segmented like button), then Return YouTube Dislike
+  (returnyoutubedislike.com) for the dislike count YouTube
+  does not publish - shown beside both thumbs, compact
+  (1.2K / 4.2M), cached per song, never blocking playback,
+  and hidden rather than invented when no source answers.
+  The Return YouTube Dislike step sends only the video ID
+  (never your account) and can be turned off in
+  Settings > Library ("Dislike counts"); Settings > Logs
+  records which source each count came from.
+- **Visualizer bars solid full height (0.5.93)**: the
+  bottom wave bars faded pale toward their tops (worst in
+  Light). They are now one solid colour at the opacity
+  slider's value over their full height - both bar styles,
+  in-app and the floating overlay, in every identity
+  (Waifu / Main / Blazify) and theme (Light / Dark /
+  AMOLED) - and the player's readability scrim now sits
+  behind the bars instead of washing over them. The
+  opacity slider is the only thing that sets bar alpha.
+
+- **Player visualizer + bottom bar fix (0.5.92)**: the bottom
+  wave visualizer now plays inside the player in every
+  identity - Hibiki Main, Waifu Theme and Blazify - drawn
+  behind the controls with a subtle scrim, respecting the
+  existing visualizer opacity / thickness / size / style /
+  colour settings. (In Blazify it never showed: the player's
+  opaque artwork gradient covered the copy drawn behind the
+  screen.) The Queue / Equalizer / Sleep timer / Lyrics
+  bottom bar is measured at its full height first and the
+  artwork area flexibly shrinks to the space left over, so
+  the labels are never cut off or squeezed away on short
+  screens or large font scales, and the bar sits clear of
+  the gesture bar. The bottom card (and the seek capsule
+  outside Waifu Theme) is a lifted theme surface instead of
+  a near-black slab, readable in Light, Dark and AMOLED;
+  the Blazify gradient now ends in a deep artwork tint
+  (AMOLED keeps true black). Waifu signature, ring player,
+  mini-player ring, like counts, scroll-hide navigation and
+  the single Lyrics / Sleep timer entries are unchanged, as
+  are playback, streaming, search, lyrics, EQ/presets/
+  preamp, autoplay and backup logic.
+
+- **Waifu Theme on the Hibiki Main layout (0.5.90)**: Waifu
+  Theme now uses the Hibiki Main layout/structure as its
+  base - slim top bar, slim Online hero, shortcut chip row,
+  compact search pill ("Search songs, artists, albums..."),
+  Quick picks swipe cards, section headers with a subtitle
+  pill, compact Made for you rows with the duration on the
+  right, shelf/grid cards with titles under the artwork, a
+  floating pill nav with a filled selected tab, a mini
+  player with circular thumbnail + progress ring, slim
+  progress line, shuffle, filled play/pause circle, next
+  and favourite, and the Main player ("Hibiki / NOW
+  PLAYING" header, ring artwork with elapsed / remaining
+  time, centred title/artist, seek capsule, Up Next card,
+  filled play button, single Queue / Equalizer / Sleep
+  timer / Lyrics bottom bar; speed/pitch/reverse in the
+  three-dot menu). The waifu signature stays over that
+  structure: companion colours, pose background and player
+  wallpaper, character logos (the ringed top-bar logo is
+  hers), face greetings, and light see-through
+  cards/rows/chips/search so she shows through while text
+  stays readable in Light, Dark and AMOLED. Material You
+  still never applies in Waifu Theme. Hibiki Main and
+  Blazify are unchanged; identity persistence and backups
+  are unchanged (a saved Waifu Theme simply opens in the
+  new layout). Playback, streaming, search, lyrics, EQ,
+  autoplay and backup logic are unchanged, and the
+  existing visualizers and EQ/presets/preamp are untouched.
+- **Like count fix (0.5.90)**: the like count beside the
+  player thumbs never showed because the parser looked for
+  fields the YouTube Music /next answer does not carry. It
+  now reads the real source - the segmented like button's
+  likeCountEntity (likeCountIfIndifferent/Liked/Disliked
+  Number, matched to your likeStatus), with the button
+  title, accessibility text and older toggle-button text
+  as fallbacks, all scoped to the like button so a comment
+  count can never leak in. The count shows beside the
+  thumbs in every identity when YouTube reports it.
+  YouTube does not publish a public dislike count, so that
+  side stays hidden unless the answer carries one; counts
+  are never invented. If no count field is present,
+  Settings > Logs records which fields were present/absent
+  (field names only, no URLs or account data).
+- **Player bottom bar fix (0.5.89)**: Queue / Equalizer / Sleep timer / Lyrics labels no longer clip at the bottom in Hibiki Main (or Blazify) — the player now respects the system navigation-bar inset, keeps clear space above the gesture bar, and shrinks the artwork on short screens / large font scales. The wave visualizer draws behind the player controls with a soft scrim behind the bottom bar, so icons and labels stay readable while playing.
+- **Hibiki Main sakura redesign (0.5.88)**: Hibiki Main is
+  now its own sakura-pink / plum identity (approved mockup),
+  structurally different from Blazify and never mixed with
+  Waifu Theme. Slim top bar (ringed logo, wordmark, "Music,
+  quietly yours", outline-circle Settings), a slim Online
+  hero so songs show on the first screen, a Metrolist-style
+  shortcut chip row, a compact filled search pill ("Search
+  songs, artists, albums..."), Quick picks as swipeable
+  sakura cards (artwork on top, title/artist under it, first
+  card ringed with a play pill), section headers with a
+  subtitle pill ("Made for you" / "Curated"), compact Made
+  for you rows with the duration on the right, shelf/grid
+  tiles as plum cards with titles under the artwork, a
+  floating pill nav with a filled sakura selected tab, and
+  a mini player with circular thumbnail + progress ring, a
+  slim progress line, shuffle, a filled sakura play/pause
+  circle, next and favourite. Player: "Hibiki / NOW
+  PLAYING" header, ring artwork with elapsed / remaining
+  time above it, centred title/artist, seek capsule with
+  remaining time, like/dislike counts, an Up Next card
+  (next song, tap for the queue), filled sakura play
+  button, a Queue / Equalizer / Sleep timer / Lyrics bottom
+  bar and the bottom wave visualizer below it; speed, pitch
+  and reverse moved into the three-dot menu in this
+  identity. Sakura surfaces in Light (blush), Dark (plum)
+  and AMOLED (true black, dim plum containers); Material
+  You still applies only while Waifu Theme is off and is
+  warmed into the sakura accent here. Design inspiration
+  for the Online home / player patterns (shelf headers,
+  chip row, Quick picks cards, search suggestions):
+  Metrolist (https://github.com/MetrolistGroup/Metrolist,
+  GPL-3.0), implemented Hibiki's own way; no Metrolist
+  source code was copied.
+- **Single Lyrics / single Sleep timer (0.5.88)**: in
+  Hibiki Main and Blazify, Lyrics and Sleep timer each
+  appear exactly once, in the player bottom bar - the
+  duplicate title-row lyrics button and the three-dot menu
+  entries are removed. The one Sleep timer button opens a
+  sheet with every option (5/10/15 min, Custom, end of
+  this song, cancel), so nothing is lost. Blazify is
+  otherwise unchanged; Waifu Theme is untouched.
+- **Comfortable bottom nav (0.5.85, Waifu Theme / Hibiki Main)**: the floating
+  navigation pill is a proper 68 dp tall with real icon and
+  label padding, sits above the gesture bar with a clear
+  margin (labels are never cramped under the gesture pill),
+  and the mini player above it has a balanced gap. It still
+  hides smoothly while you scroll down through any tab's
+  list and floats back when you scroll up; the mini player
+  always stays visible and slides down into the freed
+  space, so playback controls never disappear.
+- **Blazify identity (0.5.87)**: the third design identity
+  is now **Blazify**, a completely different layout structure
+  that feels like a different app - switching identity
+  restarts the app screen so the whole UI changes in one go.
+  Home: centred logo wordmark, a colourful greeting card
+  with a "For you" chip, outline shortcut chips, a pill
+  search bar, Quick picks as plain list rows, a "Jump back
+  in" tile grid and shelf artwork with titles under it.
+  Library: a "Yours" header with summary tiles and plain
+  song rows. Player: a deep artwork-colour gradient, "Now
+  Playing" header, the signature ring player (circular
+  artwork inside a progress ring, elapsed / total time above
+  it, dot at the current position), capsule seek bar, a big
+  rounded-square play button and a Queue / Equalizer / Sleep
+  timer / Lyrics bottom bar. Navigation: a flat bottom bar
+  (Home / Library / Equalizer, selected pill behind the icon
+  only) under a capsule mini player with ring artwork and
+  outline-circle transport buttons. Warm ember accent over a
+  near-black (pure black in AMOLED) or warm off-white canvas;
+  Material You still applies only while Waifu Theme is off
+  and is warmed into the ember accent here. No waifu art in
+  this identity. Waifu Theme layout is unchanged (Hibiki
+  Main got its own sakura redesign in 0.5.88). Design
+  inspiration: Blazify
+  (https://github.com/rajendra7169/blazify, GPL-3.0),
+  implemented Hibiki's own way; no Blazify source code was
+  copied. If you were using the previous third identity, you
+  land in Blazify automatically after updating - including
+  when restoring an older backup.
+- **Player and nav polish (0.5.83)**: the bottom navigation
+  is a compact slim pill with no empty space below the
+  labels; the +/-10 second buttons are gone - double-tap
+  the left or right side of the player artwork to seek
+  -10s / +10s with on-artwork feedback (single taps and the
+  companion face tap are unchanged); like/dislike show the
+  real counts from YouTube Music when its answer carries
+  them, and hide the counts when it does not (never faked);
+  selected design-identity rows use paired on-colours, so
+  text stays readable with Material You in Light, Dark and
+  AMOLED across all identities.
+- **Design identities (0.5.81, audited in 0.5.82)**: pick one complete look in
+  Settings > Appearance, never mixed - **Waifu Theme** (the
+  signature companion design), **Hibiki Main** (the classic
+  non-waifu look), or the third identity (replaced by
+  **Blazify** in 0.5.87 - see above). Heroes and cards
+  are compact and premium-minimal, so songs show on the
+  first screen: Quick Picks is a swipeable artwork carousel,
+  Liked Music shows a collage of your real artwork instead
+  of YouTube's giant thumbs-up, duplicates are deduped
+  everywhere, the player has a clean background with no
+  colour wash over the character/thumbnail (ring player and
+  mini-player ring kept), and the bottom nav is a floating
+  pill. Design inspiration: Blazify,
+  implemented Hibiki's own way; no other app's source was
+  read or copied.
+- **Audit fixes (0.5.78)**: autoplay never queues a song
+  already in your queue, device-song autoplay needs a strict
+  title/artist match, and a failed autoplay fetch retries
+  after a minute; backup restore now applies the restored
+  EQ live and rejects corrupt entries instead of restoring
+  them empty, and a mistyped import password no longer
+  forces re-picking the file; only the chosen lyrics result
+  is cached (plain provider answers no longer overwrite the
+  saved store on the way), and TTML lines whose timing sits
+  on the first word span are kept.
+- **New look (0.5.77)**: big full-thumbnail Quick Picks hero
+  card and shelf tiles on the Online home, full-screen artwork
+  player background with gradient, artwork-derived accent
+  colours, and a ring player (circular artwork inside a
+  progress ring with elapsed / total time). Design inspiration:
+  Blazify, implemented Hibiki's own way.
+  Waifu Theme designs stay exactly as they were; Material You
+  wallpaper colours apply only while Waifu Theme is off
+  (Settings > Appearance) and never mix with it.
+- **Endless autoplay (0.5.77)**: when a queue or playlist
+  ends, related songs keep playing until you stop, like
+  YouTube Music. Toggle in Settings > Library (on by
+  default); repeat and the sleep timer still win.
+- **Made for you (0.5.77)**: an Online home shelf suggested
+  from your own listening taste (Stats top artists and
+  songs), alongside the signed-in YouTube Music shelves.
+- **Backup (0.5.77)** (Settings > Backup): export settings,
+  stats, history, playlists, favourites and saved lyrics.
+  Two types: **without login** (plain file; restoring signs
+  you out, fresh sign-in needed) or **with login details**
+  (includes your YouTube Music session, whole file encrypted
+  with your password - AES-256-GCM + PBKDF2; anyone with the
+  file and password can access the account, so keep both
+  safe). Import validates the file, shows what it contains,
+  and confirms before replacing anything; a failed restore
+  keeps your previous data. Downloaded song files stay in
+  Download/Hibiki and are not in the backup.
+- **Visualizer sliders (0.5.77)**: opacity and thickness in
+  Settings > Visualizer, live preview, position unchanged.
+- **More lyrics sources (0.5.77)**: local and YouTube Music
+  lyrics keep their priority, then an internal auto-fallback
+  chain - LRCLIB, BetterLyrics, LyricsPlus, Paxsenix
+  (Apple Music) and Lyrics.ovh (plain, last resort). No
+  provider settings: first synced lyrics win, cached
+  on-device (Paxsenix matching is strict title/artist/
+  duration; the other providers are queried by cleaned
+  title + artist and cannot always be verified). Thanks to those free public
+  lyrics services.
 
 - **Search (Online)**: Songs / Albums / Artists tabs like
   YouTube Music, search suggestions while typing (debounced, so
@@ -76,8 +464,8 @@ fallback when a song cannot be fetched from YouTube at all.
 - **Lyrics**: embedded lyrics, synced .lrc files, and optional
   in-app fetch saved with each song for offline use. Online
   songs fetch from YouTube Music first — the song's own source,
-  synced when YouTube Music has timed lyrics — and LRCLIB is
-  only tried when the source has none.
+  synced when YouTube Music has timed lyrics — then the
+  internal provider chain above fills any gap.
 - **Now Playing art mode**: three modes in the 3-dot menu —
   Show thumbnail (the song's own art), Character face (the
   current waifu theme's face, tap to change expression), and
@@ -88,7 +476,7 @@ fallback when a song cannot be fetched from YouTube at all.
   square mini, waifu theme) with circular artwork/faces, previous,
   play/pause and next controls on every widget, two-line auto-sizing
   song titles, and background opacity in Settings.
-- **Waifu Theme UI** (Settings > Companion): toggle to retheme the whole app after the selected companion - character palette, pose-art hero card, character-voice greeting, and a faint character background with adjustable opacity (0-40%). Auto mode follows the rotating companion.
+- **Waifu Theme UI** (Settings > Companion): toggle to retheme the whole app after the selected companion - the Hibiki Main layout with character palette, pose-art hero card, character logos, character-voice greeting, see-through surfaces, and a faint character background with adjustable opacity (0-40%) over it. Auto mode follows the rotating companion. Material You never applies in Waifu Theme.
 
 - **First-launch Terms & Conditions**: a simple, cute terms screen
   on first open (your device library needs no account and plays
@@ -121,7 +509,7 @@ fallback when a song cannot be fetched from YouTube at all.
   All / Favorites / Recent filters, balanced hero card with now-playing.
   Each song has a three-dot menu: Play, Play next, Add to queue,
   Favorite, Song info.
-- **Online (YouTube Music, Metrolist style)**: the app opens to the
+- **Online (YouTube Music, Metrolist-inspired patterns, credited above)**: the app opens to the
   Online tab when there is internet (Library when offline). Home
   shelves (Quick picks and more) and search come from YouTube Music,
   with the same waifu theme. Signing in is optional and uses your
@@ -163,11 +551,14 @@ fallback when a song cannot be fetched from YouTube at all.
 - **Background playback** via Media3 ExoPlayer + MediaSession service:
   media notification, lock-screen controls, queue next/previous,
   shuffle, repeat (off/all/one), seek bar, favorites and recents saved
-  on device. Now Playing adds ±10s skip, an **Up Next queue** sheet
-  (tap to jump, remove items), a three-dot menu (Play next / Add to
-  queue / Favorite / Song info / Equalizer / **sleep timer**
-  5/10/15 min, Custom, or end of this song) and queue editing
-  through the Media3 timeline.
+  on device. Now Playing adds double-tap ±10s seek, like/dislike
+  with counts for YouTube Music songs, and a single bottom action
+  bar - **Queue** (the one queue entry; its sheet names the next
+  song, tap a row to jump, remove items), Equalizer, **Sleep
+  timer** (5/10/15 min, Custom, or end of this song) and Lyrics -
+  plus a three-dot menu (Play next / Add to queue / Favorite /
+  Song info / Equalizer) and queue editing through the Media3
+  timeline.
 - **Back behavior**: closing Settings, Downloads or the Online
   login returns to the tab you were on when you opened it; back
   from any tab, and closing the Equalizer, returns to the landing
@@ -199,7 +590,11 @@ fallback when a song cannot be fetched from YouTube at all.
   (bands, bass boost %, preamp; no added virtualizer/loudness,
   because allEQ presets have none), so they give the same
   result as in allEQ on earphones and Bluetooth speakers.
-  The Equalizer tab is EQ-only.
+  The Equalizer screen also holds the Pitch - / Pitch +
+  and Reverse controls (0.5.99, moved out of Now Playing;
+  see above) - they are playback effects, not part of any
+  EQ preset, and changing them never makes the preset
+  Custom or asks to save.
 - **Settings screen** (gear icon, top corner): everything else lives
   there, in sections - **Companion** (character selector, above),
   **Stats**, **Logs**, **Updates**, **Appearance** (Light / Dark / **AMOLED**
@@ -313,7 +708,7 @@ still installs for testing. Never commit your keystore or passwords.
 
 ## Credits
 
-Hibiki is written for D.Paradox and builds on two open-source
+Hibiki is written for D.Paradox and builds on open-source
 projects:
 
 - **Lune** — Compose music player: structure, animation feel and
@@ -371,6 +766,20 @@ projects:
   from InterTune's public docs (docs/403.md, FAQ) and
   YouTubeClient.kt on the web, and re-implemented in Hibiki's own
   Innertube client. Thank you, InterTune.
+- **Blazify** (GPL-3.0, https://github.com/rajendra7169/blazify) —
+  design inspiration for the Blazify identity (0.5.87) and the
+  ring player (0.5.77): greeting-card home, Quick picks list,
+  flat bottom navigation, capsule mini player, artwork-colour
+  player gradient and the circular-artwork progress ring with
+  the time above it. Inspiration only, from its screenshots
+  and design; implemented Hibiki's own way, no Blazify source
+  code was copied. Thank you, Blazify.
+- **Return YouTube Dislike** (https://returnyoutubedislike.com) —
+  the public API behind the dislike count beside the player
+  thumbs (0.5.93), and the like count when YouTube's own
+  answer carries none. Only the video ID is sent; it can be
+  turned off in Settings > Library. Thank you, Return
+  YouTube Dislike.
 - **Shirabe** (GPL-3.0, https://github.com/saha-likhon/shirabe) —
   a Hibiki fork whose instant-play streaming taught two lessons
   adopted here: exact user-agent matching per resolving client

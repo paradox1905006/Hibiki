@@ -34,7 +34,11 @@ data class VisualizerSettings(
     /** Bounce/smoothing speed multiplier 0.4f..2f. */
     val speed: Float = 1f,
     /** Floating visualizer over other apps (needs overlay permission). */
-    val anywhere: Boolean = false
+    val anywhere: Boolean = false,
+    /** Bar opacity 0.1f..1f (0.5.77). Position/style unchanged. */
+    val opacity: Float = 1f,
+    /** Bar thickness scale 0.4f..1.8f (0.5.77). */
+    val thickness: Float = 1f
 ) {
     companion object {
         /** Soft pink matching the launcher icon. */
@@ -67,10 +71,18 @@ object VisualizerSettingsStore {
                 enabled = prefs.visualizerEnabled(),
                 sizeScale = prefs.visualizerSize().coerceIn(0.5f, 1.6f),
                 speed = prefs.visualizerSpeed().coerceIn(0.4f, 2f),
-                anywhere = prefs.visualizerAnywhere()
+                anywhere = prefs.visualizerAnywhere(),
+                opacity = prefs.visualizerOpacity(),
+                thickness = prefs.visualizerThickness()
             )
             loaded = true
         }
+    }
+
+    /** Re-read from prefs after a backup restore (0.5.77). */
+    fun reload(context: Context) {
+        synchronized(this) { loaded = false }
+        init(context)
     }
 
     fun update(context: Context, settings: VisualizerSettings) {
@@ -84,16 +96,45 @@ object VisualizerSettingsStore {
         prefs.setVisualizerSize(settings.sizeScale)
         prefs.setVisualizerSpeed(settings.speed)
         prefs.setVisualizerAnywhere(settings.anywhere)
+        prefs.setVisualizerOpacity(settings.opacity)
+        prefs.setVisualizerThickness(settings.thickness)
     }
 }
 
 /** App theme choice. AMOLED is true-black for OLED screens. */
 enum class ThemeMode { LIGHT, DARK, AMOLED }
 
+/**
+ * Design identity (0.5.81), like VaultX's multiple identities:
+ * one complete look at a time, never mixed.
+ *
+ * [WAIFU] is the signature companion theme (character palette,
+ * pose background, character logos, face greetings,
+ * transparency) layered over the Hibiki Main layout/structure
+ * (0.5.90; see usesMainLayout in Theme.kt). [MAIN] is that same
+ * layout in sakura/plum with no waifu theme. [BLAZIFY] (0.5.87) is a
+ * completely different layout structure - greeting-card home
+ * with a Quick picks list, flat bottom navigation, capsule
+ * mini player and a ring player over artwork-derived colour -
+ * with no waifu art. Design inspiration: Blazify
+ * (github.com/rajendra7169/blazify, GPL-3.0), credited here and
+ * in the README; implemented Hibiki's own way, no Blazify
+ * source code was copied. Material You applies only while the
+ * identity is not [WAIFU].
+ */
+enum class DesignIdentity { WAIFU, MAIN, BLAZIFY }
+
 data class ThemeSettings(
     val mode: ThemeMode = ThemeMode.DARK,
     /** Translucent glassy cards with a subtle animated sheen. */
-    val liquidGlass: Boolean = false
+    val liquidGlass: Boolean = false,
+    /**
+     * Material You dynamic colour (0.5.77). Applies ONLY when
+     * Waifu Theme is off; the two never mix.
+     */
+    val materialYou: Boolean = true,
+    /** Whole-app design identity; see [DesignIdentity]. */
+    val identity: DesignIdentity = DesignIdentity.MAIN
 )
 
 /** Process-wide theme settings, backed by [HibikiPrefs]. */
@@ -107,9 +148,32 @@ object ThemeSettingsStore {
         synchronized(this) {
             if (loaded) return
             val prefs = HibikiPrefs(context.applicationContext)
-            _settings.value = ThemeSettings(prefs.themeMode(), prefs.liquidGlass())
+            _settings.value = ThemeSettings(
+                prefs.themeMode(), prefs.liquidGlass(),
+                prefs.materialYouEnabled(),
+                prefs.designIdentity()
+            )
             loaded = true
+            // One truth (0.5.87 audit): the identity wins over
+            // the long-standing Waifu Theme flag. An older or
+            // inconsistent backup could restore the two out of
+            // sync (for example the removed third identity with
+            // the waifu flag still on); without this, waifu
+            // readers such as the lock screen could show waifu
+            // art inside Blazify. Material You likewise never
+            // applies in the Waifu identity (see HibikiTheme).
+            val waifuExpected =
+                _settings.value.identity == DesignIdentity.WAIFU
+            if (prefs.waifuThemeEnabled() != waifuExpected) {
+                WaifuThemeStore.setEnabled(context, waifuExpected)
+            }
         }
+    }
+
+    /** Re-read from prefs after a backup restore (0.5.77). */
+    fun reload(context: Context) {
+        synchronized(this) { loaded = false }
+        init(context)
     }
 
     fun update(context: Context, settings: ThemeSettings) {
@@ -118,5 +182,14 @@ object ThemeSettingsStore {
         val prefs = HibikiPrefs(context.applicationContext)
         prefs.setThemeMode(settings.mode)
         prefs.setLiquidGlass(settings.liquidGlass)
+        prefs.setMaterialYouEnabled(settings.materialYou)
+        prefs.setDesignIdentity(settings.identity)
+        // Keep the long-standing Waifu Theme flag in sync: it is
+        // true exactly while the Waifu identity is selected, so
+        // every existing waifu reader (background, lock screen,
+        // floating visualizer, backup) keeps working unchanged.
+        WaifuThemeStore.setEnabled(
+            context, settings.identity == DesignIdentity.WAIFU
+        )
     }
 }

@@ -80,6 +80,7 @@ import com.dparadox.hibiki.data.CompanionStore
 import com.dparadox.hibiki.data.LyricsRepository
 import com.dparadox.hibiki.data.LyricsResult
 import com.dparadox.hibiki.data.Song
+import com.dparadox.hibiki.data.DesignIdentity
 import com.dparadox.hibiki.data.ThemeMode
 import com.dparadox.hibiki.data.WaifuThemeStore
 import com.dparadox.hibiki.data.ThemeSettingsStore
@@ -91,6 +92,7 @@ import com.dparadox.hibiki.ui.CompanionCharacter
 import com.dparadox.hibiki.ui.rememberCurrentCompanion
 import com.dparadox.hibiki.ui.BottomWaveVisualizer
 import com.dparadox.hibiki.ui.HibikiTheme
+import com.dparadox.hibiki.ui.LocalDesignIdentity
 import com.dparadox.hibiki.ui.SyncedLyricsView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -158,10 +160,16 @@ class LockScreenActivity : ComponentActivity() {
                 mode = if (theme.mode == ThemeMode.LIGHT) ThemeMode.DARK
                 else theme.mode,
                 liquidGlass = theme.liquidGlass,
-                waifuChoice = if (waifu.enabled) companion.choice else null
+                dynamicColor = theme.materialYou &&
+                    theme.identity != DesignIdentity.WAIFU,
+                waifuChoice = if (
+                    theme.identity == DesignIdentity.WAIFU
+                ) companion.choice else null,
+                identity = theme.identity
             ) {
                 LockScreenContent(
-                    waifuEnabled = waifu.enabled,
+                    waifuEnabled =
+                        theme.identity == DesignIdentity.WAIFU,
                     waifuBackgroundOpacity = waifu.backgroundOpacity,
                     companion = companion,
                     amoled = theme.mode == ThemeMode.AMOLED,
@@ -416,6 +424,22 @@ private fun LockScreenContent(
                                 MaterialTheme.colorScheme.background,
                                 MaterialTheme.colorScheme.primaryContainer
                                     .copy(alpha = 0.65f),
+                                MaterialTheme.colorScheme.background
+                            )
+                        )
+                    }
+                    LocalDesignIdentity.current ==
+                        DesignIdentity.BLAZIFY -> {
+                        // Blazify: warm accent-container
+                        // gradient on the lock screen too, like
+                        // its player, never the Main identity's
+                        // purple gradient.
+                        Brush.verticalGradient(
+                            listOf(
+                                MaterialTheme.colorScheme
+                                    .primaryContainer
+                                    .copy(alpha = 0.65f),
+                                MaterialTheme.colorScheme.background,
                                 MaterialTheme.colorScheme.background
                             )
                         )

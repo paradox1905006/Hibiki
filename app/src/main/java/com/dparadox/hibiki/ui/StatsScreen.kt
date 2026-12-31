@@ -324,15 +324,20 @@ fun StatsSettingsSection() {
 @Composable
 private fun GardenHeroCard(stats: StatsSnapshot) {
     val companion = rememberCurrentCompanion()
+    // Grow with large accessibility fonts so the total and
+    // subline never clip inside the fixed-height card.
+    val heroFontScale =
+        androidx.compose.ui.platform.LocalDensity.current
+            .fontScale.coerceIn(1f, 1.35f)
     Card(
-        shape = RoundedCornerShape(28.dp),
+        shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
             containerColor = glassCardColor(MaterialTheme.colorScheme.primaryContainer)
         ),
         modifier = Modifier
             .fillMaxWidth()
-            .height(192.dp)
-            .liquidGlass(RoundedCornerShape(28.dp))
+            .height((160f * heroFontScale).dp)
+            .liquidGlass(RoundedCornerShape(24.dp))
     ) {
         Box(
             modifier = Modifier
@@ -380,7 +385,7 @@ private fun GardenHeroCard(stats: StatsSnapshot) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "Your listening garden",
-                            style = MaterialTheme.typography.headlineSmall,
+                            style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )

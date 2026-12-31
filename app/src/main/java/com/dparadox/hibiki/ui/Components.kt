@@ -89,6 +89,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.dparadox.hibiki.data.DesignIdentity
 import com.dparadox.hibiki.data.Song
 import com.dparadox.hibiki.data.VisualizerColorMode
 import com.dparadox.hibiki.data.VisualizerSettingsStore
@@ -134,7 +135,15 @@ fun AlbumArt(
     // write in the Now Playing menu re-emits the flow and every
     // AlbumArt recomposes with the new mode.
     val chosenMode = rememberThumbnailMode()
-    val artMode = if (useArtMode) chosenMode else ThumbnailMode.SHOW_THUMBNAIL
+    // Blazify identity has no waifu art: a stored
+    // character-face mode shows the real thumbnail there.
+    val artMode = when {
+        !useArtMode -> ThumbnailMode.SHOW_THUMBNAIL
+        chosenMode == ThumbnailMode.CHARACTER_FACE &&
+            LocalDesignIdentity.current == DesignIdentity.BLAZIFY ->
+            ThumbnailMode.SHOW_THUMBNAIL
+        else -> chosenMode
+    }
     val artKey = song?.let { "${it.id}|${it.uri}|${it.albumId}|${it.thumbnailUrl}" }
     var bitmap by remember(artKey) { mutableStateOf<Bitmap?>(null) }
     // Distinguishes "still loading" from "song truly has no art", so
@@ -255,6 +264,102 @@ fun AlbumArt(
             )
         }
     }
+}
+
+/**
+ * Load a song's artwork bitmap (remote thumbnail first, then
+ * embedded cover) for the full-screen player backdrop and
+ * artwork-derived colours (0.5.77). Null while loading or when
+ * the song has no art. Same sources as [AlbumArt].
+ */
+@Composable
+fun rememberSongArtwork(song: Song?): Bitmap? {
+    val context = LocalContext.current
+    val artKey = song?.let { "${it.id}|${it.uri}|${it.thumbnailUrl}" }
+    var bitmap by remember(artKey) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(artKey) {
+        bitmap = null
+        val current = song ?: return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) {
+            val remote = current.thumbnailUrl
+                ?.takeIf {
+                    it.startsWith("http://") ||
+                        it.startsWith("https://")
+                }
+                ?.let { url ->
+                    var connection: HttpURLConnection? = null
+                    try {
+                        connection =
+                            URL(url).openConnection() as HttpURLConnection
+                        connection.connectTimeout = 8_000
+                        connection.readTimeout = 8_000
+                        BitmapFactory.decodeStream(connection.inputStream)
+                    } catch (e: Exception) {
+                        null
+                    } finally {
+                        connection?.disconnect()
+                    }
+                }
+            if (remote != null) return@withContext remote
+            try {
+                val retriever = android.media.MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(context, current.uri)
+                    retriever.embeddedPicture?.let {
+                        BitmapFactory.decodeByteArray(it, 0, it.size)
+                    }
+                } finally {
+                    try { retriever.release() } catch (e: Exception) { }
+                }
+            } catch (e: Exception) {
+                null
+            }
+        }
+        coroutineContext.ensureActive()
+        bitmap = loaded
+    }
+    return bitmap
+}
+
+/**
+ * Artwork-derived accent colour by simple bitmap sampling
+ * (0.5.77): average the saturated, mid-bright pixels of a
+ * downscaled copy. Null when the art is monochrome, so the
+ * theme colour stays in charge.
+ */
+fun artworkAccentColor(bitmap: Bitmap?): Color? {
+    if (bitmap == null || bitmap.width == 0 || bitmap.height == 0) {
+        return null
+    }
+    val small = try {
+        Bitmap.createScaledBitmap(bitmap, 24, 24, true)
+    } catch (e: Exception) {
+        return null
+    }
+    var rSum = 0L
+    var gSum = 0L
+    var bSum = 0L
+    var count = 0
+    val hsv = FloatArray(3)
+    for (y in 0 until small.height) {
+        for (x in 0 until small.width) {
+            val pixel = small.getPixel(x, y)
+            android.graphics.Color.colorToHSV(pixel, hsv)
+            if (hsv[1] >= 0.18f && hsv[2] in 0.22f..0.97f) {
+                rSum += android.graphics.Color.red(pixel)
+                gSum += android.graphics.Color.green(pixel)
+                bSum += android.graphics.Color.blue(pixel)
+                count++
+            }
+        }
+    }
+    if (small !== bitmap) small.recycle()
+    if (count < 8) return null
+    return Color(
+        (rSum / count).toInt(),
+        (gSum / count).toInt(),
+        (bSum / count).toInt()
+    )
 }
 
 /**
@@ -410,31 +515,35 @@ fun BottomWaveVisualizer(
         busLevels
     }
 
+    // Bars are one solid colour at the opacity slider's
+    // value, consistent over their full height, in every
+    // identity and theme (0.5.93): the old alpha gradient /
+    // brightness ramp faded the bar tops pale, worst in
+    // Light (user screenshot). The opacity slider is the
+    // only thing that sets bar alpha now.
     Canvas(modifier = modifier) {
         val bars = levels.size
         if (bars == 0) return@Canvas
         val gap = size.width * 0.012f
-        val barWidth = (size.width - gap * (bars + 1)) / bars
+        val slotWidth = (size.width - gap * (bars + 1)) / bars
+        // Thickness slider (0.5.77): bars grow/shrink inside their
+        // slot, centred, never overlapping the next band.
+        val barWidth = (slotWidth * settings.thickness)
+            .coerceAtMost(slotWidth + gap * 0.8f)
+        val opacity = settings.opacity.coerceIn(0.1f, 1f)
         val maxHeight = size.height
         val minHeight = 4f
         for (i in 0 until bars) {
             // No centre envelope: treble corners must jump as
             // freely as the bass centre.
             val level = (levels[i] * playFactor).coerceIn(0f, 1f)
-            val x = gap + i * (barWidth + gap)
+            val x = gap + i * (slotWidth + gap) + (slotWidth - barWidth) / 2f
             when (settings.style) {
                 VisualizerStyle.BEAM -> {
                     val barHeight = minHeight + level * (maxHeight - minHeight)
                     val y = size.height - barHeight
                     drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                baseColor.copy(alpha = 0.95f),
-                                baseColor.copy(alpha = 0.45f)
-                            ),
-                            startY = y,
-                            endY = size.height
-                        ),
+                        color = baseColor.copy(alpha = opacity),
                         topLeft = Offset(x, y),
                         size = DrawSize(barWidth, barHeight),
                         cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
@@ -451,10 +560,8 @@ fun BottomWaveVisualizer(
                     for (row in 0 until filled) {
                         val y = size.height - (row + 1) * boxHeight - row * boxGap
                         if (y < -boxHeight) break
-                        // Brighter toward the top of the stack.
-                        val frac = if (rows <= 1) 1f else row.toFloat() / (rows - 1)
                         drawRoundRect(
-                            color = baseColor.copy(alpha = 0.45f + 0.55f * frac),
+                            color = baseColor.copy(alpha = opacity),
                             topLeft = Offset(x, y),
                             size = DrawSize(barWidth, boxHeight),
                             cornerRadius = CornerRadius(2.5f, 2.5f)
@@ -463,7 +570,7 @@ fun BottomWaveVisualizer(
                     if (filled == 0) {
                         // Resting single dim box so the row never vanishes.
                         drawRoundRect(
-                            color = baseColor.copy(alpha = 0.30f),
+                            color = baseColor.copy(alpha = 0.30f * opacity),
                             topLeft = Offset(x, size.height - boxHeight),
                             size = DrawSize(barWidth, boxHeight),
                             cornerRadius = CornerRadius(2.5f, 2.5f)

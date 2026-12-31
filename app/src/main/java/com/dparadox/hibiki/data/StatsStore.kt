@@ -134,6 +134,16 @@ object StatsStore {
         }
     }
 
+    /** Re-read from prefs after a backup restore (0.5.77). */
+    @Synchronized
+    fun reload(context: Context) {
+        prefs = null
+        days.clear()
+        songs.clear()
+        sinceMs = 0L
+        init(context)
+    }
+
     private fun todayKey(nowMs: Long = System.currentTimeMillis()): String =
         synchronized(dayFormat) { dayFormat.format(java.util.Date(nowMs)) }
 

@@ -725,6 +725,12 @@ class HibikiPrefs(context: Context) {
     fun setThemeMode(mode: ThemeMode) { prefs.edit().putString(KEY_THEME_MODE, mode.name).apply() }
     fun liquidGlass(): Boolean = prefs.getBoolean(KEY_LIQUID_GLASS, false)
     fun setLiquidGlass(enabled: Boolean) { prefs.edit().putBoolean(KEY_LIQUID_GLASS, enabled).apply() }
+    /** Material You dynamic colour; only used when Waifu Theme is off. */
+    fun materialYouEnabled(): Boolean =
+        prefs.getBoolean(KEY_MATERIAL_YOU, true)
+    fun setMaterialYouEnabled(v: Boolean) {
+        prefs.edit().putBoolean(KEY_MATERIAL_YOU, v).apply()
+    }
 
     fun visualizerEnabled(): Boolean = prefs.getBoolean(KEY_VIS_ENABLED, true)
     fun setVisualizerEnabled(v: Boolean) { prefs.edit().putBoolean(KEY_VIS_ENABLED, v).apply() }
@@ -734,6 +740,26 @@ class HibikiPrefs(context: Context) {
     fun setVisualizerSpeed(v: Float) { prefs.edit().putFloat(KEY_VIS_SPEED, v).apply() }
     fun visualizerAnywhere(): Boolean = prefs.getBoolean(KEY_VIS_ANYWHERE, false)
     fun setVisualizerAnywhere(v: Boolean) { prefs.edit().putBoolean(KEY_VIS_ANYWHERE, v).apply() }
+    /** Visualizer bar opacity 0.1f..1f (0.5.77 slider). */
+    fun visualizerOpacity(): Float =
+        prefs.getFloat(KEY_VIS_OPACITY, 1f).coerceIn(0.1f, 1f)
+    fun setVisualizerOpacity(v: Float) {
+        prefs.edit().putFloat(KEY_VIS_OPACITY, v.coerceIn(0.1f, 1f)).apply()
+    }
+    /** Visualizer bar thickness scale 0.4f..1.8f (0.5.77 slider). */
+    fun visualizerThickness(): Float =
+        prefs.getFloat(KEY_VIS_THICKNESS, 1f).coerceIn(0.4f, 1.8f)
+    fun setVisualizerThickness(v: Float) {
+        prefs.edit().putFloat(KEY_VIS_THICKNESS, v.coerceIn(0.4f, 1.8f)).apply()
+    }
+    /**
+     * Endless autoplay (0.5.77): when the queue ends, keep playing
+     * related songs until the user stops. Default on.
+     */
+    fun autoplayEnabled(): Boolean = prefs.getBoolean(KEY_AUTOPLAY, true)
+    fun setAutoplayEnabled(v: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTOPLAY, v).apply()
+    }
     /** Floating visualizer vertical position as fraction of screen height, -1 = unset. */
     fun overlayYFraction(): Float = prefs.getFloat(KEY_OVERLAY_Y, -1f)
     fun setOverlayYFraction(v: Float) { prefs.edit().putFloat(KEY_OVERLAY_Y, v).apply() }
@@ -782,6 +808,56 @@ class HibikiPrefs(context: Context) {
         prefs.getBoolean(KEY_JIOSAAVN_FALLBACK, true)
     fun setJioSaavnFallbackEnabled(v: Boolean) {
         prefs.edit().putBoolean(KEY_JIOSAAVN_FALLBACK, v).apply()
+    }
+
+    /**
+     * Return YouTube Dislike counts (0.5.93): YouTube does
+     * not publish a dislike count (and its Music /next answer
+     * carries no like count either), so when the YouTube
+     * answers have no count, Hibiki may ask the Return
+     * YouTube Dislike API (only the videoId is sent) and
+     * show its like/dislike counts beside the thumbs.
+     * Default on; turning it off means counts come from
+     * YouTube answers only.
+     */
+    fun returnYouTubeDislikeEnabled(): Boolean =
+        prefs.getBoolean(KEY_RETURN_YOUTUBE_DISLIKE, true)
+    fun setReturnYouTubeDislikeEnabled(v: Boolean) {
+        prefs.edit()
+            .putBoolean(KEY_RETURN_YOUTUBE_DISLIKE, v).apply()
+    }
+
+    /**
+     * Design identity (0.5.81). Installs from before identities
+     * existed have no stored value: derive it from the Waifu
+     * Theme flag so nobody's look changes on update (waifu on
+     * stays Waifu, waifu off stays Hibiki Main).
+     *
+     * Migration (0.5.87): the previous third identity was removed
+     * and replaced by Blazify. A stored value naming that removed
+     * identity - from an older install or from restoring an older
+     * backup - maps to [DesignIdentity.BLAZIFY] and is rewritten
+     * in place, so the user lands in the successor identity
+     * instead of crashing or silently falling back. Any other
+     * unknown value still falls back to Hibiki Main.
+     */
+    fun designIdentity(): DesignIdentity {
+        val stored = prefs.getString(KEY_DESIGN_IDENTITY, null)
+        if (stored != null) {
+            // Legacy stored name of the removed third identity
+            // (0.5.81-0.5.86). Kept only for this migration.
+            if (stored == "ARCHIVE") {
+                setDesignIdentity(DesignIdentity.BLAZIFY)
+                return DesignIdentity.BLAZIFY
+            }
+            return runCatching { DesignIdentity.valueOf(stored) }
+                .getOrDefault(DesignIdentity.MAIN)
+        }
+        return if (waifuThemeEnabled()) DesignIdentity.WAIFU
+        else DesignIdentity.MAIN
+    }
+    fun setDesignIdentity(identity: DesignIdentity) {
+        prefs.edit().putString(KEY_DESIGN_IDENTITY, identity.name).apply()
     }
 
     fun waifuThemeEnabled(): Boolean = prefs.getBoolean(KEY_WAIFU_THEME, false)
@@ -1002,10 +1078,14 @@ class HibikiPrefs(context: Context) {
         private const val KEY_VIS_COLOR = "vis_static_color"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_LIQUID_GLASS = "liquid_glass"
+        private const val KEY_MATERIAL_YOU = "material_you"
         private const val KEY_VIS_ENABLED = "vis_enabled"
         private const val KEY_VIS_SIZE = "vis_size"
         private const val KEY_VIS_SPEED = "vis_speed"
         private const val KEY_VIS_ANYWHERE = "vis_anywhere"
+        private const val KEY_VIS_OPACITY = "vis_opacity"
+        private const val KEY_VIS_THICKNESS = "vis_thickness"
+        private const val KEY_AUTOPLAY = "autoplay_related"
         private const val KEY_OVERLAY_Y = "overlay_y_fraction"
         private const val KEY_LIBRARY_MODE = "library_mode"
         private const val KEY_LIBRARY_FOLDERS = "library_folders"
@@ -1017,8 +1097,11 @@ class HibikiPrefs(context: Context) {
         private const val KEY_LIBRARY_SORT = "library_sort_order"
         private const val KEY_SELECTED_FOLDER = "selected_folder_key"
         private const val KEY_COMPANION = "companion_choice"
+        private const val KEY_DESIGN_IDENTITY = "design_identity"
         private const val KEY_WAIFU_THEME = "waifu_theme_enabled"
         private const val KEY_JIOSAAVN_FALLBACK = "jiosaavn_fallback"
+        private const val KEY_RETURN_YOUTUBE_DISLIKE =
+            "return_youtube_dislike_counts"
         private const val KEY_WAIFU_BG_OPACITY = "waifu_bg_opacity"
         private const val KEY_SLEEP_ENDS_AT = "sleep_ends_at_ms"
         private const val KEY_SLEEP_END_OF_SONG = "sleep_at_end_of_song"

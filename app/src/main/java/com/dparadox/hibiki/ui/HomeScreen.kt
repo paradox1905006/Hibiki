@@ -28,7 +28,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -36,6 +35,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
@@ -117,6 +117,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.dparadox.hibiki.data.DesignIdentity
 import com.dparadox.hibiki.data.DownloadsStore
 import com.dparadox.hibiki.data.HibikiPrefs
 import com.dparadox.hibiki.data.LibraryMode
@@ -584,7 +585,7 @@ fun HomeScreen(
         state = listState,
         modifier = Modifier.fillMaxSize()
             .nestedScroll(searchScrollConnection),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 110.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item(key = "hero") {
@@ -906,13 +907,12 @@ private fun HeroCard(
     onOpenNowPlaying: () -> Unit,
     onOpenEqualizer: () -> Unit
 ) {
-    // Kawaii time-of-day greeting: a few cute variants per slot,
-    // picked stably for the day so it doesn't flicker between
-    // recompositions, but changes from day to day.
-    // Rotating cute greeting: a new line every minute (30 per character).
+    // Compact hero (0.5.81): fixed height, so songs are visible
+    // on the first screen. The old card used fillMaxSize plus a
+    // weighted spacer inside the LazyColumn, which stretched it
+    // to most of the viewport. Greeting, face, song count, EQ
+    // shortcut and now-playing row all stay, just tighter.
     var minuteTick by remember { mutableLongStateOf(System.currentTimeMillis() / 60_000L) }
-    // Time-of-day greeting refreshes when the hour slot changes,
-    // not only when HomeScreen is recreated.
     val greeting = remember(minuteTick / 60L) { kawaiiGreeting() }
     LaunchedEffect(Unit) {
         while (true) {
@@ -921,23 +921,48 @@ private fun HeroCard(
             delay(60_000L - (now % 60_000L) + 250L)
         }
     }
-    // Companion face beside the greeting (instead of any emoji):
-    // pinned character, or Auto rotation every few minutes.
     val companion = rememberCurrentCompanion()
-    // Expression follows the time of day (happy day, shy evening,
-    // angry pout deep at night). Tapping the face cycles it for fun;
-    // the override resets when the time slot changes / app reopens.
     val timeExpression = rememberTimeExpression()
     var tapExpression by remember(timeExpression) {
         mutableStateOf<CompanionExpression?>(null)
     }
     val expression = tapExpression ?: timeExpression
+    val blazify =
+        LocalDesignIdentity.current == DesignIdentity.BLAZIFY
+    // Fixed compact height at normal font scale; grows a
+    // little with large accessibility fonts so the greeting
+    // and now-playing row never clip inside the card.
+    val heroFontScale =
+        androidx.compose.ui.platform.LocalDensity.current
+            .fontScale.coerceIn(1f, 1.35f)
+    val heroContainer = MaterialTheme.colorScheme.primaryContainer
+    val onHero = MaterialTheme.colorScheme.onPrimaryContainer
+    if (blazify) {
+        // Blazify library header (0.5.87): "Yours" title plus
+        // two summary tiles - a different arrangement from the
+        // greeting hero card below, which Waifu / Main keep
+        // unchanged.
+        BlazifyLibraryHeader(
+            songCount = songCount,
+            currentSong = currentSong,
+            isPlaying = isPlaying,
+            onTogglePlayPause = onTogglePlayPause,
+            onOpenNowPlaying = onOpenNowPlaying,
+            onOpenEqualizer = onOpenEqualizer
+        )
+        return
+    }
     Card(
-        shape = RoundedCornerShape(28.dp),
+        shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
-            containerColor = glassCardColor(MaterialTheme.colorScheme.primaryContainer)
+            containerColor = glassCardColor(heroContainer)
         ),
-        modifier = Modifier.fillMaxWidth().heightIn(min = 196.dp).liquidGlass(RoundedCornerShape(28.dp))
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(
+                (168f * heroFontScale).dp
+            )
+            .liquidGlass(RoundedCornerShape(24.dp))
     ) {
         Box(
             modifier = Modifier.fillMaxSize().background(
@@ -949,8 +974,8 @@ private fun HeroCard(
                 )
             )
         ) {
-            // Prototype hero: character pose art fading in from the
-            // right edge (waifu mode), gradient keeps text readable.
+            // Waifu identity only: character pose art fading in
+            // from the right edge, gradient keeps text readable.
             if (LocalWaifuTheme.current) {
                 Crossfade(
                     targetState = companion.poseRes,
@@ -965,7 +990,7 @@ private fun HeroCard(
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
                             .fillMaxHeight()
-                            .fillMaxWidth(0.46f)
+                            .fillMaxWidth(0.42f)
                     )
                 }
                 Box(
@@ -983,69 +1008,84 @@ private fun HeroCard(
                         )
                 )
             }
-            Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        // Rotating companion greeting every minute,
-                        // whether Waifu Theme UI is on or off; the
-                        // time-of-day subline below is kept either way.
                         Text(
                             text = rotatingGreeting(
                                 companion, minuteTick * 60_000L
                             ),
-                            style = MaterialTheme.typography.headlineSmall,
+                            style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                            color = onHero,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        Text(
-                            text = if (LocalWaifuTheme.current) {
-                                greeting.title + " - " + companion.name
-                            } else {
-                                greeting.subline
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.9f)
-                        )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Text(
-                                text = if (songCount == 1) "1 song in your library"
-                                else "$songCount songs in your library",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                                    .copy(alpha = 0.8f),
+                                text = buildString {
+                                    append(
+                                        if (songCount == 1) "1 song"
+                                        else "$songCount songs"
+                                    )
+                                    append(" \u00b7 ")
+                                    if (LocalWaifuTheme.current) {
+                                        append(greeting.title)
+                                        append(" - ")
+                                        append(companion.name)
+                                    } else {
+                                        append(greeting.subline)
+                                    }
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = onHero.copy(alpha = 0.85f),
                                 modifier = Modifier.weight(1f)
                             )
-                            IconButton(onClick = onOpenEqualizer) {
+                            IconButton(
+                                onClick = onOpenEqualizer,
+                                modifier = Modifier.size(32.dp)
+                            ) {
                                 Icon(
                                     Icons.Filled.GraphicEq,
                                     contentDescription = "Equalizer",
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                    tint = onHero,
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
                     }
-                    Spacer(Modifier.width(12.dp))
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CompanionFace(
-                            character = companion,
-                            size = 56.dp,
-                            animated = true,
-                            expression = expression,
-                            onTap = { tapExpression = expression.next() }
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = companion.shortName,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
-                                .copy(alpha = 0.85f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                        Spacer(Modifier.width(10.dp))
+                        Column(
+                            horizontalAlignment =
+                                Alignment.CenterHorizontally
+                        ) {
+                            CompanionFace(
+                                character = companion,
+                                size = 44.dp,
+                                animated = true,
+                                expression = expression,
+                                onTap = {
+                                    tapExpression = expression.next()
+                                }
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = companion.shortName,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = onHero.copy(alpha = 0.85f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                 }
                 Spacer(Modifier.weight(1f))
                 AnimatedContent(
@@ -1056,50 +1096,259 @@ private fun HeroCard(
                     if (song == null) {
                         Text(
                             text = "Pick a song and let Hibiki resonate.",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                            style = MaterialTheme.typography.titleSmall,
+                            color = onHero,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     } else {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(20.dp))
+                                .clip(RoundedCornerShape(16.dp))
                                 .clickable { onOpenNowPlaying() }
-                                .padding(4.dp)
+                                .padding(2.dp)
                         ) {
-                            AlbumArt(song = song, size = 44.dp, cornerRadius = 12.dp, companionFallback = true)
-                            Spacer(Modifier.width(12.dp))
+                            AlbumArt(
+                                song = song, size = 40.dp,
+                                cornerRadius = 10.dp,
+                                companionFallback = true
+                            )
+                            Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (isPlaying) "Now playing" else "Paused",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f)
+                                    text = (if (isPlaying) {
+                                        "Now playing"
+                                    } else {
+                                        "Paused"
+                                    }) + if (song.artist.isNotBlank()) {
+                                        " \u00b7 " + song.artist
+                                    } else {
+                                        ""
+                                    },
+                                    style = MaterialTheme.typography
+                                        .labelSmall,
+                                    color = onHero.copy(alpha = 0.75f),
+                                    maxLines = 1
                                 )
                                 Text(
                                     text = song.title,
-                                    style = MaterialTheme.typography.titleMedium,
+                                    style = MaterialTheme.typography
+                                        .titleSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                                Text(
-                                    text = song.artist,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                    color = onHero
                                 )
                             }
-                            IconButton(onClick = onTogglePlayPause) {
+                            IconButton(
+                                onClick = onTogglePlayPause,
+                                modifier = Modifier.size(40.dp)
+                            ) {
                                 Icon(
-                                    imageVector = if (isPlaying) Icons.Filled.Pause
-                                    else Icons.Filled.PlayArrow,
-                                    contentDescription = if (isPlaying) "Pause" else "Play",
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.size(34.dp)
+                                    imageVector = if (isPlaying) {
+                                        Icons.Filled.Pause
+                                    } else {
+                                        Icons.Filled.PlayArrow
+                                    },
+                                    contentDescription = if (isPlaying) {
+                                        "Pause"
+                                    } else {
+                                        "Play"
+                                    },
+                                    tint = onHero,
+                                    modifier = Modifier.size(28.dp)
                                 )
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+/**
+ * Blazify identity library header (0.5.87): a "Yours" title
+ * like the reference library tab, then two summary tiles side
+ * by side - song count on the left, now playing on the right,
+ * with an equalizer circle beside the title. No greeting, no
+ * companion art. Same callbacks as the Waifu/Main hero card.
+ */
+@Composable
+private fun BlazifyLibraryHeader(
+    songCount: Int,
+    currentSong: Song?,
+    isPlaying: Boolean,
+    onTogglePlayPause: () -> Unit,
+    onOpenNowPlaying: () -> Unit,
+    onOpenEqualizer: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Yours",
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (songCount == 1) {
+                        "1 song on this device"
+                    } else {
+                        "$songCount songs on this device"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(
+                        MaterialTheme.colorScheme
+                            .surfaceContainerHigh
+                    )
+                    .clickable { onOpenEqualizer() }
+            ) {
+                Icon(
+                    Icons.Filled.GraphicEq,
+                    contentDescription = "Equalizer",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme
+                        .surfaceContainer,
+                    contentColor = MaterialTheme.colorScheme
+                        .onSurface
+                ),
+                modifier = Modifier.weight(1f).height(96.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp)
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                MaterialTheme.colorScheme
+                                    .primaryContainer
+                            )
+                    ) {
+                        Icon(
+                            Icons.Filled.LibraryMusic,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme
+                                .onPrimaryContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "$songCount",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = "Songs",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+            }
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme
+                        .surfaceContainer,
+                    contentColor = MaterialTheme.colorScheme
+                        .onSurface
+                ),
+                modifier = Modifier
+                    .weight(1.4f)
+                    .height(96.dp)
+                    .clickable(enabled = currentSong != null) {
+                        onOpenNowPlaying()
+                    }
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    if (currentSong != null) {
+                        AlbumArt(
+                            song = currentSong,
+                            size = 48.dp,
+                            cornerRadius = 12.dp,
+                            companionFallback = true
+                        )
+                        Spacer(Modifier.width(12.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (currentSong == null) {
+                                "Nothing playing"
+                            } else if (isPlaying) {
+                                "Now playing"
+                            } else {
+                                "Paused"
+                            },
+                            style = MaterialTheme.typography
+                                .labelMedium,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = currentSong?.title
+                                ?: "Pick a song to start",
+                            style = MaterialTheme.typography
+                                .titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (currentSong != null) {
+                        IconButton(onClick = onTogglePlayPause) {
+                            Icon(
+                                imageVector = if (isPlaying) {
+                                    Icons.Filled.Pause
+                                } else {
+                                    Icons.Filled.PlayArrow
+                                },
+                                contentDescription = if (isPlaying) {
+                                    "Pause"
+                                } else {
+                                    "Play"
+                                },
+                                modifier = Modifier.size(30.dp)
+                            )
                         }
                     }
                 }
@@ -1136,17 +1385,37 @@ private fun SongRow(
             }
         )
     }
+    // Blazify library rows (0.5.87): plain list rows on the
+    // canvas with square artwork; only the current song gets a
+    // soft container. Waifu / Main keep the translucent card.
+    val blazifyRow =
+        LocalDesignIdentity.current == DesignIdentity.BLAZIFY
     Card(
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(if (blazifyRow) 16.dp else 20.dp),
         colors = CardDefaults.cardColors(
-            containerColor = glassCardColor(
-                if (isCurrent) MaterialTheme.colorScheme.secondaryContainer
-                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-            )
+            containerColor = if (blazifyRow) {
+                if (isCurrent) {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                } else {
+                    androidx.compose.ui.graphics.Color.Transparent
+                }
+            } else {
+                glassCardColor(
+                    if (isCurrent) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                            .copy(alpha = 0.55f)
+                    }
+                )
+            },
+            contentColor = MaterialTheme.colorScheme.onSurface
         ),
         modifier = modifier
             .fillMaxWidth()
-            .liquidGlass(RoundedCornerShape(20.dp))
+            .liquidGlass(
+                RoundedCornerShape(if (blazifyRow) 16.dp else 20.dp)
+            )
             .clickable { onClick() }
     ) {
         Row(
@@ -1154,7 +1423,12 @@ private fun SongRow(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
             Box {
-                AlbumArt(song = song, size = 52.dp, cornerRadius = 14.dp, companionFallback = true)
+                AlbumArt(
+                    song = song,
+                    size = 52.dp,
+                    cornerRadius = if (blazifyRow) 8.dp else 14.dp,
+                    companionFallback = true
+                )
                 PlayingOverlay(song.id)
             }
             Spacer(Modifier.width(12.dp))
@@ -1169,7 +1443,8 @@ private fun SongRow(
                 Text(
                     text = song.artist,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )

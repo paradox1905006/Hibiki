@@ -199,7 +199,7 @@ fun DownloadsScreen(
                         }
                     }
                 }
-                item(key = "bottomSpace") { Spacer(Modifier.height(110.dp)) }
+                item(key = "bottomSpace") { Spacer(Modifier.height(24.dp)) }
             }
         }
     }

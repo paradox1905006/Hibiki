@@ -14,11 +14,15 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -39,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import com.dparadox.hibiki.R
 import com.dparadox.hibiki.data.CompanionChoice
 import com.dparadox.hibiki.data.CompanionStore
+import com.dparadox.hibiki.data.DesignIdentity
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Calendar
@@ -315,11 +320,56 @@ fun CompanionFace(
     animated: Boolean = false,
     ringWidth: Dp = 2.dp,
     expression: CompanionExpression? = null,
-    onTap: (() -> Unit)? = null
+    onTap: (() -> Unit)? = null,
+    /**
+     * Settings companion picker only: the picker must show the
+     * real faces to choose from even in the Blazify identity.
+     * Everywhere else Blazify shows a neutral music avatar -
+     * that identity carries no waifu art (0.5.81).
+     */
+    forceCharacter: Boolean = false
 ) {
-    // Small springy bounce when tapped (greeting face cycles expression).
+    // Small springy bounce when tapped (greeting face cycles
+    // expression). Remembered before the Blazify branch so the
+    // composition order never changes between identities.
     val bounce = remember { Animatable(1f) }
     val scope = rememberCoroutineScope()
+    if (!forceCharacter &&
+        LocalDesignIdentity.current == DesignIdentity.BLAZIFY
+    ) {
+        Box(
+            modifier = modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primaryContainer)
+                .border(
+                    width = ringWidth,
+                    color = MaterialTheme.colorScheme.primary
+                        .copy(alpha = 0.45f),
+                    shape = CircleShape
+                )
+                .then(
+                    if (onTap != null) {
+                        Modifier.clickable(
+                            interactionSource =
+                                remember { MutableInteractionSource() },
+                            indication = null
+                        ) { onTap() }
+                    } else {
+                        Modifier
+                    }
+                ),
+            contentAlignment = androidx.compose.ui.Alignment.Center
+        ) {
+            Icon(
+                Icons.Filled.MusicNote,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.size(size * 0.5f)
+            )
+        }
+        return
+    }
     // Only the greeting face animates; static faces (selector grid,
     // drawer, terms) run no infinite transition at all. The
     // [animated] flag is fixed per call site, so this branch is stable.

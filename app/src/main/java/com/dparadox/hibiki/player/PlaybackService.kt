@@ -158,6 +158,13 @@ class PlaybackService : MediaSessionService() {
         if (!busy) player.play()
     }
     private val retryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Endless autoplay (0.5.77) bookkeeping: one fetch at a time,
+    // seeded by the last queue item; videoIds already queued by
+    // autoplay this session are not queued again.
+    private var autoplayInFlight = false
+    private var autoplaySeedMediaId: String? = null
+    private var autoplayLastAttemptMs = 0L
+    private val autoplayQueuedVideoIds = LinkedHashSet<String>()
     /** Last lock-visualizer launch, to avoid double launches. */
     private var lastLockLaunchMs = 0L
     private val handler = Handler(Looper.getMainLooper())
@@ -187,6 +194,7 @@ class PlaybackService : MediaSessionService() {
     private val serviceTick = object : Runnable {
         override fun run() {
             pollSleepTimer()
+            maybeAutoplay()
             // Stats (0.5.60): real elapsed playing time, split
             // audio/video and in-app/background inside StatsStore.
             val tickNow = android.os.SystemClock.elapsedRealtime()
@@ -935,6 +943,11 @@ class PlaybackService : MediaSessionService() {
                         }
                     }, 1_000L)
                 }
+                if (playbackState == Player.STATE_ENDED) {
+                    // Queue ran out before the prefetch landed (or
+                    // it failed): one last autoplay attempt.
+                    maybeAutoplay()
+                }
                 if (playbackState == Player.STATE_ENDED &&
                     HibikiPrefs(this@PlaybackService).sleepAtEndOfSong()
                 ) {
@@ -1096,6 +1109,7 @@ class PlaybackService : MediaSessionService() {
                     consecutivePlayerErrors = 0
                 }
                 onSleepTimerTransition(mediaItem, reason)
+                maybeAutoplay()
                 HibikiTileService.requestUpdate(this@PlaybackService)
                 HibikiWidgets.refreshAll(this@PlaybackService)
                 // New current index; itemsMayHaveChanged also covers
@@ -1245,6 +1259,231 @@ class PlaybackService : MediaSessionService() {
      * timer, and keep pause-at-end-of-media-items in sync with the
      * persisted end-of-song flag (arm on set, disarm on cancel).
      */
+    /**
+     * Endless autoplay (0.5.77): when the current song is the
+     * last one in the queue (nothing after it), fetch related
+     * songs from YouTube Music and append them, so playback
+     * never stops until the user stops it. Runs in the service,
+     * so it works with the UI gone / screen off.
+     *
+     * Repeat (one/all) and the end-of-song sleep timer win over
+     * autoplay. A user pause wins too: nothing is fetched while
+     * paused, and an ended queue the user paused is left alone.
+     * If the user replaces or edits the queue while a fetch is
+     * running, the fetch is abandoned - their queue wins.
+     */
+    private fun maybeAutoplay() {
+        val player = exoPlayer ?: return
+        if (autoplayInFlight) return
+        val prefs = HibikiPrefs(this)
+        if (!prefs.autoplayEnabled()) return
+        if (player.repeatMode != Player.REPEAT_MODE_OFF) return
+        if (prefs.sleepAtEndOfSong()) return
+        if (!player.playWhenReady) return
+        if (player.mediaItemCount == 0) return
+        val ended = player.playbackState == Player.STATE_ENDED
+        if (!ended && player.hasNextMediaItem()) return
+        val seed = player.currentMediaItem ?: return
+        val seedMediaId = seed.mediaId
+        val now = System.currentTimeMillis()
+        // One fetch per seed song per minute: a failed/empty
+        // fetch (offline, no related) retries after 60 s instead
+        // of never, and a successful one is not repeated while
+        // its appended songs are still queued (hasNext above).
+        if (seedMediaId == autoplaySeedMediaId &&
+            now - autoplayLastAttemptMs < 60_000L
+        ) {
+            return
+        }
+        autoplaySeedMediaId = seedMediaId
+        autoplayLastAttemptMs = now
+        autoplayInFlight = true
+        val queueIdsAtStart = (0 until player.mediaItemCount).map {
+            player.getMediaItemAt(it).mediaId
+        }
+        val seedTitle = seed.mediaMetadata.title?.toString().orEmpty()
+        val seedArtist = seed.mediaMetadata.artist?.toString().orEmpty()
+        retryScope.launch {
+            try {
+                // Let the seed song's own first fetch win the
+                // network; related songs are not urgent yet.
+                if (!ended) kotlinx.coroutines.delay(4_000L)
+                val auth = OnlineAuthStore.current()
+                val seedVideoId = seedMediaId.toLongOrNull()
+                    ?.takeIf { OnlineId.isOnlineId(it) }
+                    ?.let { OnlineTrackRegistry.trackForId(it)?.videoId }
+                    ?: run {
+                        // Device song: find it on YouTube Music
+                        // first, then take its related songs.
+                        val query = listOf(seedTitle, seedArtist)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" ")
+                        if (query.isBlank()) {
+                            null
+                        } else {
+                            // Strict match only (0.5.78): the
+                            // first search hit can be a cover /
+                            // karaoke / different artist, and
+                            // queueing its relatives is worse
+                            // than not autoplaying at all.
+                            fun norm(v: String) = v.lowercase()
+                                .filter { it.isLetterOrDigit() }
+                            val wantTitle = norm(seedTitle)
+                            val wantArtist = norm(seedArtist)
+                            InnertubeClient.search(query, auth)
+                                .firstOrNull { hit ->
+                                    val t = norm(hit.title)
+                                    val a = norm(hit.artist)
+                                    wantTitle.isNotEmpty() &&
+                                        (t == wantTitle ||
+                                            t.contains(wantTitle) ||
+                                            wantTitle.contains(t)) &&
+                                        (wantArtist.isEmpty() ||
+                                            a.contains(wantArtist) ||
+                                            wantArtist.contains(a))
+                                }?.videoId
+                        }
+                    }
+                if (seedVideoId == null) return@launch
+                // Never queue a song already in the user's
+                // queue (0.5.78), not just ones autoplay added.
+                val queuedVideoIds = queueIdsAtStart.mapNotNull { id ->
+                    id.toLongOrNull()
+                        ?.takeIf { OnlineId.isOnlineId(it) }
+                        ?.let { OnlineTrackRegistry.trackForId(it)?.videoId }
+                }.toSet()
+                val related = InnertubeClient.relatedTracks(
+                    seedVideoId, auth
+                ).filter {
+                    it.videoId != seedVideoId &&
+                        it.videoId !in autoplayQueuedVideoIds &&
+                        it.videoId !in queuedVideoIds
+                }
+                if (related.isEmpty()) return@launch
+                var appended = 0
+                for (candidate in related) {
+                    if (appended >= AUTOPLAY_BATCH) break
+                    val stream = try {
+                        withTimeoutOrNull(30_000) {
+                            InnertubeClient.streamUrl(
+                                candidate.videoId, auth,
+                                OnlineStsStore.currentOrFallback()
+                            )
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    } ?: continue
+                    // Append on the main thread, re-checking that
+                    // the user's queue is still the one we seeded
+                    // from (prefix unchanged) and still ends here.
+                    val didAppend = kotlinx.coroutines.suspendCancellableCoroutine<Boolean> { cont ->
+                        handler.post {
+                            val p = exoPlayer
+                            val ok = p != null &&
+                                p.repeatMode == Player.REPEAT_MODE_OFF &&
+                                HibikiPrefs(this@PlaybackService)
+                                    .autoplayEnabled() &&
+                                !HibikiPrefs(this@PlaybackService)
+                                    .sleepAtEndOfSong() &&
+                                p.mediaItemCount >= queueIdsAtStart.size &&
+                                queueIdsAtStart.indices.all { i ->
+                                    p.getMediaItemAt(i).mediaId ==
+                                        queueIdsAtStart[i]
+                                } &&
+                                (p.playbackState == Player.STATE_ENDED ||
+                                    p.currentMediaItemIndex >=
+                                    queueIdsAtStart.lastIndex)
+                            if (ok && p != null) {
+                                val wasEnded =
+                                    p.playbackState == Player.STATE_ENDED
+                                if (wasEnded && !p.playWhenReady) {
+                                    cont.resume(false) { }
+                                    return@post
+                                }
+                                val songId = OnlineId.idFor(
+                                    candidate.videoId
+                                )
+                                val uri = android.net.Uri.parse(
+                                    stream.url
+                                )
+                                OnlineTrackRegistry.register(
+                                    this@PlaybackService, candidate
+                                )
+                                p.addMediaItem(
+                                    MediaItem.Builder()
+                                        .setMediaId(songId.toString())
+                                        .setUri(uri)
+                                        .setCustomCacheKey(
+                                            streamCacheKey(
+                                                songId.toString(), uri
+                                            )
+                                        )
+                                        .setMediaMetadata(
+                                            MediaMetadata.Builder()
+                                                .setTitle(candidate.title)
+                                                .setArtist(candidate.artist)
+                                                .setAlbumTitle(candidate.album)
+                                                .setDurationMs(
+                                                    candidate.durationMs
+                                                        .takeIf { it > 0L }
+                                                )
+                                                .setArtworkUri(
+                                                    candidate.thumbnailUrl
+                                                        ?.let {
+                                                            android.net.Uri
+                                                                .parse(it)
+                                                        }
+                                                )
+                                                .build()
+                                        )
+                                        .build()
+                                )
+                                if (wasEnded) {
+                                    p.seekTo(p.mediaItemCount - 1, 0L)
+                                    p.prepare()
+                                    p.play()
+                                }
+                                cont.resume(true) { }
+                            } else {
+                                cont.resume(false) { }
+                            }
+                        }
+                    }
+                    if (!didAppend) break
+                    autoplayQueuedVideoIds.add(candidate.videoId)
+                    if (autoplayQueuedVideoIds.size > 200) {
+                        autoplayQueuedVideoIds.clear()
+                        autoplayQueuedVideoIds.add(candidate.videoId)
+                    }
+                    appended++
+                    // Pace resolves so they never hammer YouTube
+                    // while the current song is loading.
+                    kotlinx.coroutines.delay(2_000L)
+                }
+                if (appended > 0) {
+                    com.dparadox.hibiki.data.AppLog.info(
+                        "Autoplay",
+                        "Queued $appended related songs after " +
+                            seedTitle.ifBlank { "the last song" }
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Autoplay is best-effort: a failed fetch just
+                // means the queue ends like it used to.
+                com.dparadox.hibiki.data.AppLog.error(
+                    "Autoplay", "Related fetch failed: " +
+                        (e.message ?: e.javaClass.simpleName)
+                )
+            } finally {
+                handler.post { autoplayInFlight = false }
+            }
+        }
+    }
+
     private fun pollSleepTimer() {
         val player = exoPlayer ?: return
         val prefs = HibikiPrefs(this)
@@ -1550,6 +1789,9 @@ class PlaybackService : MediaSessionService() {
         private const val LOCK_CHANNEL_ID = "hibiki_lock_visualizer_silent"
         private const val LOCK_NOTIFICATION_ID = 2001
         private const val TICK_MS = 2_000L
+
+        /** Related songs appended per autoplay batch (0.5.77). */
+        private const val AUTOPLAY_BATCH = 8
 
         /** In-place stream re-resolves per song visit (0.5.60). */
         private const val MAX_STREAM_RETRIES = 6

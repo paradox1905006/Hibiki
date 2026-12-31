@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.material.icons.filled.SurroundSound
@@ -40,6 +41,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -84,6 +86,18 @@ import kotlin.math.roundToInt
 @Composable
 fun EqualizerScreen(
     onClose: () -> Unit,
+    // Pitch / Reverse moved here from Now Playing (0.5.99),
+    // in every identity. Same PlayerController state and
+    // callbacks as the old player controls: pitch is
+    // persisted by the controller, reverse acts on the
+    // current song only. Defaults keep the screen usable
+    // with no song / no wiring (pitch shown, reverse off).
+    pitchSemitones: Int = 0,
+    reverse: Boolean = false,
+    reversePreparing: Boolean = false,
+    hasCurrentSong: Boolean = false,
+    onSetPitch: (Int) -> Unit = {},
+    onToggleReverse: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val eqState by EqualizerManager.state.collectAsState()
@@ -388,6 +402,17 @@ fun EqualizerScreen(
 
         Spacer(Modifier.height(18.dp))
 
+        PitchReverseCard(
+            pitchSemitones = pitchSemitones,
+            reverse = reverse,
+            reversePreparing = reversePreparing,
+            hasCurrentSong = hasCurrentSong,
+            onSetPitch = onSetPitch,
+            onToggleReverse = onToggleReverse
+        )
+
+        Spacer(Modifier.height(20.dp))
+
         Text(
             text = "Presets",
             style = MaterialTheme.typography.titleMedium,
@@ -578,6 +603,134 @@ fun EqualizerScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(40.dp))
+    }
+}
+
+/**
+ * Pitch +/- and Reverse (0.5.99), moved from Now Playing so
+ * the player row stays clean in every identity (Waifu Theme,
+ * Hibiki Main, Blazify). This is UI relocation only: the
+ * exact same callbacks drive PlayerController, so pitch
+ * keeps its -12..+12 semitone clamp, its persisted
+ * "pitch_semitones" value and its PlaybackParameters effect,
+ * and Reverse keeps its current-song-only prepare/restore
+ * behaviour (including the video-mode and 12-minute guards
+ * and their toasts). Pitch stays adjustable with no song
+ * playing, as in the old player menu/pills, because the
+ * saved value applies to the next song; Reverse needs a
+ * current song and is disabled while preparing, exactly as
+ * before. The card grows with font scale and the screen
+ * scrolls, so nothing clips on small screens.
+ */
+@Composable
+private fun PitchReverseCard(
+    pitchSemitones: Int,
+    reverse: Boolean,
+    reversePreparing: Boolean,
+    hasCurrentSong: Boolean,
+    onSetPitch: (Int) -> Unit,
+    onToggleReverse: () -> Unit
+) {
+    Text(
+        text = "Pitch & Reverse",
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold
+    )
+    Spacer(Modifier.height(10.dp))
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Filled.GraphicEq,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Pitch",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Shift pitch by semitones, -12 to +12. " +
+                            "Saved automatically.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Text(
+                    text = if (pitchSemitones > 0) {
+                        "+$pitchSemitones"
+                    } else {
+                        "$pitchSemitones"
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(
+                    onClick = { onSetPitch(pitchSemitones - 1) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Pitch -")
+                }
+                FilledTonalButton(
+                    onClick = { onSetPitch(pitchSemitones + 1) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Pitch +")
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Filled.Replay10,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Reverse",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (hasCurrentSong) {
+                            "Play the current song backwards."
+                        } else {
+                            "Play a song to use Reverse."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            FilledTonalButton(
+                onClick = onToggleReverse,
+                enabled = hasCurrentSong && !reversePreparing,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    when {
+                        reversePreparing -> "Reversing..."
+                        reverse -> "Reverse ON"
+                        else -> "Reverse"
+                    }
+                )
+            }
+        }
     }
 }
 

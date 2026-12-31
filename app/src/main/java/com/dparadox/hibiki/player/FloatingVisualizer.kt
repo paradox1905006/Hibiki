@@ -303,17 +303,20 @@ private class FloatingWaveView(context: Context) : View(context) {
         val bars = displayed.size
         if (bars == 0 || width == 0 || height == 0) return
         val gap = width * 0.012f
-        val barWidth = (width - gap * (bars + 1)) / bars
+        val slotWidth = (width - gap * (bars + 1)) / bars
+        val barWidth = (slotWidth * settings.thickness)
+            .coerceAtMost(slotWidth + gap * 0.8f)
+        val opacity = settings.opacity.coerceIn(0.1f, 1f)
         val minH = 4f
         for (i in 0 until bars) {
             // No centre envelope: treble corners jump freely.
             val level = displayed[i].coerceIn(0f, 1f)
-            val x = gap + i * (barWidth + gap)
+            val x = gap + i * (slotWidth + gap) + (slotWidth - barWidth) / 2f
             when (settings.style) {
                 VisualizerStyle.BEAM -> {
                     val h = minH + level * (height - minH)
                     paint.color = baseColor
-                    paint.alpha = 235
+                    paint.alpha = (235 * opacity).toInt()
                     rect.set(x, height - h, x + barWidth, height.toFloat())
                     val r = barWidth / 2f
                     canvas.drawRoundRect(rect, r, r, paint)
@@ -327,17 +330,19 @@ private class FloatingWaveView(context: Context) : View(context) {
                         .coerceIn(if (level > 0.02f) 1 else 0, rows)
                     if (filled == 0) {
                         paint.color = baseColor
-                        paint.alpha = 76
+                        paint.alpha = (76 * opacity).toInt()
                         rect.set(x, height - boxH, x + barWidth, height.toFloat())
                         canvas.drawRoundRect(rect, 2.5f, 2.5f, paint)
                     } else {
                         for (row in 0 until filled) {
                             val y = height - (row + 1) * boxH - row * boxGap
                             if (y < -boxH) break
-                            val frac = if (rows <= 1) 1f
-                            else row.toFloat() / (rows - 1)
                             paint.color = baseColor
-                            paint.alpha = (115 + 140 * frac).toInt()
+                            // Solid full height (0.5.93),
+                            // like the in-app wave, in
+                            // every identity and theme.
+                            paint.alpha =
+                                (235 * opacity).toInt()
                             rect.set(x, y, x + barWidth, y + boxH)
                             canvas.drawRoundRect(rect, 2.5f, 2.5f, paint)
                         }

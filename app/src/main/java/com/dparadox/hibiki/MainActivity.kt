@@ -15,14 +15,17 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -36,6 +39,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -43,11 +52,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.TextButton
@@ -59,13 +73,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -80,6 +95,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
@@ -104,6 +123,7 @@ import com.dparadox.hibiki.data.WaifuThemeStore
 import com.dparadox.hibiki.data.LibrarySettingsStore
 import com.dparadox.hibiki.data.PlaylistStore
 import com.dparadox.hibiki.data.UpdateChecker
+import com.dparadox.hibiki.data.DesignIdentity
 import com.dparadox.hibiki.data.ThemeSettingsStore
 import com.dparadox.hibiki.data.VisualizerSettingsStore
 import com.dparadox.hibiki.data.DownloadsStore
@@ -144,10 +164,12 @@ import com.dparadox.hibiki.ui.OnboardingScreen
 import android.content.Intent
 import android.net.Uri
 import com.dparadox.hibiki.ui.CompanionCharacter
+import com.dparadox.hibiki.ui.LocalDesignIdentity
 import com.dparadox.hibiki.ui.LocalWaifuTheme
 import com.dparadox.hibiki.ui.logoResFor
 import com.dparadox.hibiki.ui.rememberCurrentCompanion
 import com.dparadox.hibiki.ui.liquidGlass
+import com.dparadox.hibiki.ui.usesMainLayout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -266,6 +288,7 @@ class MainActivity : ComponentActivity() {
             }
         )
         OnlineLikesStore.init(this)
+        com.dparadox.hibiki.data.LikeCountsStore.init(this)
         OnlineSubscriptionsStore.init(this)
         OnlineStsStore.init(this)
         OnlineTrackRegistry.init(this)
@@ -293,7 +316,13 @@ class MainActivity : ComponentActivity() {
             HibikiTheme(
                 mode = theme.mode,
                 liquidGlass = theme.liquidGlass,
-                waifuChoice = if (waifu.enabled) companion.choice else null
+                // Material You only when Waifu identity is off.
+                dynamicColor = theme.materialYou &&
+                    theme.identity != DesignIdentity.WAIFU,
+                waifuChoice = if (
+                    theme.identity == DesignIdentity.WAIFU
+                ) companion.choice else null,
+                identity = theme.identity
             ) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
@@ -316,7 +345,9 @@ class MainActivity : ComponentActivity() {
                             } else Modifier
                         )
                     ) {
-                        if (waifu.enabled && waifu.backgroundOpacity > 0f) {
+                        if (theme.identity == DesignIdentity.WAIFU &&
+                            waifu.backgroundOpacity > 0f
+                        ) {
                             Crossfade(
                                 targetState = companion.poseRes,
                                 label = "waifuBackground"
@@ -419,6 +450,64 @@ private fun HibikiApp(
     var tab by remember { mutableStateOf(homeTab) }
     var tabManuallyChosen by remember { mutableStateOf(false) }
 
+    // Floating bottom nav (0.5.84): hides while scrolling
+    // down through any tab's list, floats back on scroll up.
+    // The mini player always stays; only the nav pill below
+    // it collapses, so playback controls never disappear
+    // and nothing overlaps. Direction changes reset the
+    // accumulator, so small jitter never flickers the nav.
+    val navVisibleState = remember { mutableStateOf(true) }
+    // Blazify identity (0.5.87) has its own layout branches:
+    // centred top bar, flat bottom nav and capsule mini player
+    // below, plus home / library / player branches in their
+    // screens.
+    val blazifyIdentity =
+        LocalDesignIdentity.current == DesignIdentity.BLAZIFY
+    // Main layout (0.5.88 sakura structure; 0.5.90 Waifu Theme
+    // uses the same structure with companion colours, pose
+    // background, character logo and transparency over it).
+    // Structure only - identity/art stay Waifu (see Theme.kt).
+    val mainIdentity = usesMainLayout()
+    val navScrollConnection = remember {
+        object : NestedScrollConnection {
+            private var accumulated = 0f
+            override fun onPreScroll(
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset {
+                val dy = available.y
+                // Vertical-dominant gestures only: horizontal
+                // carousels/shelves must not toggle the nav.
+                if (kotlin.math.abs(dy) >
+                    kotlin.math.abs(available.x)
+                ) {
+                    if ((dy < 0f && accumulated > 0f) ||
+                        (dy > 0f && accumulated < 0f)
+                    ) {
+                        accumulated = 0f
+                    }
+                    accumulated += dy
+                    when {
+                        // Scrolling down: hide after a
+                        // deliberate ~40dp of travel.
+                        accumulated < -120f -> {
+                            navVisibleState.value = false
+                            accumulated = 0f
+                        }
+                        // Scrolling up: show sooner, the user
+                        // is reaching for navigation.
+                        accumulated > 64f -> {
+                            navVisibleState.value = true
+                            accumulated = 0f
+                        }
+                    }
+                }
+                // Observe only; never consume the scroll.
+                return Offset.Zero
+            }
+        }
+    }
+
     DisposableEffect(Unit) {
         val unregister = OnlineConnectivity.observe(context) { online ->
             scope.launch {
@@ -445,6 +534,11 @@ private fun HibikiApp(
     var showSettings by remember { mutableStateOf(false) }
     var showDownloads by remember { mutableStateOf(false) }
     var showOnlineLogin by remember { mutableStateOf(false) }
+    // Returning from an overlay (or switching tab) always
+    // brings the nav back, even if it was hidden by scroll.
+    LaunchedEffect(tab, showNowPlaying, showSettings, showDownloads) {
+        navVisibleState.value = true
+    }
     // Online tab's internal back stack (0.5.41): the Online screen
     // publishes its sub-view back handler here; MainActivity's
     // BackHandler asks it first while the Online tab is showing.
@@ -821,10 +915,20 @@ private fun HibikiApp(
     // the tapped track starts or fails (with its real reason
     // toasted on failure).
     var onlineResolvingTitle by remember { mutableStateOf<String?>(null) }
+    // Collected so a late registry/download landing (queue
+    // registration, download rescan, backup restore) also
+    // re-derives the current song instead of leaving the
+    // player - and its like/dislike row - on a stale null
+    // until the next manual song change (0.5.97).
+    val registryTracks by OnlineTrackRegistry.tracks
+        .collectAsState()
+    val downloadTracks by DownloadsStore.downloads
+        .collectAsState()
     val currentSong = remember(
         songs, playerState.currentSongId, playerState.title,
         playerState.artist, playerState.album, playerState.currentUri,
-        playerState.durationMs, playerState.artworkUri
+        playerState.durationMs, playerState.artworkUri,
+        registryTracks, downloadTracks
     ) {
         songs.firstOrNull { it.id == playerState.currentSongId }
             // Refresh may have removed the playing song from the
@@ -834,7 +938,23 @@ private fun HibikiApp(
             // truly gone, playback itself will error/skip in the
             // service, which is a separate matter.
             ?: playerState.currentSongId?.let { id ->
-                val uri = playerState.currentUri ?: return@let null
+                val uri = playerState.currentUri
+                if (uri == null) {
+                    // Song-change transition (0.5.97): the new
+                    // media item's URI can lag its id by a
+                    // refresh tick, which used to null the
+                    // whole current song - player controls and
+                    // like/dislike row vanished until the next
+                    // tick/manual change. An Online song's
+                    // display copy (registry, else its
+                    // download) keeps the player and thumbs up
+                    // through the transition; the playable
+                    // queue item in the service is untouched.
+                    return@let OnlineTrackRegistry.songFor(id)
+                        ?: downloadTracks.firstOrNull {
+                            OnlineId.idFor(it.videoId) == id
+                        }?.toSong(context)
+                }
                 Song(
                     id = id,
                     title = playerState.title ?: "Unknown title",
@@ -843,6 +963,23 @@ private fun HibikiApp(
                     albumId = 0L,
                     durationMs = playerState.durationMs,
                     uri = uri,
+                    // Truthful source: an OnlineId song is a
+                    // YouTube Music song even in this fallback
+                    // copy, so online-only UI (like/dislike,
+                    // lyrics source) treats it as one at once
+                    // on song change instead of as a device
+                    // song until some later recomposition.
+                    source = if (OnlineId.isOnlineId(id)) {
+                        "YouTube Music"
+                    } else {
+                        "Internal"
+                    },
+                    storage = if (OnlineId.isOnlineId(id)) {
+                        "Online"
+                    } else {
+                        com.dparadox.hibiki.data.Song
+                            .SOURCE_INTERNAL
+                    },
                     // Online songs: without the URL every screen
                     // falls back to the character face.
                     thumbnailUrl = playerState.artworkUri?.toString()
@@ -1173,7 +1310,20 @@ private fun HibikiApp(
                 else delay(1_500)
                 if (generation != onlinePlayGeneration) return@launch
                 val (song, _) = resolveOne(candidate)
-                if (song != null) controller.addToQueue(song)
+                if (song != null) {
+                    // Register queued tracks too (0.5.97), not
+                    // only the tapped one: the player resolves
+                    // a song's videoId (like/dislike row,
+                    // lyrics, re-resolve) through the registry,
+                    // so a queue-advanced song that was never
+                    // tapped had no videoId and its thumbs
+                    // stayed hidden until the user manually
+                    // picked a song again. Persisted, so it
+                    // also survives the activity recreate an
+                    // identity switch performs.
+                    OnlineTrackRegistry.register(context, candidate)
+                    controller.addToQueue(song)
+                }
             }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -1728,87 +1878,213 @@ private fun HibikiApp(
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
         topBar = {
             if (!showNowPlaying && !showSettings && !showDownloads) {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = androidx.compose.ui.graphics.Color.Transparent
-                    ),
-                    title = {
-                        Row(
-                            verticalAlignment =
-                                androidx.compose.ui.Alignment.CenterVertically
+                // App header (0.5.94 centering fix). This is a
+                // plain Box, not a Material TopAppBar: the
+                // TopAppBar title slot is NOT the full screen
+                // width (it starts after a title inset and ends
+                // before the actions), so centering inside that
+                // slot - even with a start padding meant to
+                // balance the Settings gear - left the Blazify
+                // logo/wordmark visibly off-centre against the
+                // punch-hole camera. Here the Blazify group is
+                // centred inside symmetric 56 dp side insets
+                // (48 dp Settings touch target + 8 dp), so its
+                // centre is the exact screen centre no matter
+                // what sits on the right. Main/Waifu keep their
+                // left-aligned slim header by design, with the
+                // same end clearance so the wordmark/tagline
+                // truncate instead of sliding under the gear at
+                // large font scales. The status-bar inset is
+                // applied explicitly (the TopAppBar used to do
+                // it), so nothing overlaps the punch hole or
+                // status icons, and the bar grows past 64 dp
+                // instead of clipping at very large fonts.
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(WindowInsets.statusBars)
+                        .heightIn(min = 64.dp)
+                        .padding(vertical = 4.dp)
+                ) {
+                    if (blazifyIdentity) {
+                        // Blazify top bar (0.5.87): the logo
+                        // and wordmark sit in the centre,
+                        // settings on the right - the header
+                        // arrangement of the reference design.
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .fillMaxWidth()
+                                .padding(horizontal = 56.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            // In-app logo follows the selected
-                            // character (waifu theme); default logo
-                            // otherwise. Launcher icon stays default
-                            // (activity-alias icon swaps can break
-                            // home-screen shortcuts).
-                            if (LocalWaifuTheme.current) {
-                                // Per-character headphone logo for the
-                                // companion already resolved for the
-                                // theme/background above.
-                                Image(
-                                    painter = painterResource(
-                                        logoResFor(companion)
-                                    ),
-                                    contentDescription = "Hibiki logo",
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .clip(
-                                            androidx.compose.foundation
-                                                .shape.CircleShape
-                                        )
-                                )
-                            } else {
+                            Row(
+                                verticalAlignment =
+                                    Alignment.CenterVertically
+                            ) {
                                 Image(
                                     painter = painterResource(
                                         R.drawable.hibiki_logo
                                     ),
-                                    contentDescription = "Hibiki logo",
+                                    contentDescription =
+                                        "Hibiki logo",
                                     modifier = Modifier
-                                        .size(40.dp)
-                                        .clip(
-                                            androidx.compose.foundation
-                                                .shape.CircleShape
-                                        )
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = "Hibiki",
+                                    style = MaterialTheme
+                                        .typography.titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    // Cap the wordmark to the
+                                    // space left between the
+                                    // symmetric insets so a
+                                    // huge font scale ellipsizes
+                                    // it instead of pushing the
+                                    // group off-centre or under
+                                    // the Settings gear.
+                                    modifier = Modifier.weight(
+                                        1f, fill = false
+                                    )
                                 )
                             }
+                        }
+                    } else {
+                        // Main-layout top bar (0.5.88):
+                        // slim header - ringed logo,
+                        // wordmark and tagline from the
+                        // approved mockup. Settings sits
+                        // in an outline circle on the
+                        // right. Waifu Theme (0.5.90) keeps
+                        // this structure but the ringed
+                        // logo is the character logo and
+                        // the tagline stays the waifu one,
+                        // so the signature is not lost.
+                        Row(
+                            verticalAlignment =
+                                Alignment.CenterVertically,
+                            modifier = Modifier
+                                .align(Alignment.CenterStart)
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, end = 64.dp)
+                        ) {
+                            Image(
+                                painter = painterResource(
+                                    if (LocalWaifuTheme.current) {
+                                        logoResFor(companion)
+                                    } else {
+                                        R.drawable.hibiki_logo
+                                    }
+                                ),
+                                contentDescription =
+                                    "Hibiki logo",
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .border(
+                                        1.5.dp,
+                                        MaterialTheme
+                                            .colorScheme
+                                            .primary,
+                                        CircleShape
+                                    )
+                            )
                             Spacer(Modifier.width(10.dp))
-                        Column {
-                            Text(
-                                text = "Hibiki",
-                                style = MaterialTheme.typography.headlineSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "響き · let it resonate",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        }
-                    },
-                    actions = {
-                        IconButton(onClick = {
-                            guardEqExit { showSettings = true }
-                        }) {
-                            Icon(
-                                Icons.Filled.Settings,
-                                contentDescription = "Settings"
-                            )
+                            Column(
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = "Hibiki",
+                                    style = MaterialTheme
+                                        .typography
+                                        .titleLarge,
+                                    fontWeight =
+                                        FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow =
+                                        TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (
+                                        LocalWaifuTheme.current
+                                    ) {
+                                        "響き · let it resonate"
+                                    } else {
+                                        "MUSIC, QUIETLY YOURS"
+                                    },
+                                    style = MaterialTheme
+                                        .typography
+                                        .labelSmall,
+                                    color = MaterialTheme
+                                        .colorScheme
+                                        .onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow =
+                                        TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
-                )
+                    IconButton(
+                        onClick = {
+                            guardEqExit { showSettings = true }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = 4.dp)
+                            .then(
+                                if (mainIdentity) {
+                                    Modifier
+                                        .clip(CircleShape)
+                                        .border(
+                                            1.dp,
+                                            MaterialTheme.colorScheme
+                                                .outlineVariant,
+                                            CircleShape
+                                        )
+                                } else {
+                                    Modifier
+                                }
+                            )
+                    ) {
+                        Icon(
+                            Icons.Filled.Settings,
+                            contentDescription = "Settings"
+                        )
+                    }
+                }
             }
         },
         bottomBar = {
             if (!showNowPlaying && !showSettings && !showDownloads) {
-                Column {
+                // Gesture-bar clearance (0.5.85): the whole
+                // bottom stack sits above the system gesture
+                // bar by its real inset plus a clear margin, so
+                // nav labels are never cramped under the gesture
+                // pill. The Scaffold measures this column, so
+                // content bottom padding stays correct whether
+                // the nav is shown or scroll-hidden.
+                val navBarInset = WindowInsets.navigationBars
+                    .asPaddingValues().calculateBottomPadding()
+                Column(
+                    modifier = Modifier.padding(
+                        // Blazify's flat nav bar runs to the
+                        // bottom edge (inset only); the floating
+                        // pill keeps its clear margin.
+                        bottom = navBarInset +
+                            if (blazifyIdentity) 0.dp else 12.dp
+                    )
+                ) {
                     // Resolving indicator (0.5.38): while the
                     // tapped Online track's stream URL is being
                     // resolved, the user sees this instead of a
-                    // dead screen — "Loading <title>…" with a
-                    // spinner. It never replaces the mini-player;
-                    // it sits above it and clears on play/fail.
+                    // dead screen. It never replaces the
+                    // mini-player; it sits above it and clears
+                    // on play/fail.
                     if (onlineResolvingTitle != null) {
                         Card(
                             shape = RoundedCornerShape(24.dp),
@@ -1819,7 +2095,13 @@ private fun HibikiApp(
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .padding(
+                                    horizontal = if (blazifyIdentity) {
+                                        8.dp
+                                    } else {
+                                        16.dp
+                                    }
+                                )
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1840,6 +2122,7 @@ private fun HibikiApp(
                                 )
                             }
                         }
+                        Spacer(Modifier.height(8.dp))
                     }
                     AnimatedVisibility(
                         visible = currentSong != null,
@@ -1862,46 +2145,305 @@ private fun HibikiApp(
                                     guardEqExit { showNowPlaying = true }
                                 },
                                 onTogglePlayPause = { controller.togglePlayPause() },
-                                onNext = { controller.next() }
+                                onNext = { controller.next() },
+                                onPrevious = { controller.previous() },
+                                isFavorite = song.id in favorites,
+                                onToggleFavorite = {
+                                    toggleFavorite(song)
+                                },
+                                shuffleEnabled =
+                                    playerState.shuffleEnabled,
+                                onToggleShuffle = {
+                                    controller.toggleShuffle()
+                                }
                             )
                         }
                     }
-                    NavigationBar(
-                        containerColor = androidx.compose.ui.graphics.Color.Transparent
+                    // Bottom navigation. Scroll-hide behaviour
+                    // (0.5.84) is unchanged in every identity:
+                    // hides on scroll down, floats back on
+                    // scroll up, mini player always stays and
+                    // slides down into the freed space.
+                    //
+                    // Waifu / Hibiki Main (0.5.85): comfortable
+                    // floating pill - 68 dp tall, 16 dp side
+                    // margins aligned with the mini player,
+                    // 10 dp gap above it, icon + label with
+                    // real padding, selected tab is a filled
+                    // pill behind icon and label together.
+                    //
+                    // Blazify (0.5.87): a flat bar fixed to the
+                    // bottom edge, not a floating pill - full
+                    // width, 64 dp tall, solid surface with a
+                    // hairline on top, the selected indicator
+                    // is a pill behind the icon only with the
+                    // label below it, and the tabs read Home /
+                    // Library / Equalizer.
+                    AnimatedVisibility(
+                        visible = navVisibleState.value,
+                        enter = slideInVertically(
+                            animationSpec = tween(260),
+                            initialOffsetY = { it }
+                        ) + fadeIn(tween(260)) +
+                            expandVertically(tween(260)),
+                        exit = slideOutVertically(
+                            animationSpec = tween(220),
+                            targetOffsetY = { it }
+                        ) + fadeOut(tween(220)) +
+                            shrinkVertically(tween(220))
                     ) {
-                        NavigationBarItem(
-                            selected = tab == HibikiTab.ONLINE,
-                            onClick = {
-                                tabManuallyChosen = true
-                                guardEqExit { tab = HibikiTab.ONLINE }
-                            },
-                            icon = {
-                                Icon(Icons.Filled.Cloud, contentDescription = "Online")
-                            },
-                            label = { Text("Online") }
+                    Column {
+                    Spacer(
+                        Modifier.height(
+                            if (blazifyIdentity) 8.dp else 10.dp
                         )
-                        NavigationBarItem(
-                            selected = tab == HibikiTab.LIBRARY,
-                            onClick = {
-                                tabManuallyChosen = true
-                                guardEqExit { tab = HibikiTab.LIBRARY }
-                            },
-                            icon = {
-                                Icon(Icons.Filled.LibraryMusic, contentDescription = "Library")
-                            },
-                            label = { Text("Library") }
+                    )
+                    if (blazifyIdentity) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(1.dp)
+                                .background(
+                                    MaterialTheme.colorScheme
+                                        .outlineVariant
+                                )
                         )
-                        NavigationBarItem(
-                            selected = tab == HibikiTab.EQUALIZER,
-                            onClick = {
-                                tabManuallyChosen = true
-                                tab = HibikiTab.EQUALIZER
-                            },
-                            icon = {
-                                Icon(Icons.Filled.GraphicEq, contentDescription = "Equalizer")
-                            },
-                            label = { Text("Equalizer") }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .padding(
+                                horizontal = if (blazifyIdentity) {
+                                    0.dp
+                                } else {
+                                    16.dp
+                                }
+                            )
+                            .fillMaxWidth()
+                            .height(
+                                if (blazifyIdentity) 64.dp else 68.dp
+                            )
+                            .clip(
+                                RoundedCornerShape(
+                                    if (blazifyIdentity) 0.dp
+                                    else 34.dp
+                                )
+                            )
+                            .background(
+                                if (blazifyIdentity) {
+                                    MaterialTheme.colorScheme.surface
+                                } else {
+                                    com.dparadox.hibiki.ui
+                                        .glassCardColor(
+                                            MaterialTheme.colorScheme
+                                                .surfaceContainer
+                                        )
+                                }
+                            )
+                            .then(
+                                if (blazifyIdentity) {
+                                    Modifier
+                                } else {
+                                    Modifier.liquidGlass(
+                                        RoundedCornerShape(34.dp)
+                                    )
+                                }
+                            )
+                            .then(
+                                // Main-layout pill (0.5.88):
+                                // hairline outline so the
+                                // floating nav reads on the
+                                // canvas / waifu background in
+                                // Light, Dark and AMOLED.
+                                if (mainIdentity) {
+                                    Modifier.border(
+                                        1.dp,
+                                        MaterialTheme.colorScheme
+                                            .outlineVariant,
+                                        RoundedCornerShape(34.dp)
+                                    )
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .padding(
+                                horizontal = if (blazifyIdentity) {
+                                    8.dp
+                                } else {
+                                    6.dp
+                                },
+                                vertical = 4.dp
+                            )
+                    ) {
+                        val navTabs = listOf(
+                            Triple(
+                                HibikiTab.ONLINE,
+                                if (blazifyIdentity) {
+                                    Icons.Filled.Home
+                                } else {
+                                    Icons.Filled.Cloud
+                                },
+                                if (blazifyIdentity) "Home"
+                                else "Online"
+                            ),
+                            Triple(
+                                HibikiTab.LIBRARY,
+                                Icons.Filled.LibraryMusic,
+                                "Library"
+                            ),
+                            Triple(
+                                HibikiTab.EQUALIZER,
+                                Icons.Filled.GraphicEq,
+                                "Equalizer"
+                            )
                         )
+                        navTabs.forEach { (navTab, navIcon, navLabel) ->
+                            val navSelected = tab == navTab
+                            if (blazifyIdentity) {
+                                val navColor = if (navSelected) {
+                                    MaterialTheme.colorScheme
+                                        .onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme
+                                        .onSurfaceVariant
+                                }
+                                Column(
+                                    horizontalAlignment =
+                                        Alignment.CenterHorizontally,
+                                    verticalArrangement =
+                                        Arrangement.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .clickable {
+                                            tabManuallyChosen = true
+                                            if (navTab ==
+                                                HibikiTab.EQUALIZER
+                                            ) {
+                                                tab = navTab
+                                            } else {
+                                                guardEqExit { tab = navTab }
+                                            }
+                                        }
+                                ) {
+                                    Box(
+                                        contentAlignment =
+                                            Alignment.Center,
+                                        modifier = Modifier
+                                            .width(58.dp)
+                                            .height(32.dp)
+                                            .clip(
+                                                RoundedCornerShape(16.dp)
+                                            )
+                                            .background(
+                                                if (navSelected) {
+                                                    MaterialTheme
+                                                        .colorScheme
+                                                        .primaryContainer
+                                                } else {
+                                                    androidx.compose.ui
+                                                        .graphics.Color
+                                                        .Transparent
+                                                }
+                                            )
+                                    ) {
+                                        Icon(
+                                            navIcon,
+                                            contentDescription = navLabel,
+                                            tint = navColor,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(
+                                        text = navLabel,
+                                        style = MaterialTheme.typography
+                                            .labelMedium,
+                                        color = if (navSelected) {
+                                            MaterialTheme.colorScheme
+                                                .onSurface
+                                        } else {
+                                            MaterialTheme.colorScheme
+                                                .onSurfaceVariant
+                                        },
+                                        fontWeight = if (navSelected) {
+                                            FontWeight.SemiBold
+                                        } else {
+                                            FontWeight.Normal
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            } else {
+                                val navColor = if (navSelected) {
+                                    // Main layout: filled pill
+                                    // (sakura in Main, companion
+                                    // primary in Waifu) takes the
+                                    // paired onPrimary.
+                                    MaterialTheme.colorScheme
+                                        .onPrimary
+                                } else {
+                                    MaterialTheme.colorScheme
+                                        .onSurfaceVariant
+                                }
+                                Column(
+                                    horizontalAlignment =
+                                        Alignment.CenterHorizontally,
+                                    verticalArrangement =
+                                        Arrangement.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(28.dp))
+                                        .background(
+                                            if (navSelected) {
+                                                MaterialTheme
+                                                    .colorScheme
+                                                    .primary
+                                            } else {
+                                                androidx.compose.ui.graphics
+                                                    .Color.Transparent
+                                            }
+                                        )
+                                        .clickable {
+                                            tabManuallyChosen = true
+                                            if (navTab ==
+                                                HibikiTab.EQUALIZER
+                                            ) {
+                                                tab = navTab
+                                            } else {
+                                                guardEqExit { tab = navTab }
+                                            }
+                                        }
+                                        .padding(vertical = 6.dp)
+                                ) {
+                                    Icon(
+                                        navIcon,
+                                        contentDescription = navLabel,
+                                        tint = navColor,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(
+                                        text = navLabel,
+                                        style = MaterialTheme.typography
+                                            .labelMedium,
+                                        color = navColor,
+                                        fontWeight = if (navSelected) {
+                                            FontWeight.SemiBold
+                                        } else {
+                                            FontWeight.Normal
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    }
                     }
                 }
             }
@@ -1949,6 +2491,9 @@ private fun HibikiApp(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                // Observe every tab list's scroll for the
+                // floating nav hide/show (0.5.84).
+                .nestedScroll(navScrollConnection)
         ) {
             if (showSettings) {
                 SettingsScreen(
@@ -1969,7 +2514,18 @@ private fun HibikiApp(
                         tab = returnTab
                     }
                 )
-            } else AnimatedContent(
+            }
+            // Bottom visualizer: inside Now Playing it is
+            // drawn by NowPlayingScreen itself (0.5.92),
+            // above every identity background (Blazify's
+            // opaque artwork gradient used to cover the copy
+            // drawn here behind the screen, so it never
+            // played in that identity) and behind the
+            // controls. Outside Now Playing the overlay below
+            // still draws it. Not in Settings, which has its
+            // own preview.
+            val visSettings by VisualizerSettingsStore.settings.collectAsState()
+            if (!showSettings && !(showDownloads && !showNowPlaying)) AnimatedContent(
                 targetState = showNowPlaying,
                 transitionSpec = {
                     if (targetState) {
@@ -2014,8 +2570,6 @@ private fun HibikiApp(
                         onClose = { showNowPlaying = false },
                         onSeekBy = { controller.seekBy(it) },
                         onSetSpeed = { controller.setSpeed(it) },
-                        onSetPitch = { controller.setPitchSemitones(it) },
-                        onToggleReverse = { controller.toggleReverse() },
                         onPlayNextCurrent = {
                             currentSong?.let {
                                 controller.playNext(it)
@@ -2157,19 +2711,34 @@ private fun HibikiApp(
                                 onOpenDownloads = { showDownloads = true }
                             )
                             HibikiTab.EQUALIZER -> EqualizerScreen(
-                                onClose = { tab = homeTab }
+                                onClose = { tab = homeTab },
+                                // Pitch / Reverse live in the
+                                // Equalizer screen (0.5.99),
+                                // every identity; same
+                                // controller state/callbacks
+                                // the player controls used.
+                                pitchSemitones =
+                                    playerState.pitchSemitones,
+                                reverse = playerState.reverse,
+                                reversePreparing =
+                                    playerState.reversePreparing,
+                                hasCurrentSong =
+                                    currentSong != null,
+                                onSetPitch = {
+                                    controller.setPitchSemitones(it)
+                                },
+                                onToggleReverse = {
+                                    controller.toggleReverse()
+                                }
                             )
                         }
                     }
                 }
             }
-            // Bottom visualizer on every screen while playing
-            // (library, equalizer, now playing) - but NOT Settings,
-            // which has its own preview; showing the real wave
-            // there too was the double-visualizer bug.
-            val visSettings by VisualizerSettingsStore.settings.collectAsState()
+            // Outside Now Playing the wave stays an overlay
+            // as before (0.5.89).
             if (visSettings.enabled && currentSong != null &&
-                !showSettings
+                !showSettings && !showNowPlaying
             ) {
                 BottomWaveVisualizer(
                     isPlaying = playerState.isPlaying,
@@ -2191,71 +2760,440 @@ private fun MiniPlayer(
     durationMs: Long,
     onOpen: () -> Unit,
     onTogglePlayPause: () -> Unit,
-    onNext: () -> Unit
+    onNext: () -> Unit,
+    onPrevious: () -> Unit = {},
+    isFavorite: Boolean = false,
+    onToggleFavorite: () -> Unit = {},
+    shuffleEnabled: Boolean = false,
+    onToggleShuffle: () -> Unit = {}
 ) {
+    // Blazify mini player (0.5.87) is a different arrangement:
+    // a full-width capsule in the accent container colour,
+    // circular artwork with a progress ring, outline-circle
+    // previous / play-pause / next buttons and a thin progress
+    // line along the bottom edge. Waifu / Main keep their
+    // progress-ring mini player below.
+    if (LocalDesignIdentity.current == DesignIdentity.BLAZIFY) {
+        BlazifyMiniPlayer(
+            song = song,
+            isPlaying = isPlaying,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            onOpen = onOpen,
+            onTogglePlayPause = onTogglePlayPause,
+            onNext = onNext,
+            onPrevious = onPrevious
+        )
+        return
+    }
+    // Progress fraction, division guarded (0.5.79).
+    val targetProgress = if (durationMs > 0) {
+        (positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    // Smooth interpolation between position updates: each new
+    // position animates linearly to the next expected one, so
+    // the ring fills continuously (Pixel loading style).
+    // Song change or a seek (big jump) snaps instead.
+    val ringProgress = remember { Animatable(targetProgress) }
+    var lastSongId by remember { mutableStateOf(song.id) }
+    LaunchedEffect(song.id, targetProgress, isPlaying) {
+        val jumped = song.id != lastSongId ||
+            kotlin.math.abs(targetProgress - ringProgress.value) > 0.08f
+        lastSongId = song.id
+        if (jumped || !isPlaying) {
+            ringProgress.snapTo(targetProgress)
+        } else {
+            ringProgress.animateTo(
+                targetValue = targetProgress,
+                animationSpec = tween(
+                    durationMillis = 1000,
+                    easing = LinearEasing
+                )
+            )
+        }
+    }
+    // Main-layout mini player (0.5.88); Waifu Theme (0.5.90)
+    // uses the same structure - glassCardColor keeps it
+    // see-through over the pose background there, and the
+    // filled play circle takes the companion primary.
+    // (Blazify returned above, so this is Main + Waifu only.)
     Card(
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(28.dp),
         colors = CardDefaults.cardColors(
             containerColor = com.dparadox.hibiki.ui.glassCardColor(
-                MaterialTheme.colorScheme.secondaryContainer
+                MaterialTheme.colorScheme.surfaceContainerHigh
             )
+        ),
+        border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.primary
+                .copy(alpha = 0.35f)
         ),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
-            .liquidGlass(RoundedCornerShape(24.dp))
+            .padding(horizontal = 16.dp)
+            .liquidGlass(RoundedCornerShape(28.dp))
             .clickable { onOpen() }
     ) {
-        Column {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
+            // Circular thumbnail with a progress ring around
+            // it (0.5.79), replacing the plain bottom line.
+            Box(
+                modifier = Modifier.size(52.dp),
+                contentAlignment = Alignment.Center
             ) {
-                // Real album art when the song has it (waifu mode
-                // included); the companion face is only the
-                // fallback for songs without a thumbnail.
+                val ringColor = MaterialTheme.colorScheme.primary
+                val trackColor = MaterialTheme.colorScheme
+                    .onSurfaceVariant.copy(alpha = 0.25f)
+                val progress = ringProgress.value.coerceIn(0f, 1f)
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val stroke = 3.5.dp.toPx()
+                    val inset = stroke / 2f
+                    val arcSize = androidx.compose.ui.geometry.Size(
+                        size.width - stroke,
+                        size.height - stroke
+                    )
+                    drawArc(
+                        color = trackColor,
+                        startAngle = -90f,
+                        sweepAngle = 360f,
+                        useCenter = false,
+                        topLeft = androidx.compose.ui.geometry
+                            .Offset(inset, inset),
+                        size = arcSize,
+                        style = androidx.compose.ui.graphics
+                            .drawscope.Stroke(
+                                width = stroke,
+                                cap = androidx.compose.ui.graphics
+                                    .StrokeCap.Round
+                            )
+                    )
+                    if (progress > 0f) {
+                        drawArc(
+                            color = ringColor,
+                            startAngle = -90f,
+                            sweepAngle = 360f * progress,
+                            useCenter = false,
+                            topLeft = androidx.compose.ui.geometry
+                                .Offset(inset, inset),
+                            size = arcSize,
+                            style = androidx.compose.ui.graphics
+                                .drawscope.Stroke(
+                                    width = stroke,
+                                    cap = androidx.compose.ui.graphics
+                                        .StrokeCap.Round
+                                )
+                        )
+                    }
+                }
+                // Real album art when the song has it (waifu
+                // mode included); companion face fallback.
                 AlbumArt(
-                    song = song, size = 48.dp, cornerRadius = 12.dp,
+                    song = song, size = 44.dp, cornerRadius = 22.dp,
                     companionFallback = true
                 )
-                Spacer(Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = song.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = song.artist,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = song.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = song.artist,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                run {
+                    // Slim progress line under the title,
+                    // matching the mockup mini player; the
+                    // ring around the thumbnail stays.
+                    Spacer(Modifier.height(5.dp))
+                    LinearProgressIndicator(
+                        progress = ringProgress.value
+                            .coerceIn(0f, 1f),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme
+                            .onSurfaceVariant.copy(alpha = 0.25f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp))
                     )
                 }
-                IconButton(onClick = onTogglePlayPause) {
+            }
+            run {
+                IconButton(onClick = onToggleShuffle) {
                     Icon(
-                        imageVector = if (isPlaying) Icons.Filled.Pause
-                        else Icons.Filled.PlayArrow,
-                        contentDescription = if (isPlaying) "Pause" else "Play",
-                        modifier = Modifier.size(32.dp)
+                        imageVector = Icons.Filled.Shuffle,
+                        contentDescription = "Shuffle",
+                        tint = if (shuffleEnabled) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme
+                                .onSurfaceVariant
+                        },
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+                // Filled play/pause circle (sakura in
+                // Main, companion primary in Waifu).
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(
+                            MaterialTheme.colorScheme.primary
+                        )
+                        .clickable { onTogglePlayPause() }
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) {
+                            Icons.Filled.Pause
+                        } else {
+                            Icons.Filled.PlayArrow
+                        },
+                        contentDescription = if (isPlaying) {
+                            "Pause"
+                        } else {
+                            "Play"
+                        },
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(28.dp)
                     )
                 }
                 IconButton(onClick = onNext) {
                     Icon(
                         Icons.Filled.SkipNext,
                         contentDescription = "Next",
-                        modifier = Modifier.size(30.dp)
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+                IconButton(onClick = onToggleFavorite) {
+                    Icon(
+                        imageVector = if (isFavorite) {
+                            Icons.Filled.Favorite
+                        } else {
+                            Icons.Filled.FavoriteBorder
+                        },
+                        contentDescription = "Favorite",
+                        tint = if (isFavorite) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme
+                                .onSurfaceVariant
+                        },
+                        modifier = Modifier.size(22.dp)
                     )
                 }
             }
-            val progress = if (durationMs > 0) {
-                (positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
-            } else 0f
+        }
+    }
+}
+
+/**
+ * Blazify identity mini player (0.5.87): a capsule bar in the
+ * accent container colour - circular artwork with a progress
+ * ring around it on the left, title/artist in the middle,
+ * previous / play-pause / next as outline circles on the
+ * right, and a thin progress line clipped to the capsule's
+ * bottom edge. Same callbacks, same playback logic as the
+ * Waifu/Main mini player.
+ */
+@Composable
+private fun BlazifyMiniPlayer(
+    song: Song,
+    isPlaying: Boolean,
+    positionMs: Long,
+    durationMs: Long,
+    onOpen: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onNext: () -> Unit,
+    onPrevious: () -> Unit
+) {
+    val progress = if (durationMs > 0) {
+        (positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val container = MaterialTheme.colorScheme.primaryContainer
+    val onContainer = MaterialTheme.colorScheme.onPrimaryContainer
+    Card(
+        shape = RoundedCornerShape(32.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = container,
+            contentColor = onContainer
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp)
+            .clickable { onOpen() }
+    ) {
+        Column {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(
+                    start = 10.dp, end = 10.dp,
+                    top = 8.dp, bottom = 8.dp
+                )
+            ) {
+                // Circular artwork inside its progress ring.
+                Box(
+                    modifier = Modifier.size(48.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val ringColor = MaterialTheme.colorScheme.primary
+                    val trackColor = onContainer.copy(alpha = 0.25f)
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val stroke = 3.dp.toPx()
+                        val inset = stroke / 2f
+                        val arcSize =
+                            androidx.compose.ui.geometry.Size(
+                                size.width - stroke,
+                                size.height - stroke
+                            )
+                        drawArc(
+                            color = trackColor,
+                            startAngle = -90f,
+                            sweepAngle = 360f,
+                            useCenter = false,
+                            topLeft =
+                                androidx.compose.ui.geometry
+                                    .Offset(inset, inset),
+                            size = arcSize,
+                            style = androidx.compose.ui.graphics
+                                .drawscope.Stroke(
+                                    width = stroke,
+                                    cap = androidx.compose.ui.graphics
+                                        .StrokeCap.Round
+                                )
+                        )
+                        if (progress > 0f) {
+                            drawArc(
+                                color = ringColor,
+                                startAngle = -90f,
+                                sweepAngle = 360f * progress,
+                                useCenter = false,
+                                topLeft =
+                                    androidx.compose.ui.geometry
+                                        .Offset(inset, inset),
+                                size = arcSize,
+                                style = androidx.compose.ui.graphics
+                                    .drawscope.Stroke(
+                                        width = stroke,
+                                        cap = androidx.compose.ui
+                                            .graphics.StrokeCap.Round
+                                    )
+                            )
+                        }
+                    }
+                    AlbumArt(
+                        song = song, size = 40.dp,
+                        cornerRadius = 20.dp,
+                        companionFallback = true
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = song.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = onContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = song.artist,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = onContainer.copy(alpha = 0.8f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                // Outline-circle transport buttons.
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .border(
+                            1.dp,
+                            onContainer.copy(alpha = 0.45f),
+                            CircleShape
+                        )
+                        .clickable { onPrevious() }
+                ) {
+                    Icon(
+                        Icons.Filled.SkipPrevious,
+                        contentDescription = "Previous",
+                        tint = onContainer,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(
+                            MaterialTheme.colorScheme.primary
+                        )
+                        .clickable { onTogglePlayPause() }
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) {
+                            Icons.Filled.Pause
+                        } else {
+                            Icons.Filled.PlayArrow
+                        },
+                        contentDescription = if (isPlaying) {
+                            "Pause"
+                        } else {
+                            "Play"
+                        },
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .border(
+                            1.dp,
+                            onContainer.copy(alpha = 0.45f),
+                            CircleShape
+                        )
+                        .clickable { onNext() }
+                ) {
+                    Icon(
+                        Icons.Filled.SkipNext,
+                        contentDescription = "Next",
+                        tint = onContainer,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
             LinearProgressIndicator(
-                progress = { progress },
+                progress = progress,
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = onContainer.copy(alpha = 0.20f),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(3.dp)

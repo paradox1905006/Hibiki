@@ -68,6 +68,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
+import com.dparadox.hibiki.data.DesignIdentity
 import com.dparadox.hibiki.data.LibraryMode
 import com.dparadox.hibiki.data.LibrarySettingsStore
 import com.dparadox.hibiki.data.libraryFolderDisplayPath
@@ -265,8 +266,18 @@ fun HibikiDrawerContent(
                     .background(
                         Brush.linearGradient(
                             listOf(
-                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
-                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f)
+                                MaterialTheme.colorScheme.primaryContainer.copy(
+                                    alpha = if (
+                                        LocalDesignIdentity.current ==
+                                            DesignIdentity.BLAZIFY
+                                    ) 1f else 0.75f
+                                ),
+                                MaterialTheme.colorScheme.secondaryContainer.copy(
+                                    alpha = if (
+                                        LocalDesignIdentity.current ==
+                                            DesignIdentity.BLAZIFY
+                                    ) 1f else 0.75f
+                                )
                             )
                         )
                     )
@@ -285,7 +296,14 @@ fun HibikiDrawerContent(
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
                         Text(
-                            text = "${companion.name} · ${companion.series}",
+                            text = if (
+                                LocalDesignIdentity.current ==
+                                    DesignIdentity.BLAZIFY
+                            ) {
+                                "Your music, your way"
+                            } else {
+                                "${companion.name} · ${companion.series}"
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                                 .copy(alpha = 0.85f),

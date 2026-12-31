@@ -88,6 +88,7 @@ import com.dparadox.hibiki.data.OnlineId
 import com.dparadox.hibiki.data.OnlineTrackRegistry
 import com.dparadox.hibiki.data.PlaylistStore
 import com.dparadox.hibiki.data.Song
+import com.dparadox.hibiki.data.DesignIdentity
 import com.dparadox.hibiki.data.ThemeSettingsStore
 import com.dparadox.hibiki.data.VisualizerSettingsStore
 import com.dparadox.hibiki.data.WaifuThemeStore
@@ -212,7 +213,6 @@ class LibraryWindowActivity : ComponentActivity() {
 
         setContent {
             val theme by ThemeSettingsStore.settings.collectAsState()
-            val waifu by WaifuThemeStore.state.collectAsState()
             val companion = rememberCurrentCompanion()
             // Back button / swipe-back gesture: finish this
             // window and return to the Library underneath it in
@@ -223,7 +223,12 @@ class LibraryWindowActivity : ComponentActivity() {
             HibikiTheme(
                 mode = theme.mode,
                 liquidGlass = theme.liquidGlass,
-                waifuChoice = if (waifu.enabled) companion.choice else null
+                dynamicColor = theme.materialYou &&
+                    theme.identity != DesignIdentity.WAIFU,
+                waifuChoice = if (
+                    theme.identity == DesignIdentity.WAIFU
+                ) companion.choice else null,
+                identity = theme.identity
             ) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
@@ -381,7 +386,9 @@ private fun DeviceWindowContent(
                     )
             )
         }
-        if (waifu.enabled && waifu.backgroundOpacity > 0f) {
+        if (theme.identity == DesignIdentity.WAIFU &&
+            waifu.backgroundOpacity > 0f
+        ) {
             Image(
                 painter = painterResource(companion.poseRes),
                 contentDescription = null,
@@ -504,7 +511,7 @@ private fun DeviceWindowContent(
                         }
                     }
                 }
-                item(key = "bottomSpace") { Spacer(Modifier.height(110.dp)) }
+                item(key = "bottomSpace") { Spacer(Modifier.height(24.dp)) }
             }
         }
         // Mini-player + the same bottom-wave visualizer as the

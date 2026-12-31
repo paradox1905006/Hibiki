@@ -8,14 +8,18 @@ import androidx.compose.material.icons.filled.Abc
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.material.icons.filled.SmartDisplay
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material.icons.outlined.ThumbDown
 import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material.icons.filled.ThumbDown
@@ -33,6 +37,10 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.width
@@ -42,6 +50,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -85,7 +95,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.foundation.Canvas
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -103,6 +115,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -113,10 +126,12 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.media3.common.Player
+import com.dparadox.hibiki.data.DesignIdentity
 import com.dparadox.hibiki.data.LyricsRepository
 import com.dparadox.hibiki.data.LyricsResult
 import com.dparadox.hibiki.data.LyricsSource
 import com.dparadox.hibiki.data.Song
+import com.dparadox.hibiki.data.VisualizerSettingsStore
 import com.dparadox.hibiki.data.formatDuration
 import com.dparadox.hibiki.player.PlayerUiState
 import com.dparadox.hibiki.player.VideoSwitch
@@ -149,8 +164,6 @@ fun NowPlayingScreen(
     onSetSleepTimerEndOfSong: (Boolean) -> Unit = {},
     onAddCurrentToPlaylist: () -> Unit = {},
     onSetSpeed: (Float) -> Unit = {},
-    onSetPitch: (Int) -> Unit = {},
-    onToggleReverse: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var menuOpen by remember { mutableStateOf(false) }
@@ -158,11 +171,33 @@ fun NowPlayingScreen(
     var showQueue by remember { mutableStateOf(false) }
     var showLyrics by remember { mutableStateOf(false) }
     var showCustomSleepTimer by remember { mutableStateOf(false) }
+    var showSleepTimerSheet by remember { mutableStateOf(false) }
     val context = LocalContext.current
     // One shared art mode (ThumbnailMode.kt): the menu below
     // writes it, AlbumArt reads it — Now Playing and the
     // mini-player always agree, and the mode survives restarts.
     val artMode = rememberThumbnailMode()
+    // Read here (composable scope): the menu's buildList
+    // lambda below is not a composable context.
+    val blazifyIdentity =
+        LocalDesignIdentity.current == DesignIdentity.BLAZIFY
+    // Main-layout player (0.5.88; Waifu Theme since 0.5.90):
+    // "Hibiki / NOW PLAYING" header, ring artwork with
+    // elapsed/remaining above it, centred title/artist, seek
+    // capsule, like/dislike row, filled primary play button
+    // and the single bottom action bar (its Queue button is
+    // the ONE queue entry in every identity, 0.5.96).
+    // In Waifu Theme the pose
+    // wallpaper, companion colours and transparency stay
+    // over/under this structure. Speed is the centred pill
+    // between the like/dislike corners in every identity
+    // (0.5.100), same callback as Blazify. Pitch and
+    // Reverse live in the Equalizer screen (0.5.99).
+    val mainIdentity = usesMainLayout()
+    // Single Lyrics / single Sleep timer: every identity now
+    // keeps both only in the bottom action bar (Main and
+    // Blazify since 0.5.88, Waifu Theme with the Main layout
+    // since 0.5.90); no duplicate title-row/menu entries.
     if (showDetails && song != null) {
         SongDetailsDialog(song = song, onDismiss = { showDetails = false })
     }
@@ -191,15 +226,44 @@ fun NowPlayingScreen(
                     .padding(horizontal = 20.dp, vertical = 8.dp)
             ) {
                 Text(
-                    text = "Up Next",
+                    text = "Queue",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
+                val waitingCount = maxOf(
+                    0,
+                    playerState.queue.size -
+                        playerState.currentIndex - 1
+                )
                 Text(
-                    text = "${maxOf(0, playerState.queue.size - playerState.currentIndex - 1)} songs in queue",
+                    text = if (waitingCount == 1) {
+                        "1 song in queue"
+                    } else {
+                        "$waitingCount songs in queue"
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                // Next-song info lives here now (0.5.96): the
+                // old Up Next pill/card duplicated this sheet,
+                // so the bottom Queue button is the one entry
+                // and the next song is named at the top of the
+                // sheet (it is also the first row below).
+                playerState.queue.getOrNull(
+                    playerState.currentIndex + 1
+                )?.let { nextSong ->
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Next: " + nextSong.title +
+                            " \u2014 " + nextSong.artist,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text
+                            .style.TextOverflow.Ellipsis
+                    )
+                }
                 Spacer(Modifier.height(12.dp))
                 val upNext = playerState.queue.withIndex()
                     .filter { it.index > playerState.currentIndex }
@@ -300,16 +364,224 @@ fun NowPlayingScreen(
             }
         )
     }
+    if (showSleepTimerSheet) {
+        // The one Sleep timer entry (Main / Blazify bottom
+        // bar) opens every option the old menu carried:
+        // presets, custom, end of song and cancel - no
+        // function is lost by removing the duplicate.
+        ModalBottomSheet(
+            // Waifu: light see-through sheet over the pose
+            // wallpaper, like the queue/lyrics sheets.
+            containerColor = if (LocalWaifuTheme.current) {
+                MaterialTheme.colorScheme.surface
+                    .copy(alpha = 0.55f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHigh
+            },
+            scrimColor = if (LocalWaifuTheme.current) {
+                androidx.compose.ui.graphics.Color.Transparent
+            } else {
+                androidx.compose.ui.graphics.Color.Black
+                    .copy(alpha = 0.5f)
+            },
+            onDismissRequest = { showSleepTimerSheet = false },
+            sheetState = rememberModalBottomSheetState(
+                skipPartiallyExpanded = true
+            )
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "Sleep timer",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(8.dp))
+                val sleepOptions = buildList {
+                    listOf(5, 10, 15).forEach { minutes ->
+                        add("Sleep timer \u00b7 $minutes min" to {
+                            showSleepTimerSheet = false
+                            onSetSleepTimer(minutes)
+                        })
+                    }
+                    add("Sleep timer \u00b7 Custom..." to {
+                        showSleepTimerSheet = false
+                        showCustomSleepTimer = true
+                    })
+                    if (song != null) {
+                        add("Sleep at end of this song" to {
+                            showSleepTimerSheet = false
+                            onSetSleepTimerEndOfSong(true)
+                        })
+                    }
+                    if (playerState.sleepTimerEndsAtMs != null ||
+                        playerState.sleepAtEndOfSong
+                    ) {
+                        add("Cancel sleep timer" to {
+                            showSleepTimerSheet = false
+                            if (playerState.sleepAtEndOfSong) {
+                                onSetSleepTimerEndOfSong(false)
+                            } else {
+                                onSetSleepTimer(null)
+                            }
+                        })
+                    }
+                }
+                sleepOptions.forEach { (label, action) ->
+                    Row(
+                        verticalAlignment =
+                            Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(
+                                androidx.compose.foundation.shape
+                                    .RoundedCornerShape(16.dp)
+                            )
+                            .clickable { action() }
+                            .padding(
+                                horizontal = 8.dp, vertical = 14.dp
+                            )
+                    ) {
+                        Icon(
+                            Icons.Filled.Bedtime,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme
+                                .onSurfaceVariant
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography
+                                .bodyLarge,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text
+                                .style.TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
     // Soft blur behind the see-through lyrics (Android 12+).
     val blurBehind = showLyrics && LocalWaifuTheme.current
     Box(
         modifier = modifier.fillMaxSize()
             .then(if (blurBehind) Modifier.blur(16.dp) else Modifier)
     ) {
+        // Clean player background (0.5.81): no colour wash or
+        // tint overlay over the character / thumbnail any more.
+        // Waifu and Main show the plain theme background (and
+        // her pose picture in Waifu) exactly as before; the
+        // artwork accent only colours the ring / slider / play
+        // button.
+        val artworkBitmap = rememberSongArtwork(song)
+        val artworkAccent = remember(artworkBitmap) {
+            artworkAccentColor(artworkBitmap)
+        }
+        // Blazify player (0.5.87) is a different layout from the
+        // Waifu/Main player: the whole screen takes a deep
+        // gradient from the playing artwork's colour (the
+        // reference Ring player), a "Now Playing" header sits
+        // over a large circular artwork inside its progress
+        // ring with the time above it, and a Queue / Equalizer /
+        // Sleep timer / Lyrics bar closes the screen. With no
+        // artwork colour it falls back to the accent container
+        // gradient, so controls never sit on nothing. A hidden-
+        // thumbnail choice is honoured below.
+        if (blazifyIdentity) {
+            val scheme = MaterialTheme.colorScheme
+            val lightCanvas = scheme.background.red +
+                scheme.background.green +
+                scheme.background.blue > 1.5f
+            val topColour = artworkAccent?.let { accent ->
+                if (lightCanvas) {
+                    lerp(accent, scheme.background, 0.62f)
+                } else {
+                    lerp(accent, scheme.background, 0.42f)
+                }
+            } ?: scheme.primaryContainer
+            // 0.5.92: the gradient no longer ends in the
+            // near-black background colour, which made the
+            // whole lower player (and the bottom card on it)
+            // read as a black slab. It ends in a deep tint of
+            // the artwork colour instead; AMOLED keeps its
+            // true-black end.
+            val bottomColour =
+                if (scheme.background == Color.Black) {
+                    scheme.background
+                } else {
+                    lerp(topColour, scheme.background, 0.78f)
+                }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                topColour,
+                                bottomColour
+                            )
+                        )
+                    )
+            )
+        }
+        // Bottom wave visualizer (0.5.95): drawn as an
+        // OVERLAY after the controls column below, so the
+        // bars play OVER the bottom action card exactly as
+        // they did in 0.5.74 (user request; in 0.5.92-0.5.94
+        // it sat behind the column and the card covered the
+        // bars' lower part). Only the readability scrim is
+        // drawn here, behind everything. Opacity /
+        // thickness / size / style / colour all come from
+        // the existing visualizer settings, exactly as
+        // before.
+        val visSettings by
+            VisualizerSettingsStore.settings.collectAsState()
+        if (visSettings.enabled && song != null) {
+            // Readability scrim BEHIND the bars (0.5.93): it
+            // used to wash background colour over the bars'
+            // lower part, so bar colour was not consistent
+            // over their full height. Behind them it still
+            // settles the identity background (waifu pose /
+            // Blazify gradient) under the transport area,
+            // and the bars draw solid on top in every
+            // identity and theme.
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(150.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.Transparent,
+                                MaterialTheme.colorScheme.background
+                                    .copy(
+                                        alpha = if (
+                                            LocalWaifuTheme.current
+                                        ) {
+                                            0.30f
+                                        } else {
+                                            0.42f
+                                        }
+                                    )
+                            )
+                        )
+                    )
+            )
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 24.dp, vertical = 12.dp),
+                .navigationBarsPadding()
+                .padding(
+                    horizontal = 20.dp,
+                    vertical = 12.dp
+                ),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             // Audio / video switch, visible in every thumbnail mode.
@@ -410,28 +682,87 @@ fun NowPlayingScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(onClick = onClose) {
-                    Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Close player")
+                    Icon(
+                        Icons.Filled.KeyboardArrowDown,
+                        contentDescription = "Close player",
+                        tint = MaterialTheme.colorScheme.onSurface
+                    )
                 }
-                // Balances the two buttons on the right, so the
-                // switch sits in the true centre.
-                Spacer(Modifier.size(48.dp))
+                // Header title centred between Close and the
+                // three-dot menu; Equalizer lives in the
+                // bottom action bar in every identity.
                 Box(
                     modifier = Modifier.weight(1f),
                     contentAlignment = Alignment.Center
                 ) {
-                    AudioVideoSwitch(
-                        videoSelected = videoSelected,
-                        videoEnabled = videoAvailable,
-                        onAudio = { VideoSwitch.stop() },
-                        onVideo = { openVideo() }
-                    )
-                }
-                IconButton(onClick = onOpenEqualizer) {
-                    Icon(Icons.Filled.GraphicEq, contentDescription = "Equalizer")
+                    if (mainIdentity) {
+                        // Main-layout player header (0.5.88;
+                        // Waifu since 0.5.90): wordmark over
+                        // NOW PLAYING, from the approved
+                        // mockup. The audio/video switch
+                        // sits centred under this header.
+                        Column(
+                            horizontalAlignment =
+                                Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "Hibiki",
+                                style = MaterialTheme.typography
+                                    .titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow =
+                                    androidx.compose.ui.text.style
+                                        .TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "NOW PLAYING",
+                                style = MaterialTheme.typography
+                                    .labelSmall,
+                                color = MaterialTheme.colorScheme
+                                    .primary,
+                                maxLines = 1
+                            )
+                        }
+                    } else if (blazifyIdentity) {
+                        // Reference Ring player header: "Now
+                        // Playing" with the artist under it.
+                        Column(
+                            horizontalAlignment =
+                                Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "Now Playing",
+                                style = MaterialTheme.typography
+                                    .titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow =
+                                    androidx.compose.ui.text.style
+                                        .TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = song?.artist
+                                    ?: "Nothing playing",
+                                style = MaterialTheme.typography
+                                    .bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                                maxLines = 1,
+                                overflow =
+                                    androidx.compose.ui.text.style
+                                        .TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
                 Box {
                     IconButton(onClick = { menuOpen = true }) {
-                        Icon(Icons.Filled.MoreVert, contentDescription = "More options")
+                        Icon(
+                            Icons.Filled.MoreVert,
+                            contentDescription = "More options",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
                     }
                     HibikiPopupMenu(
                         expanded = menuOpen,
@@ -469,8 +800,6 @@ fun NowPlayingScreen(
                                 Icons.Filled.PlaylistAdd, song != null) {
                                 onAddCurrentToQueue()
                             })
-                            add(HibikiMenuItem("Up Next queue",
-                                Icons.Filled.QueueMusic) { showQueue = true })
                             add(HibikiMenuItem(
                                 if (isFavorite) "Remove from favorites"
                                 else "Add to favorites",
@@ -494,10 +823,32 @@ fun NowPlayingScreen(
                             // the shared mode (AlbumArt + mini-
                             // player follow it) and the menu
                             // dismisses itself, as every row does.
-                            ThumbnailMode.entries.forEach { mode ->
+                            // Blazify has no waifu art, so the
+                            // character-face row is not offered
+                            // there (it would check but never
+                            // show); the stored mode is kept
+                            // for Waifu / Main.
+                            ThumbnailMode.entries
+                                .filter {
+                                    !blazifyIdentity ||
+                                        it != ThumbnailMode
+                                            .CHARACTER_FACE
+                                }
+                                .forEach { mode ->
                                 add(HibikiMenuItem(
                                     mode.label,
-                                    if (artMode == mode) Icons.Filled.Check
+                                    if (
+                                        mode == if (
+                                            blazifyIdentity &&
+                                            artMode == ThumbnailMode
+                                                .CHARACTER_FACE
+                                        ) {
+                                            ThumbnailMode
+                                                .SHOW_THUMBNAIL
+                                        } else {
+                                            artMode
+                                        }
+                                    ) Icons.Filled.Check
                                     else when (mode) {
                                         ThumbnailMode.SHOW_THUMBNAIL ->
                                             Icons.Filled.Visibility
@@ -509,43 +860,20 @@ fun NowPlayingScreen(
                                     ThumbnailModeStore.write(context, mode)
                                 })
                             }
-                            add(HibikiMenuItem("Lyrics",
-                                Icons.Filled.Lyrics, song != null) {
-                                showLyrics = true
-                            })
-                            listOf(5, 10, 15).forEach { minutes ->
-                                add(HibikiMenuItem(
-                                    "Sleep timer \u00b7 $minutes min",
-                                    Icons.Filled.Bedtime) {
-                                    onSetSleepTimer(minutes)
-                                })
-                            }
-                            add(HibikiMenuItem("Sleep timer \u00b7 Custom...",
-                                Icons.Filled.Bedtime) {
-                                showCustomSleepTimer = true
-                            })
-                            add(HibikiMenuItem("Sleep at end of this song",
-                                Icons.Filled.Bedtime, song != null) {
-                                onSetSleepTimerEndOfSong(true)
-                            })
-                            if (playerState.sleepTimerEndsAtMs != null ||
-                                playerState.sleepAtEndOfSong
-                            ) {
-                                add(HibikiMenuItem("Cancel sleep timer",
-                                    Icons.Filled.Close) {
-                                    // The two modes are exclusive, so
-                                    // cancel only the armed one: calling
-                                    // both showed two toasts.
-                                    if (playerState.sleepAtEndOfSong) {
-                                        onSetSleepTimerEndOfSong(false)
-                                    } else {
-                                        onSetSleepTimer(null)
-                                    }
-                                })
-                            }
                         }
                     )
                 }
+            }
+            run {
+                // The audio/video switch sits centred under
+                // the player header in every identity.
+                Spacer(Modifier.height(6.dp))
+                AudioVideoSwitch(
+                    videoSelected = videoSelected,
+                    videoEnabled = videoAvailable,
+                    onAudio = { VideoSwitch.stop() },
+                    onVideo = { openVideo() }
+                )
             }
             // Fixed-height status slot: the art and controls below
             // never shift when a sleep timer is set or cancelled.
@@ -576,7 +904,7 @@ fun NowPlayingScreen(
                 }
             }
 
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(6.dp))
 
             val artScale by animateFloatAsState(
                 targetValue = if (playerState.isPlaying) 1f else 0.92f,
@@ -600,16 +928,67 @@ fun NowPlayingScreen(
             // transparent, so the background character stays
             // clearly visible — and the controls below do not
             // move up.
+            // Double-tap seek feedback (0.5.83).
+            var seekFeedback by remember { mutableStateOf<String?>(null) }
+            var seekFeedbackLeft by remember { mutableStateOf(true) }
+            var seekFeedbackTick by remember { mutableStateOf(0) }
+            LaunchedEffect(seekFeedbackTick) {
+                if (seekFeedback != null) {
+                    kotlinx.coroutines.delay(750)
+                    seekFeedback = null
+                }
+            }
+            // 0.5.92: the art area is the flexible part of
+            // the player column (weight 1f). Every fixed row
+            // - header, switch, title, seek capsule, actions,
+            // transport, bottom action bar - is
+            // measured at its full height first, and the art
+            // takes exactly the space left over, shrinking on
+            // short screens / large font scales instead of
+            // pushing the Queue / Equalizer / Sleep timer /
+            // Lyrics labels off the bottom edge (the old
+            // fixed art size overflowed the column on
+            // 720x1600 phones, so the labels were squeezed to
+            // nothing a moment after the player opened).
             BoxWithConstraints(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
                 contentAlignment = Alignment.Center
             ) {
-                val artSize = minOf(280.dp, maxWidth)
+                val config = LocalConfiguration.current
+                val compactPlayer = config.screenHeightDp < 780 ||
+                    config.fontScale > 1.15f
+                val artSize = maxOf(
+                    96.dp,
+                    minOf(
+                        // 0.5.98 compact player: the cap
+                        // grows a little so the height freed
+                        // by the tighter seek capsule and
+                        // spacers below is absorbed by the
+                        // artwork instead of becoming more
+                        // empty space around it. maxHeight
+                        // still bounds it, so short screens /
+                        // large fonts shrink the art first
+                        // and the bottom labels never clip.
+                        when {
+                            blazifyIdentity ->
+                                if (compactPlayer) 240.dp else 272.dp
+                            mainIdentity ->
+                                if (compactPlayer) 208.dp else 232.dp
+                            else -> if (compactPlayer) 252.dp else 296.dp
+                        },
+                        maxWidth,
+                        maxHeight
+                    )
+                )
                 // YouTube Music size: a 16:9 box across the screen,
                 // 8 dp from each edge so the round corners show.
                 val videoWidth = maxWidth + 32.dp
                 Box(
-                    modifier = Modifier.height(artSize).fillMaxWidth(),
+                    modifier = Modifier
+                        .height(artSize)
+                        .fillMaxWidth(),
                     contentAlignment = Alignment.Center
                 ) {
                   if (videoSelected) {
@@ -626,7 +1005,22 @@ fun NowPlayingScreen(
                             )
                         )
                     }
-                  } else when (artMode) {
+                  } else when (
+                    // Blazify identity carries no waifu art:
+                    // a stored character-face mode shows the
+                    // ring thumbnail there (the stored mode
+                    // applies again in Waifu / Main). HIDDEN
+                    // is not waifu art, so it stays hidden in
+                    // every identity, matching the mini-player.
+                    if (LocalDesignIdentity.current ==
+                        DesignIdentity.BLAZIFY &&
+                        artMode == ThumbnailMode.CHARACTER_FACE
+                    ) {
+                        ThumbnailMode.SHOW_THUMBNAIL
+                    } else {
+                        artMode
+                    }
+                  ) {
                     ThumbnailMode.HIDDEN -> {
                         // Nothing: no face, no thumbnail, no
                         // card — the empty transparent box above
@@ -636,26 +1030,305 @@ fun NowPlayingScreen(
                         CompanionArtFallback(size = artSize, interactive = true)
                     }
                     ThumbnailMode.SHOW_THUMBNAIL -> {
-                        AnimatedContent(
-                            targetState = song?.id,
-                            transitionSpec = {
-                                (fadeIn() + scaleIn(initialScale = 0.94f)) togetherWith fadeOut()
-                            },
-                            label = "nowPlayingArt"
+                        // Ring player (0.5.77, Blazify-inspired;
+                        // the signature of the Blazify identity
+                        // since 0.5.87): circular artwork inside
+                        // a progress ring with elapsed / total
+                        // time above it and a dot at the current
+                        // position. The character-face and hidden
+                        // modes above are untouched.
+                        val ringDuration = playerState.durationMs
+                            .takeIf { it > 0 } ?: song?.durationMs ?: 0L
+                        val rawRingProgress = if (ringDuration > 0) {
+                            (playerState.positionMs.toFloat() /
+                                ringDuration).coerceIn(0f, 1f)
+                        } else {
+                            0f
+                        }
+                        // Smooth interpolation between position
+                        // updates (0.5.79); division is guarded
+                        // above, so zero duration stays 0.
+                        val ringProgress by animateFloatAsState(
+                            targetValue = rawRingProgress,
+                            animationSpec =
+                                androidx.compose.animation.core.tween(
+                                    durationMillis = 450,
+                                    easing = androidx.compose.animation
+                                        .core.LinearEasing
+                                ),
+                            label = "ringProgress"
+                        )
+                        Column(
+                            horizontalAlignment =
+                                Alignment.CenterHorizontally
                         ) {
-                            AlbumArt(
-                                song = song,
-                                size = artSize,
-                                cornerRadius = 32.dp,
-                                modifier = Modifier.scale(artScale),
-                                // No thumbnail: companion face instead of
-                                // the plain note; tap cycles her expression.
-                                companionFallback = true,
-                                companionInteractive = true,
-                                useArtMode = true
+                            if (mainIdentity) {
+                                // Time above the ring (0.5.88):
+                                // elapsed left, remaining
+                                // right, like the mockup.
+                                Row(
+                                    modifier = Modifier
+                                        .width(artSize - 28.dp),
+                                    horizontalArrangement =
+                                        Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = formatDuration(
+                                            playerState.positionMs
+                                        ),
+                                        style = MaterialTheme
+                                            .typography.labelLarge,
+                                        color = MaterialTheme
+                                            .colorScheme
+                                            .onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = "-" + formatDuration(
+                                            (ringDuration -
+                                                playerState
+                                                    .positionMs)
+                                                .coerceAtLeast(0L)
+                                        ),
+                                        style = MaterialTheme
+                                            .typography.labelLarge,
+                                        color = MaterialTheme
+                                            .colorScheme
+                                            .onSurfaceVariant
+                                    )
+                                }
+                            } else {
+                            Text(
+                                text = formatDuration(
+                                    playerState.positionMs
+                                ) + " \u2014 " +
+                                    formatDuration(ringDuration),
+                                style = MaterialTheme.typography
+                                    .labelLarge,
+                                fontWeight = if (blazifyIdentity) {
+                                    FontWeight.SemiBold
+                                } else {
+                                    FontWeight.Normal
+                                },
+                                color = if (blazifyIdentity) {
+                                    MaterialTheme.colorScheme
+                                        .onSurface
+                                } else {
+                                    MaterialTheme.colorScheme
+                                        .onSurfaceVariant
+                                }
                             )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            AnimatedContent(
+                                targetState = song?.id,
+                                transitionSpec = {
+                                    (fadeIn() + scaleIn(
+                                        initialScale = 0.94f
+                                    )) togetherWith fadeOut()
+                                },
+                                label = "nowPlayingArt"
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(artSize - 28.dp)
+                                        .scale(artScale),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    val ringColor = artworkAccent
+                                        ?: MaterialTheme.colorScheme
+                                            .primary
+                                    val trackColor =
+                                        MaterialTheme.colorScheme
+                                            .onSurfaceVariant
+                                            .copy(alpha = 0.25f)
+                                    Canvas(
+                                        modifier = Modifier.fillMaxSize()
+                                    ) {
+                                        val stroke = (if (blazifyIdentity) 7.dp else 6.dp).toPx()
+                                        val inset = stroke / 2f
+                                        val arcSize =
+                                            androidx.compose.ui.geometry
+                                                .Size(
+                                                    size.width - stroke,
+                                                    size.height - stroke
+                                                )
+                                        drawArc(
+                                            color = trackColor,
+                                            startAngle = -90f,
+                                            sweepAngle = 360f,
+                                            useCenter = false,
+                                            topLeft =
+                                                androidx.compose.ui.geometry
+                                                    .Offset(inset, inset),
+                                            size = arcSize,
+                                            style =
+                                                androidx.compose.ui.graphics
+                                                    .drawscope.Stroke(
+                                                        width = stroke,
+                                                        cap =
+                                                            androidx.compose.ui
+                                                                .graphics
+                                                                .StrokeCap
+                                                                .Round
+                                                    )
+                                        )
+                                        drawArc(
+                                            color = ringColor,
+                                            startAngle = -90f,
+                                            sweepAngle =
+                                                360f * ringProgress,
+                                            useCenter = false,
+                                            topLeft =
+                                                androidx.compose.ui.geometry
+                                                    .Offset(inset, inset),
+                                            size = arcSize,
+                                            style =
+                                                androidx.compose.ui.graphics
+                                                    .drawscope.Stroke(
+                                                        width = stroke,
+                                                        cap =
+                                                            androidx.compose.ui
+                                                                .graphics
+                                                                .StrokeCap
+                                                                .Round
+                                                    )
+                                        )
+                                        // Dot at the current position.
+                                        val angle = Math.toRadians(
+                                            (-90f + 360f * ringProgress)
+                                                .toDouble()
+                                        )
+                                        val radius =
+                                            (size.minDimension - stroke) /
+                                                2f
+                                        drawCircle(
+                                            color = ringColor,
+                                            radius = stroke * 0.9f,
+                                            center =
+                                                androidx.compose.ui.geometry
+                                                    .Offset(
+                                                        size.width / 2f +
+                                                            radius *
+                                                            kotlin.math.cos(
+                                                                angle
+                                                            ).toFloat(),
+                                                        size.height / 2f +
+                                                            radius *
+                                                            kotlin.math.sin(
+                                                                angle
+                                                            ).toFloat()
+                                                    )
+                                        )
+                                    }
+                                    AlbumArt(
+                                        song = song,
+                                        size = artSize - (
+                                            if (blazifyIdentity) {
+                                                44.dp
+                                            } else {
+                                                52.dp
+                                            }
+                                        ),
+                                        cornerRadius = (artSize - (
+                                            if (blazifyIdentity) {
+                                                44.dp
+                                            } else {
+                                                52.dp
+                                            }
+                                        )) / 2,
+                                        // No thumbnail: companion face
+                                        // instead of the plain note;
+                                        // tap cycles her expression.
+                                        companionFallback = true,
+                                        companionInteractive = true,
+                                        useArtMode = true
+                                    )
+                                }
+                            }
                         }
                     }
+                  }
+                  // Double-tap seek zones (0.5.83): outer
+                  // left/right of the artwork, -10s / +10s.
+                  // The centre stays free, so the companion
+                  // face tap and single taps are unchanged.
+                  if (!videoSelected && song != null) {
+                      Row(modifier = Modifier.fillMaxSize()) {
+                          Box(
+                              modifier = Modifier
+                                  .weight(0.28f)
+                                  .fillMaxHeight()
+                                  .pointerInput(song?.id) {
+                                      detectTapGestures(
+                                          onDoubleTap = {
+                                              onSeekBy(-10_000L)
+                                              seekFeedbackLeft = true
+                                              seekFeedback = "-10s"
+                                              seekFeedbackTick++
+                                          }
+                                      )
+                                  }
+                          )
+                          Spacer(Modifier.weight(0.44f))
+                          Box(
+                              modifier = Modifier
+                                  .weight(0.28f)
+                                  .fillMaxHeight()
+                                  .pointerInput(song?.id) {
+                                      detectTapGestures(
+                                          onDoubleTap = {
+                                              onSeekBy(10_000L)
+                                              seekFeedbackLeft = false
+                                              seekFeedback = "+10s"
+                                              seekFeedbackTick++
+                                          }
+                                      )
+                                  }
+                          )
+                      }
+                      seekFeedback?.let { feedback ->
+                          Box(
+                              contentAlignment = Alignment.Center,
+                              modifier = Modifier
+                                  .align(
+                                      if (seekFeedbackLeft) {
+                                          Alignment.CenterStart
+                                      } else {
+                                          Alignment.CenterEnd
+                                      }
+                                  )
+                                  .padding(horizontal = 18.dp)
+                                  .size(76.dp)
+                                  .clip(CircleShape)
+                                  .background(
+                                      androidx.compose.ui.graphics.Color
+                                          .Black.copy(alpha = 0.45f)
+                                  )
+                          ) {
+                              Column(
+                                  horizontalAlignment =
+                                      Alignment.CenterHorizontally
+                              ) {
+                                  Icon(
+                                      if (seekFeedbackLeft) {
+                                          Icons.Filled.Replay10
+                                      } else {
+                                          Icons.Filled.Forward10
+                                      },
+                                      contentDescription = feedback,
+                                      tint = androidx.compose.ui.graphics
+                                          .Color.White
+                                  )
+                                  Text(
+                                      text = feedback,
+                                      style = MaterialTheme.typography
+                                          .labelLarge,
+                                      color = androidx.compose.ui.graphics
+                                          .Color.White
+                                  )
+                              }
+                          }
+                      }
                   }
                   if (((playerState.isBuffering && !videoSelected) || videoLoading) &&
                       song != null
@@ -665,52 +1338,102 @@ fun NowPlayingScreen(
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(4.dp))
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier.weight(1f).then(
+                        // Main title is centred (0.5.88); the
+                        // start padding balances the favourite
+                        // circle on the right.
+                        if (mainIdentity) {
+                            Modifier.padding(start = 48.dp)
+                        } else {
+                            Modifier
+                        }
+                    ),
+                    horizontalAlignment = if (mainIdentity) {
+                        Alignment.CenterHorizontally
+                    } else {
+                        Alignment.Start
+                    }
+                ) {
                     // 2026-12-26: the marquee used to let a long
                     // title scroll past and get clipped mid-word;
                     // it now shrinks to fit instead, only falling
                     // back to "..." at the smallest readable size.
                     ShrinkToFitText(
                         text = song?.title ?: "Nothing playing",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold
+                        style = if (mainIdentity) {
+                            MaterialTheme.typography
+                                .headlineSmall.copy(
+                                    textAlign = TextAlign.Center
+                                )
+                        } else {
+                            MaterialTheme.typography.headlineSmall
+                        },
+                        color = Color.Unspecified,
+                        fontWeight = FontWeight.Bold,
+                        modifier = if (mainIdentity) {
+                            Modifier.fillMaxWidth()
+                        } else {
+                            Modifier
+                        }
                     )
                     ShrinkToFitText(
                         text = song?.artist ?: "Pick a song from your library",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        style = if (mainIdentity) {
+                            MaterialTheme.typography
+                                .titleMedium.copy(
+                                    textAlign = TextAlign.Center
+                                )
+                        } else {
+                            MaterialTheme.typography.titleMedium
+                        },
+                        color = if (mainIdentity) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme
+                                .onSurfaceVariant
+                        },
+                        modifier = if (mainIdentity) {
+                            Modifier.fillMaxWidth()
+                        } else {
+                            Modifier
+                        }
                     )
+                }
+                if (blazifyIdentity) {
+                    Spacer(Modifier.width(8.dp))
                 }
                 IconButton(
-                    onClick = { showLyrics = true },
-                    enabled = song != null
+                    onClick = onToggleFavorite,
+                    enabled = song != null,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(
+                            MaterialTheme.colorScheme.surface
+                                .copy(alpha = 0.85f)
+                        )
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Lyrics,
-                        contentDescription = "Lyrics",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
-                IconButton(onClick = onToggleFavorite, enabled = song != null) {
                     Icon(
                         imageVector = if (isFavorite) Icons.Filled.Favorite
                         else Icons.Filled.FavoriteBorder,
                         contentDescription = "Favorite",
-                        tint = if (isFavorite) MaterialTheme.colorScheme.primary
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = if (isFavorite) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                         modifier = Modifier.size(28.dp)
                     )
                 }
             }
 
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(4.dp))
 
             var scrubbing by remember { mutableStateOf(false) }
             var scrubFraction by remember { mutableFloatStateOf(0f) }
@@ -723,6 +1446,40 @@ fun NowPlayingScreen(
                 (playerState.positionMs.toFloat() / duration).coerceIn(0f, 1f)
             } else 0f
 
+            // Seek sits in a soft capsule surface in every
+            // identity (Main layout + Blazify); in Waifu
+            // Theme it is see-through over the wallpaper.
+            // 0.5.98: slightly smaller / compact - tighter
+            // capsule padding and corner, a shorter slider
+            // (thumb/track colours and scrub logic exact)
+            // and smaller time labels, so the like/dislike
+            // row below sits higher with less empty space
+            // around it. The slider keeps a comfortable
+            // touch height; only its visual bulk shrinks.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(
+                        androidx.compose.foundation.shape
+                            .RoundedCornerShape(20.dp)
+                    )
+                    .background(
+                        // 0.5.92: a lifted theme surface, not a
+                        // dark slab over the artwork gradient;
+                        // Waifu Theme keeps its see-through tint.
+                        if (LocalWaifuTheme.current) {
+                            MaterialTheme.colorScheme
+                                .surfaceContainer
+                                .copy(alpha = 0.55f)
+                        } else {
+                            MaterialTheme.colorScheme
+                                .surfaceContainerHigh
+                                .copy(alpha = 0.80f)
+                        }
+                    )
+                    .padding(horizontal = 12.dp, vertical = 0.dp)
+                    .padding(bottom = 6.dp)
+            ) {
             Slider(
                 value = if (scrubbing) scrubFraction else progress,
                 onValueChange = {
@@ -734,7 +1491,17 @@ fun NowPlayingScreen(
                     scrubbing = false
                 },
                 enabled = song != null && duration > 0,
-                modifier = Modifier.fillMaxWidth()
+                colors = SliderDefaults.colors(
+                    thumbColor = artworkAccent
+                        ?: MaterialTheme.colorScheme.primary,
+                    activeTrackColor = artworkAccent
+                        ?: MaterialTheme.colorScheme.primary,
+                    inactiveTrackColor = MaterialTheme.colorScheme
+                        .surfaceContainerHighest
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(38.dp)
             )
             Row(modifier = Modifier.fillMaxWidth()) {
                 Text(
@@ -742,69 +1509,71 @@ fun NowPlayingScreen(
                         if (scrubbing) (scrubFraction * duration).toLong()
                         else playerState.positionMs
                     ),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant,
                     modifier = Modifier.weight(1f)
                 )
                 Text(
-                    text = formatDuration(duration),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    text = if (mainIdentity) {
+                        "-" + formatDuration(
+                            (duration - if (scrubbing) {
+                                (scrubFraction * duration).toLong()
+                            } else {
+                                playerState.positionMs
+                            }).coerceAtLeast(0L)
+                        )
+                    } else {
+                        formatDuration(duration)
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant
                 )
             }
+            }
 
-            Spacer(Modifier.height(4.dp))
-            // One swipeable action row, YouTube Music style.
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-            ) {
-                song?.let { LikeDislikeRow(it) }
-                FilledTonalButton(onClick = { showQueue = true }) {
-                    Icon(Icons.Filled.QueueMusic, contentDescription = null)
-                    Spacer(Modifier.width(4.dp))
-                    val waiting = playerState.queue.size - playerState.currentIndex - 1
-                    Text(if (waiting > 0) "Up Next ($waiting)" else "Up Next")
-                }
-                FilledTonalButton(onClick = { onSeekBy(-10_000L) }, enabled = song != null) {
-                    Icon(Icons.Filled.Replay10, contentDescription = "Back 10 seconds")
-                }
-                FilledTonalButton(onClick = { onSeekBy(10_000L) }, enabled = song != null) {
-                    Icon(Icons.Filled.Forward10, contentDescription = "Forward 10 seconds")
-                }
+            Spacer(Modifier.height(2.dp))
+            // Action row (0.5.98, YouTube Music style):
+            // like is fixed at the LEFT corner and dislike
+            // at the RIGHT corner in every identity -
+            // Waifu Theme, Hibiki Main and Blazify, Light /
+            // Dark / AMOLED - each count beside its thumb
+            // on the inner side, so the thumbs themselves
+            // anchor the corners. Same LikeDislikeRow logic,
+            // count source and toggle behaviour as before;
+            // the thumbs are never inside a swipeable row,
+            // so they cannot be scrolled away. The row sits
+            // tight under the compact seek capsule (2 dp),
+            // pulled up out of the old empty middle space.
+            // There is no Up Next pill/card: the bottom
+            // Queue button is the one queue entry (the next
+            // song is named at the top of that sheet).
+            // The Speed pill sits at the exact centre of
+            // this row in every identity (0.5.100):
+            // LikeDislikeRow gives the like and dislike
+            // corners equal-weight side boxes, so neither
+            // count's width can push the pill off-centre,
+            // and Main / Waifu show the same pill Blazify
+            // has (their old three-dot-menu Speed entry is
+            // removed - Speed lives in one place). Tap
+            // cycles the same speeds through the same
+            // onSetSpeed callback as before. Pitch and
+            // Reverse live in the Equalizer screen
+            // (0.5.99), in every identity. A device song /
+            // no song hides the thumbs as before, but the
+            // Speed pill still renders, centred, in every
+            // identity.
+            LikeDislikeRow(song) {
+                // +/-10s buttons removed (0.5.83): double-tap
+                // the left/right side of the artwork instead.
                 FilledTonalButton(onClick = {
                     val speeds = listOf(0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f, 4f)
                     val idx = speeds.indexOfFirst { it >= playerState.speed - 0.01f }
                     onSetSpeed(speeds[(idx + 1) % speeds.size])
                 }) { Text("Speed ${playerState.speed}x") }
-                FilledTonalButton(onClick = { onSetPitch(playerState.pitchSemitones - 1) }) {
-                    Text("Pitch -")
-                }
-                Text(
-                    text = if (playerState.pitchSemitones > 0)
-                        "+${playerState.pitchSemitones}" else "${playerState.pitchSemitones}",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                FilledTonalButton(onClick = { onSetPitch(playerState.pitchSemitones + 1) }) {
-                    Text("Pitch +")
-                }
-                FilledTonalButton(
-                    onClick = onToggleReverse,
-                    enabled = song != null && !playerState.reversePreparing
-                ) {
-                    Text(
-                        when {
-                            playerState.reversePreparing -> "Reversing..."
-                            playerState.reverse -> "Reverse ON"
-                            else -> "Reverse"
-                        }
-                    )
-                }
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(4.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -814,25 +1583,69 @@ fun NowPlayingScreen(
                     Icon(
                         Icons.Filled.Shuffle,
                         contentDescription = "Shuffle",
-                        tint = if (playerState.shuffleEnabled) MaterialTheme.colorScheme.primary
-                        else MaterialTheme.colorScheme.onSurfaceVariant
+                        tint = if (playerState.shuffleEnabled) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
                 IconButton(onClick = onPrevious, enabled = song != null) {
                     Icon(
                         Icons.Filled.SkipPrevious,
                         contentDescription = "Previous",
+                        tint = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.size(40.dp)
                     )
                 }
+                // Blazify play/pause is a big rounded square in
+                // the accent container colour, like the
+                // reference player; the Main layout (Main +
+                // Waifu) keeps the round filled-primary
+                // button (sakura / companion colour).
                 FilledIconButton(
                     onClick = onTogglePlayPause,
                     enabled = song != null,
+                    shape = if (blazifyIdentity) {
+                        androidx.compose.foundation.shape
+                            .RoundedCornerShape(24.dp)
+                    } else {
+                        CircleShape
+                    },
                     colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
+                        containerColor = when {
+                            blazifyIdentity -> MaterialTheme
+                                .colorScheme.primaryContainer
+                            mainIdentity -> MaterialTheme
+                                .colorScheme.primary
+                            else -> artworkAccent
+                                ?: MaterialTheme.colorScheme.primary
+                        },
+                        contentColor = when {
+                            blazifyIdentity -> MaterialTheme
+                                .colorScheme.onPrimaryContainer
+                            mainIdentity -> MaterialTheme
+                                .colorScheme.onPrimary
+                            else -> {
+                            // Artwork accent can be pale: pick
+                            // the icon colour by its luminance
+                            // (0.5.78).
+                            artworkAccent?.let { accent ->
+                                val lum = 0.299f * accent.red +
+                                    0.587f * accent.green +
+                                    0.114f * accent.blue
+                                if (lum > 0.6f) {
+                                    androidx.compose.ui.graphics
+                                        .Color.Black
+                                } else {
+                                    androidx.compose.ui.graphics
+                                        .Color.White
+                                }
+                            } ?: MaterialTheme.colorScheme.onPrimary
+                            }
+                        }
                     ),
-                    modifier = Modifier.size(76.dp)
+                    modifier = Modifier.size(72.dp)
                 ) {
                     AnimatedContent(
                         targetState = playerState.isPlaying,
@@ -853,6 +1666,7 @@ fun NowPlayingScreen(
                     Icon(
                         Icons.Filled.SkipNext,
                         contentDescription = "Next",
+                        tint = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.size(40.dp)
                     )
                 }
@@ -861,15 +1675,193 @@ fun NowPlayingScreen(
                         imageVector = if (playerState.repeatMode == Player.REPEAT_MODE_ONE)
                             Icons.Filled.RepeatOne else Icons.Filled.Repeat,
                         contentDescription = "Repeat",
-                        tint = if (playerState.repeatMode != Player.REPEAT_MODE_OFF)
+                        tint = if (playerState.repeatMode !=
+                            Player.REPEAT_MODE_OFF
+                        ) {
                             MaterialTheme.colorScheme.primary
-                        else MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
             }
-            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.height(8.dp))
+            run {
+                // Bottom action bar: Queue / Equalizer /
+                // Sleep timer / Lyrics, icon over label.
+                // Blazify (0.5.87) reference arrangement;
+                // Main layout (0.5.88, Waifu Theme since
+                // 0.5.90) the same single-entry arrangement
+                // in the identity colours. Lyrics and Sleep
+                // timer live ONLY here - no duplicates.
+                // The wave visualizer plays OVER this card
+                // (overlay after the column, 0.5.95, as in
+                // 0.5.74); the icon/label layer is redrawn
+                // above the bars there, so they stay readable
+                // while it plays. The card itself is a lifted
+                // theme surface (surfaceContainerHighest), not
+                // the near-black background scrim that made it
+                // a black slab in Blazify; Waifu Theme keeps a
+                // lighter see-through tint over her wallpaper.
+                // Fixed minimum height: the bar is measured at
+                // full height before the flexible art area, so
+                // icon + label can never be squeezed or cut.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 64.dp)
+                        .clip(
+                            androidx.compose.foundation.shape
+                                .RoundedCornerShape(20.dp)
+                        )
+                        .background(
+                            if (LocalWaifuTheme.current) {
+                                MaterialTheme.colorScheme
+                                    .surfaceContainerHigh
+                                    .copy(alpha = 0.55f)
+                            } else {
+                                MaterialTheme.colorScheme
+                                    .surfaceContainerHighest
+                                    .copy(alpha = 0.90f)
+                            }
+                        )
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    val actions = listOf(
+                        Triple(
+                            Icons.Filled.QueueMusic, "Queue"
+                        ) { showQueue = true },
+                        Triple(
+                            Icons.Filled.GraphicEq, "Equalizer"
+                        ) { onOpenEqualizer() },
+                        Triple(
+                            Icons.Filled.Bedtime, "Sleep timer"
+                        ) { showSleepTimerSheet = true },
+                        Triple(
+                            Icons.Filled.Lyrics, "Lyrics"
+                        ) { if (song != null) showLyrics = true }
+                    )
+                    actions.forEach { (icon, label, action) ->
+                        Column(
+                            horizontalAlignment =
+                                Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(
+                                    androidx.compose.foundation
+                                        .shape.RoundedCornerShape(
+                                            16.dp
+                                        )
+                                )
+                                .clickable { action() }
+                                .heightIn(min = 56.dp)
+                                .padding(vertical = 6.dp)
+                        ) {
+                            Icon(
+                                icon,
+                                contentDescription = label,
+                                tint = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography
+                                    .labelMedium,
+                                color = MaterialTheme.colorScheme
+                                    .onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow =
+                                    androidx.compose.ui.text.style
+                                        .TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                // Clearance above the gesture bar in every
+                // identity; navigationBarsPadding on the
+                // column adds the real system inset, and the
+                // flexible art area above absorbs any extra
+                // height, so this never pushes labels off.
+                Spacer(Modifier.height(8.dp))
+            }
         }
 
+        // Visualizer overlay (0.5.95): bars draw OVER the
+        // bottom action card, as in 0.5.74, in every
+        // identity and theme. The Canvas has no pointer
+        // input, so taps pass through to the real action
+        // bar underneath. The icon/label layer is then
+        // redrawn above the bars (same geometry as the
+        // real bar: column 20dp side padding, 12dp bottom
+        // padding + 8dp spacer, 64dp min height, 4dp inner
+        // padding) so Queue / Equalizer / Sleep timer /
+        // Lyrics stay fully readable while the wave plays
+        // over the card. The redraw is decorative only -
+        // semantics cleared, no click handling - so screen
+        // readers and taps still see exactly one bar.
+        if (visSettings.enabled && song != null) {
+            BottomWaveVisualizer(
+                isPlaying = playerState.isPlaying,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height((88f * visSettings.sizeScale).dp)
+            )
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 20.dp)
+                    .heightIn(min = 64.dp)
+                    .padding(horizontal = 4.dp, vertical = 4.dp)
+                    .clearAndSetSemantics { },
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                val labels = listOf(
+                    Icons.Filled.QueueMusic to "Queue",
+                    Icons.Filled.GraphicEq to "Equalizer",
+                    Icons.Filled.Bedtime to "Sleep timer",
+                    Icons.Filled.Lyrics to "Lyrics"
+                )
+                labels.forEach { (icon, label) ->
+                    Column(
+                        horizontalAlignment =
+                            Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 56.dp)
+                            .padding(vertical = 6.dp)
+                    ) {
+                        Icon(
+                            icon,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography
+                                .labelMedium,
+                            color = MaterialTheme.colorScheme
+                                .onSurface,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow =
+                                androidx.compose.ui.text.style
+                                    .TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1049,13 +2041,30 @@ private fun LyricsSheet(
     val lyrics = result
 
     var romanized by remember(song.id) { mutableStateOf(false) }
+    // Artwork-derived sheet colour (0.5.79) outside Waifu
+    // Theme. In the Waifu identity the sheet is a plain
+    // see-through surface since 0.5.81 - no colour wash over
+    // her background, same rule as the player.
+    val lyricsArtwork = rememberSongArtwork(song)
+    val lyricsAccent = remember(lyricsArtwork) {
+        artworkAccentColor(lyricsArtwork)
+    }
     ModalBottomSheet(
         // Waifu theme: see-through, so the artwork stays visible.
         // 2026-12-26: 0.55 alpha still read as "too black" in review,
         // so the tint is lightened to 0.40.
         containerColor = if (LocalWaifuTheme.current) {
             MaterialTheme.colorScheme.surface.copy(alpha = 0.40f)
-        } else androidx.compose.ui.graphics.Color(0xFF0A1433),
+        } else {
+            // Darkened artwork accent, deep navy fallback.
+            lyricsAccent?.let { accent ->
+                androidx.compose.ui.graphics.Color(
+                    red = accent.red * 0.32f,
+                    green = accent.green * 0.32f,
+                    blue = accent.blue * 0.42f
+                )
+            } ?: androidx.compose.ui.graphics.Color(0xFF0A1433)
+        },
         contentColor = if (LocalWaifuTheme.current) {
             MaterialTheme.colorScheme.onSurface
         } else androidx.compose.ui.graphics.Color.White,
@@ -1068,6 +2077,20 @@ private fun LyricsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(
+                    androidx.compose.ui.graphics.Brush.verticalGradient(
+                        colors = listOf(
+                            (lyricsAccent
+                                ?: MaterialTheme.colorScheme.primary)
+                                .copy(
+                                    alpha = if (
+                                        LocalWaifuTheme.current
+                                    ) 0f else 0.34f
+                                ),
+                            androidx.compose.ui.graphics.Color.Transparent
+                        )
+                    )
+                )
                 .padding(horizontal = 20.dp, vertical = 8.dp)
         ) {
             Row(
@@ -1351,13 +2374,78 @@ private fun CustomSleepTimerDialog(
     )
 }
 
-/** YouTube Music like / dislike for the playing online song. */
+/**
+ * YouTube Music like / dislike for the playing online song,
+ * in every identity (Waifu / Hibiki Main / Blazify - the one
+ * row: like at the left corner, dislike at the right corner,
+ * counts beside the thumbs on the inner side, 0.5.98).
+ * [middle] is the Speed pill, held at the exact centre of
+ * the row between the corners in every identity (0.5.100).
+ * It renders even when the thumbs hide (device song / no
+ * song), so no identity ever loses its speed pill.
+ *
+ * 0.5.97 root cause of the disappearing thumbs: this row used
+ * to read the videoId imperatively (registry / watch URI)
+ * with no subscription, and returned early when it was
+ * missing. A song that reached the player without being
+ * tapped - queue-advanced Up Next (only the tapped track was
+ * registered), autoplay, a download with no registry entry -
+ * or whose registration landed after the first composition
+ * (notably right after the activity recreate an identity
+ * switch performs) therefore hid the whole row, and nothing
+ * recomposed it until the user manually changed song or
+ * identity. The registry and download flows are now
+ * collected, so the row appears the moment the videoId
+ * resolves; queued tracks are registered when they join the
+ * queue (MainActivity.playOnlineTrack) and downloads resolve
+ * through DownloadsStore (LyricsRepository.videoIdFor), so
+ * the id is also persisted across recreate / process death.
+ * A device song still has no videoId and hides the row - it
+ * has no YouTube rating to show, and none is invented.
+ */
 @Composable
-private fun LikeDislikeRow(song: Song) {
-    val videoId = LyricsRepository.videoIdFor(song) ?: return
+private fun LikeDislikeRow(
+    song: Song?,
+    middle: @Composable () -> Unit = {}
+) {
+    // Subscriptions only: videoIdFor reads these stores, so
+    // collecting them makes a late registration / download
+    // rescan / backup restore recompose this row at once.
+    val registry by com.dparadox.hibiki.data.OnlineTrackRegistry
+        .tracks.collectAsState()
+    val downloads by com.dparadox.hibiki.data.DownloadsStore
+        .downloads.collectAsState()
+    @Suppress("UNUSED_EXPRESSION")
+    registry.size + downloads.size
+    val videoId = song?.let { LyricsRepository.videoIdFor(it) }
+    if (videoId == null) {
+        // No YouTube rating to show (device song / nothing
+        // playing): thumbs stay hidden, none invented -
+        // but the Speed pill is not part of the rating and
+        // still renders, exact centre, in every identity
+        // (0.5.100).
+        Box(
+            modifier = Modifier.fillMaxWidth(),
+            contentAlignment = Alignment.Center
+        ) {
+            middle()
+        }
+        return
+    }
+    LikeDislikeRowContent(videoId, middle)
+}
+
+@Composable
+private fun LikeDislikeRowContent(
+    videoId: String,
+    middle: @Composable () -> Unit = {}
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val auth by com.dparadox.hibiki.data.OnlineAuthStore.state.collectAsState()
+    // Persisted like state (OnlineLikesStore): restored on
+    // activity create, so an identity switch / recreate shows
+    // the same filled thumb without any manual change.
     val likes by com.dparadox.hibiki.data.OnlineLikesStore.likes.collectAsState()
     val state = likes[videoId] ?: com.dparadox.hibiki.data.OnlineLike.NONE
 
@@ -1381,27 +2469,131 @@ private fun LikeDislikeRow(song: Song) {
 
     val liked = state == com.dparadox.hibiki.data.OnlineLike.LIKED
     val disliked = state == com.dparadox.hibiki.data.OnlineLike.DISLIKED
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        // Colours come from the app theme (primary when selected).
-        FilledTonalIconToggleButton(
-            checked = liked,
-            onCheckedChange = { rate(com.dparadox.hibiki.data.OnlineLike.LIKED) }
-        ) {
-            Icon(
-                if (liked) Icons.Filled.ThumbUp else Icons.Outlined.ThumbUp,
-                contentDescription = "Like"
-            )
+    // Real counts beside the thumbs in every identity,
+    // hidden when no source carries one - never faked.
+    // Chain (0.5.93, see InnertubeClient.likeCounts):
+    // YouTube Music /next, then plain YouTube WEB /next
+    // (the Music answer carries no count field at all),
+    // then Return YouTube Dislike for the dislike count
+    // YouTube does not publish (Settings toggle, default
+    // on). Cached per video, off the playback path.
+    // Re-fetched when sign-in state lands, since the
+    // first composition may run as guest.
+    // 0.5.97: the toggle is read fresh (a prefs boolean), so
+    // changing it in Settings applies without a recreate;
+    // counts seed from the persisted LikeCountsStore, so an
+    // identity switch shows the last real counts at once
+    // instead of hiding them until the chain answers, and a
+    // failed re-fetch never wipes a real count back to
+    // hidden.
+    val returnYouTubeDislike =
+        com.dparadox.hibiki.data.HibikiPrefs(context)
+            .returnYouTubeDislikeEnabled()
+    var likeCount by remember(videoId, returnYouTubeDislike) {
+        mutableStateOf(
+            com.dparadox.hibiki.data.LikeCountsStore
+                .counts(context, videoId, returnYouTubeDislike)
+                .first
+        )
+    }
+    var dislikeCount by remember(videoId, returnYouTubeDislike) {
+        mutableStateOf(
+            com.dparadox.hibiki.data.LikeCountsStore
+                .counts(context, videoId, returnYouTubeDislike)
+                .second
+        )
+    }
+    LaunchedEffect(videoId, auth.hasSapCookie, returnYouTubeDislike) {
+        val (fetchedLikes, fetchedDislikes) = runCatching {
+            com.dparadox.hibiki.data.InnertubeClient
+                .likeCounts(videoId, auth, returnYouTubeDislike)
+        }.getOrDefault(null to null)
+        if (fetchedLikes != null) likeCount = fetchedLikes
+        if (fetchedDislikes != null) {
+            dislikeCount = fetchedDislikes
         }
-        androidx.compose.foundation.layout.Spacer(Modifier.width(4.dp))
-        FilledTonalIconToggleButton(
-            checked = disliked,
-            onCheckedChange = { rate(com.dparadox.hibiki.data.OnlineLike.DISLIKED) }
+        com.dparadox.hibiki.data.LikeCountsStore.store(
+            context, videoId, returnYouTubeDislike,
+            fetchedLikes, fetchedDislikes
+        )
+    }
+    // 0.5.98 corners (YouTube Music style): like group at
+    // the start corner, dislike group at the end corner,
+    // counts on the inner side of each thumb so the thumbs
+    // anchor the corners whether or not a count has
+    // loaded. 0.5.100 exact centre: the two corner groups
+    // sit in EQUAL-weight side boxes and the Speed pill is
+    // the unweighted middle, so the pill's centre is the
+    // row's exact centre no matter how wide either count
+    // is (the old weighted middle box was centred between
+    // unequal groups, and the pill sat at its start inside
+    // a scroll row - visibly off toward the like corner).
+    // Colours come from the app theme (primary when
+    // selected), so Light / Dark / AMOLED and every
+    // identity (waifu companion colour included) follow
+    // the theme exactly as before.
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.CenterStart
         ) {
-            Icon(
-                if (disliked) Icons.Filled.ThumbDown else Icons.Outlined.ThumbDown,
-                contentDescription = "Dislike"
-            )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            FilledTonalIconToggleButton(
+                checked = liked,
+                onCheckedChange = { rate(com.dparadox.hibiki.data.OnlineLike.LIKED) }
+            ) {
+                Icon(
+                    if (liked) Icons.Filled.ThumbUp else Icons.Outlined.ThumbUp,
+                    contentDescription = "Like"
+                )
+            }
+            likeCount?.let { count ->
+                Spacer(Modifier.width(2.dp))
+                Text(
+                    text = count,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
         }
+        }
+        Box(
+            modifier = Modifier.padding(horizontal = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            middle()
+        }
+        Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.CenterEnd
+        ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            dislikeCount?.let { count ->
+                Text(
+                    text = count,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                Spacer(Modifier.width(2.dp))
+            }
+            FilledTonalIconToggleButton(
+                checked = disliked,
+                onCheckedChange = { rate(com.dparadox.hibiki.data.OnlineLike.DISLIKED) }
+            ) {
+                Icon(
+                    if (disliked) Icons.Filled.ThumbDown else Icons.Outlined.ThumbDown,
+                    contentDescription = "Dislike"
+                )
+            }
+        }
+    }
     }
 }
 

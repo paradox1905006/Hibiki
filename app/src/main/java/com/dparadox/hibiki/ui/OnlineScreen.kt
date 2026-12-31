@@ -22,10 +22,13 @@ package com.dparadox.hibiki.ui
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Album
@@ -36,8 +39,12 @@ import android.util.LruCache
 import android.webkit.CookieManager
 import android.widget.Toast
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -113,6 +120,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.dparadox.hibiki.data.DesignIdentity
 import com.dparadox.hibiki.data.DownloadsStore
 import com.dparadox.hibiki.data.BrowseTileKind
 import com.dparadox.hibiki.data.HomeLoadResult
@@ -131,6 +139,7 @@ import com.dparadox.hibiki.data.OnlineStsStore
 import com.dparadox.hibiki.data.OnlineSubscriptionsStore
 import com.dparadox.hibiki.data.OnlineTrack
 import com.dparadox.hibiki.data.OnlineTrackRegistry
+import com.dparadox.hibiki.data.StatsStore
 import com.dparadox.hibiki.data.formatDuration
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -147,7 +156,11 @@ private val thumbnailCache = object : LruCache<String, Bitmap>(4 * 1024) {
 }
 
 @Composable
-private fun OnlineThumbnail(url: String?, modifier: Modifier = Modifier) {
+private fun OnlineThumbnail(
+    url: String?,
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 10.dp
+) {
     var bitmap by remember(url) {
         mutableStateOf(url?.let { thumbnailCache.get(it) })
     }
@@ -173,7 +186,7 @@ private fun OnlineThumbnail(url: String?, modifier: Modifier = Modifier) {
             bitmap = bmp
         }
     }
-    val shape = RoundedCornerShape(10.dp)
+    val shape = RoundedCornerShape(cornerRadius)
     if (bitmap != null) {
         Image(
             bitmap = bitmap!!.asImageBitmap(),
@@ -188,12 +201,200 @@ private fun OnlineThumbnail(url: String?, modifier: Modifier = Modifier) {
                 .background(MaterialTheme.colorScheme.surfaceVariant),
             contentAlignment = Alignment.Center
         ) {
+            // Capped glyph: a missing thumbnail must never
+            // become a giant placeholder icon (0.5.79).
             Icon(
                 Icons.Filled.MusicNote,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(28.dp)
             )
         }
+    }
+}
+
+
+/** Normalised dedupe key: case/punctuation/space-insensitive. */
+private fun dedupeKey(vararg parts: String): String =
+    parts.joinToString("|") { part ->
+        part.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+    }
+
+/**
+ * Dedupe by id first, then by normalised title+artist/subtitle
+ * (0.5.79): the same playlist could arrive twice from the home
+ * feed (own playlists + a shelf tile) and showed twice in the
+ * grid. First occurrence wins, order is preserved.
+ */
+private fun <T> dedupeByIdThenTitle(
+    items: List<T>,
+    id: (T) -> String,
+    title: (T) -> String,
+    subtitle: (T) -> String = { "" }
+): List<T> = items
+    .distinctBy { id(it).ifBlank { dedupeKey(title(it), subtitle(it)) } }
+    .distinctBy { dedupeKey(title(it), subtitle(it)) }
+
+private fun dedupePlaylists(items: List<OnlinePlaylist>) =
+    dedupeByIdThenTitle(items, { it.id }, { it.title })
+
+private fun dedupeTiles(items: List<OnlineBrowseTile>) =
+    dedupeByIdThenTitle(items, { it.browseId }, { it.title }, { it.subtitle })
+
+private fun dedupeTracks(items: List<OnlineTrack>) =
+    dedupeByIdThenTitle(items, { it.videoId }, { it.title }, { it.artist })
+
+/** Liked Music's own YouTube thumbnail is a giant thumbs-up glyph. */
+private fun isLikedMusic(id: String, title: String): Boolean =
+    id == "LM" || id == "LL" ||
+        title.equals("Liked Music", ignoreCase = true)
+
+/**
+ * Artwork collage (0.5.79) replacing the giant Liked Music
+ * thumbs-up: up to four real thumbnails in a 2x2 grid; with
+ * none available, a gradient with a small heart, never a
+ * giant placeholder glyph.
+ */
+@Composable
+private fun ArtworkCollage(
+    urls: List<String>,
+    modifier: Modifier = Modifier
+) {
+    val art = urls.filter { it.isNotBlank() }.distinct().take(4)
+    if (art.isEmpty()) {
+        Box(
+            modifier = modifier.background(
+                Brush.linearGradient(
+                    listOf(
+                        MaterialTheme.colorScheme.primary,
+                        MaterialTheme.colorScheme.tertiary
+                    )
+                )
+            ),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Filled.Favorite,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(36.dp)
+            )
+        }
+        return
+    }
+    Column(modifier = modifier) {
+        for (row in 0 until 2) {
+            Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                for (col in 0 until 2) {
+                    val url = art.getOrNull(row * 2 + col)
+                        ?: art[(row * 2 + col) % art.size]
+                    OnlineThumbnail(
+                        url,
+                        Modifier.weight(1f).fillMaxHeight(),
+                        cornerRadius = 0.dp
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Section header. Main layout (Main + Waifu Theme, 0.5.90):
+ * large title with the subtitle as an outline pill on the
+ * right. Blazify (0.5.87): a plain bold section title on
+ * the left with the count/subtitle in the accent colour on
+ * the right, like the reference home shelves.
+ */
+@Composable
+private fun ShelfHeader(title: String, subtitle: String = "") {
+    if (LocalDesignIdentity.current == DesignIdentity.BLAZIFY) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 22.dp, bottom = 10.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (subtitle.isNotBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        return
+    }
+    if (usesMainLayout()) {
+        // Main-layout section header (0.5.88): large title
+        // on the left, subtitle as an outline pill on
+        // the right, like the approved mockup ("Made for
+        // you" / "Curated"). No dead "See all" button: the
+        // pill is a label, not a control. In Waifu Theme the
+        // pill gets a light see-through fill so its text
+        // stays readable over the pose background.
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 18.dp, bottom = 10.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (subtitle.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .then(
+                            if (LocalWaifuTheme.current) {
+                                Modifier.background(
+                                    glassCardColor(
+                                        MaterialTheme.colorScheme
+                                            .surfaceContainer
+                                    )
+                                )
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .border(
+                            1.dp,
+                            MaterialTheme.colorScheme.primary
+                                .copy(alpha = 0.55f),
+                            RoundedCornerShape(50)
+                        )
+                        .padding(
+                            horizontal = 12.dp, vertical = 5.dp
+                        )
+                ) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography
+                            .labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        return
     }
 }
 
@@ -278,17 +479,55 @@ private fun OnlineTrackRow(
             }
         )
     }
+    // Blazify rows (0.5.87) are plain list rows on the canvas -
+    // no card - with the duration inline after the artist, like
+    // the reference Quick picks list.
+    val blazifyRow =
+        LocalDesignIdentity.current == DesignIdentity.BLAZIFY
+    // Main-layout rows (0.5.88; Waifu Theme since 0.5.90):
+    // compact two-line row with the duration on the right,
+    // like the mockup Made for you list; no third duration
+    // line. In Waifu Theme the row sits on a light
+    // see-through tint so title/artist stay readable over
+    // the pose background (Main rows stay plain on canvas).
+    val mainRow = usesMainLayout()
+    val waifuRow = LocalWaifuTheme.current
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .alpha(if (track.unavailable) 0.38f else 1f)
+                .then(
+                    if (waifuRow) {
+                        Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(
+                                glassCardColor(
+                                    MaterialTheme.colorScheme
+                                        .surfaceContainerLow
+                                )
+                            )
+                    } else {
+                        Modifier
+                    }
+                )
                 .clickable { if (track.unavailable) showRemoved = true else onPlay() }
-                .padding(vertical = 6.dp),
+                .padding(
+                    horizontal = if (waifuRow) 8.dp else 0.dp,
+                    vertical = 8.dp
+                ),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box {
-                OnlineThumbnail(track.thumbnailUrl, Modifier.size(52.dp))
+                OnlineThumbnail(
+                    track.thumbnailUrl,
+                    Modifier.size(if (mainRow) 48.dp else 52.dp),
+                    cornerRadius = when {
+                        blazifyRow -> 8.dp
+                        mainRow -> 12.dp
+                        else -> 10.dp
+                    }
+                )
                 PlayingOverlay(com.dparadox.hibiki.data.OnlineId.idFor(track.videoId))
             }
             Spacer(Modifier.width(12.dp))
@@ -301,20 +540,34 @@ private fun OnlineTrackRow(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = listOf(track.artist, track.album)
-                        .filter { it.isNotBlank() }.joinToString(" • "),
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = listOf(
+                        track.artist, track.album,
+                        if (blazifyRow && track.durationMs > 0L) {
+                            formatDuration(track.durationMs)
+                        } else {
+                            ""
+                        }
+                    ).filter { it.isNotBlank() }
+                        .joinToString(" • "),
+                    style = if (mainRow) {
+                        MaterialTheme.typography.bodySmall
+                    } else {
+                        MaterialTheme.typography.bodyMedium
+                    },
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (track.durationMs > 0L) {
-                    Text(
-                        text = formatDuration(track.durationMs),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+            }
+            if (mainRow && track.durationMs > 0L) {
+                Text(
+                    text = formatDuration(track.durationMs),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant,
+                    maxLines = 1
+                )
+                Spacer(Modifier.width(6.dp))
             }
             if (like == OnlineLike.LIKED) {
                 Icon(
@@ -583,6 +836,11 @@ fun OnlineScreen(
     // network call when the cache is empty / stale / for another
     // session, or when Retry bumps the nonce.
     var shelves by remember { mutableStateOf(OnlineHomeCache.shelves) }
+    // Taste-based suggestions (0.5.77): seeded by Stats top
+    // artists/songs, cached with the home feed.
+    var tasteTracks by remember {
+        mutableStateOf(OnlineHomeCache.tasteTracks)
+    }
     var loading by remember { mutableStateOf(false) }
     // Full home diagnosis (problem + technical detail), not a bare
     // "couldn't load" string. Retry is a nonce: every tap bumps it
@@ -810,6 +1068,35 @@ fun OnlineScreen(
         onDispose { unregister() }
     }
 
+    LaunchedEffect(shelves.isNotEmpty(), isOnline, auth.signedIn) {
+        if (shelves.isEmpty() || !isOnline) return@LaunchedEffect
+        if (OnlineHomeCache.tasteTracks.isNotEmpty()) {
+            tasteTracks = OnlineHomeCache.tasteTracks
+            return@LaunchedEffect
+        }
+        StatsStore.init(context)
+        val snapshot = StatsStore.snapshot()
+        if (snapshot.topArtists.isEmpty() &&
+            snapshot.topSongs.isEmpty()
+        ) {
+            return@LaunchedEffect
+        }
+        val found = try {
+            InnertubeClient.tasteSuggestions(
+                auth,
+                snapshot.topArtists.map { it.artist },
+                snapshot.topSongs.map { it.title to it.artist }
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            emptyList()
+        }
+        if (found.isNotEmpty()) {
+            OnlineHomeCache.tasteTracks = found
+            tasteTracks = found
+        }
+    }
     // Home loader: runs on first composition, on every Retry tap,
     // and when connectivity returns. A failed load keeps the old
     // shelves on screen instead of blanking them.
@@ -1418,6 +1705,9 @@ fun OnlineScreen(
         onRefresh = { refreshAll() },
         modifier = modifier.fillMaxSize()
     ) {
+    // Read here: the LazyColumn builder itself is not @Composable.
+    val blazifyLayout =
+        LocalDesignIdentity.current == DesignIdentity.BLAZIFY
     LazyColumn(
         state = listState,
         modifier = Modifier
@@ -1426,20 +1716,64 @@ fun OnlineScreen(
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         item(key = "hero") {
+            // Blazify home header (0.5.87): a colourful
+            // greeting card in the accent container colour -
+            // time-of-day greeting, a "For you" chip and the
+            // account avatar as the sign-in control, like the
+            // reference home. Waifu / Main keep the glass hero
+            // card below exactly as before.
+            val blazifyHome =
+                LocalDesignIdentity.current == DesignIdentity.BLAZIFY
+            // Main-layout hero (0.5.88; Waifu Theme since
+            // 0.5.90): slim card so Quick picks and songs
+            // show on the first screen. glassCardColor keeps
+            // it see-through over the pose background in
+            // Waifu Theme; the companion face stays.
+            val mainHome = usesMainLayout()
             Card(
+                shape = if (blazifyHome) {
+                    RoundedCornerShape(24.dp)
+                } else {
+                    RoundedCornerShape(20.dp)
+                },
                 colors = CardDefaults.cardColors(
-                    containerColor = glassCardColor(
-                        MaterialTheme.colorScheme.surfaceContainerLow
-                    )
+                    containerColor = if (blazifyHome) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        glassCardColor(
+                            MaterialTheme.colorScheme
+                                .surfaceContainer
+                        )
+                    },
+                    contentColor = if (blazifyHome) {
+                        MaterialTheme.colorScheme
+                            .onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    }
+                ),
+                elevation = CardDefaults.cardElevation(
+                    defaultElevation = 0.dp
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 6.dp)
-                    .liquidGlass(RoundedCornerShape(22.dp))
+                    .padding(vertical = if (mainHome) 4.dp else 6.dp)
+                    .liquidGlass(
+                        RoundedCornerShape(
+                            if (blazifyHome) 24.dp else 22.dp
+                        )
+                    )
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(14.dp)
+                    modifier = Modifier.padding(
+                        horizontal = if (blazifyHome) 16.dp else 14.dp,
+                        vertical = when {
+                            blazifyHome -> 16.dp
+                            mainHome -> 10.dp
+                            else -> 14.dp
+                        }
+                    )
                 ) {
                     // The top-corner profile picture IS the
                     // sign-in control (0.5.31): tapping the
@@ -1466,12 +1800,12 @@ fun OnlineScreen(
                         if (photo.isNotBlank()) {
                             OnlineThumbnail(
                                 photo,
-                                Modifier.size(56.dp).clip(CircleShape)
+                                Modifier.size(if (mainHome) 44.dp else 56.dp).clip(CircleShape)
                             )
                         } else {
                         CompanionFace(
                             character = companion,
-                            size = 56.dp,
+                            size = if (mainHome) 44.dp else 56.dp,
                             animated = true
                         )
                         }
@@ -1574,10 +1908,67 @@ fun OnlineScreen(
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Online",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
+                            text = if (blazifyHome) {
+                                val hour = java.util.Calendar
+                                    .getInstance()
+                                    .get(
+                                        java.util.Calendar
+                                            .HOUR_OF_DAY
+                                    )
+                                val greeting = when (hour) {
+                                    in 5..11 -> "Good morning"
+                                    in 12..16 -> "Good afternoon"
+                                    in 17..21 -> "Good evening"
+                                    else -> "Good night"
+                                }
+                                "$greeting\nMusic Lover"
+                            } else {
+                                "Online"
+                            },
+                            style = when {
+                                blazifyHome -> MaterialTheme
+                                    .typography.headlineSmall
+                                mainHome -> MaterialTheme
+                                    .typography.titleMedium
+                                else -> MaterialTheme
+                                    .typography.titleLarge
+                            },
+                            fontWeight = FontWeight.Bold,
+                            color = if (blazifyHome) {
+                                MaterialTheme.colorScheme
+                                    .onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        if (blazifyHome) {
+                            Spacer(Modifier.height(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(
+                                        MaterialTheme.colorScheme
+                                            .surface.copy(alpha = 0.35f)
+                                    )
+                                    .padding(
+                                        horizontal = 12.dp,
+                                        vertical = 5.dp
+                                    )
+                            ) {
+                                Text(
+                                    text = "For you",
+                                    style = MaterialTheme.typography
+                                        .labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme
+                                        .onPrimaryContainer,
+                                    maxLines = 1
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                        }
                         Text(
                             // ONE truth (bug 1): "signed in" shows
                             // only when YouTube itself answered
@@ -1594,8 +1985,21 @@ fun OnlineScreen(
                             else if (auth.signedIn) "YouTube Music — sign-in not yet confirmed by YouTube"
                             else if (guestBrowsing) "YouTube Music — guest browsing (temporary session)"
                             else "YouTube Music — browse, sign in for likes & playlists",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            style = if (blazifyHome || mainHome) {
+                                MaterialTheme.typography.bodySmall
+                            } else {
+                                MaterialTheme.typography.bodyMedium
+                            },
+                            maxLines = if (mainHome) 2 else Int.MAX_VALUE,
+                            overflow = TextOverflow.Ellipsis,
+                            color = if (blazifyHome) {
+                                MaterialTheme.colorScheme
+                                    .onPrimaryContainer
+                                    .copy(alpha = 0.85f)
+                            } else {
+                                MaterialTheme.colorScheme
+                                    .onSurfaceVariant
+                            }
                         )
                     }
                 }
@@ -1603,33 +2007,111 @@ fun OnlineScreen(
         }
         if (!showYourLibrary && openBrowseTile == null && openYtPlaylist == null) {
             item(key = "library-chips") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilledTonalButton(
-                        onClick = { showYourLibrary = true },
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = glassCardColor(
-                                MaterialTheme.colorScheme.secondaryContainer
+                run {
+                    // Shortcut chips: Blazify (0.5.87) outline
+                    // pills; Main layout (0.5.88, Waifu Theme
+                    // since 0.5.90) the same Metrolist-style
+                    // chip row, filled tonal in the identity
+                    // colours (see-through in Waifu Theme).
+                    // Same three actions in every identity.
+                    // horizontally scrolling row of outline
+                    // pills under the greeting card, like the
+                    // mood chips of the reference home. Same
+                    // three actions as the other identities.
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(
+                                rememberScrollState()
                             )
-                        )
+                            .padding(vertical = 6.dp),
+                        horizontalArrangement =
+                            Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Your Library")
-                    }
-                    FilledTonalButton(
-                        onClick = onOpenDownloads,
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = glassCardColor(
-                                MaterialTheme.colorScheme.secondaryContainer
+                        val chipColors = ButtonDefaults
+                            .filledTonalButtonColors(
+                                containerColor = if (
+                                    usesMainLayout()
+                                ) {
+                                    // Waifu: light see-through
+                                    // companion tint over the
+                                    // pose background. Main:
+                                    // solid sakura container,
+                                    // exactly as before (glass
+                                    // would also thin it under
+                                    // Liquid Glass there).
+                                    if (LocalWaifuTheme.current) {
+                                        glassCardColor(
+                                            MaterialTheme
+                                                .colorScheme
+                                                .primaryContainer
+                                        )
+                                    } else {
+                                        MaterialTheme.colorScheme
+                                            .primaryContainer
+                                    }
+                                } else {
+                                    MaterialTheme.colorScheme
+                                        .surfaceContainer
+                                },
+                                contentColor = if (
+                                    usesMainLayout()
+                                ) {
+                                    MaterialTheme.colorScheme
+                                        .onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme
+                                        .onSurface
+                                }
                             )
+                        val chipBorder = BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme
+                                .outlineVariant
                         )
-                    ) {
-                        Text("Downloads")
-                    }
-                    Spacer(Modifier.weight(1f))
-                    IconButton(onClick = { refreshAll() }, enabled = !refreshing) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
+                        FilledTonalButton(
+                            onClick = { showYourLibrary = true },
+                            colors = chipColors,
+                            border = chipBorder,
+                            shape = RoundedCornerShape(50)
+                        ) {
+                            Text(
+                                "Your Library",
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = onOpenDownloads,
+                            colors = chipColors,
+                            border = chipBorder,
+                            shape = RoundedCornerShape(50)
+                        ) {
+                            Text(
+                                "Downloads",
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = { refreshAll() },
+                            enabled = !refreshing,
+                            colors = chipColors,
+                            border = chipBorder,
+                            shape = RoundedCornerShape(50)
+                        ) {
+                            Icon(
+                                Icons.Filled.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "Refresh",
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
             }
@@ -1693,7 +2175,7 @@ fun OnlineScreen(
                         }) { Text("Liked Music") }
                     }
                 }
-                val extras = likedAlbums
+                val extras = dedupePlaylists(likedAlbums)
                 for (entry in extras) {
                     item(key = "yourlibrary-extra-${entry.id}") {
                         Row(
@@ -1703,11 +2185,10 @@ fun OnlineScreen(
                                 .clickable { openYtPlaylist = entry }
                                 .padding(vertical = 8.dp)
                         ) {
-                            Icon(
-                                Icons.Filled.Album,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(40.dp)
+                            OnlineThumbnail(
+                                entry.thumbnailUrl,
+                                Modifier.size(56.dp),
+                                cornerRadius = 14.dp
                             )
                             Spacer(Modifier.width(12.dp))
                             Text(
@@ -1730,7 +2211,12 @@ fun OnlineScreen(
                             )
                         }
                     }
-                    for (playlist in library.playlists) {
+                    // Collage art for Liked Music (0.5.79).
+                    val libraryCollage = (
+                        library.playlists.filterNot { isLikedMusic(it.id, it.title) }.mapNotNull { it.thumbnailUrl } +
+                            extras.mapNotNull { it.thumbnailUrl }
+                        ).distinct()
+                    for (playlist in dedupePlaylists(library.playlists)) {
                         item(key = "yourlibrary-playlist-${playlist.id}") {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1739,12 +2225,19 @@ fun OnlineScreen(
                                     .clickable { openYtPlaylist = playlist }
                                     .padding(vertical = 8.dp)
                             ) {
-                                Icon(
-                                    Icons.Filled.PlaylistPlay,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(40.dp)
-                                )
+                                if (isLikedMusic(playlist.id, playlist.title)) {
+                                    ArtworkCollage(
+                                        libraryCollage,
+                                        Modifier.size(56.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                    )
+                                } else {
+                                    OnlineThumbnail(
+                                        playlist.thumbnailUrl,
+                                        Modifier.size(56.dp),
+                                        cornerRadius = 14.dp
+                                    )
+                                }
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
@@ -1775,7 +2268,7 @@ fun OnlineScreen(
                             )
                         }
                     }
-                    for (artist in library.artists) {
+                    for (artist in dedupeByIdThenTitle(library.artists, { it.browseId }, { it.name })) {
                         item(key = "yourlibrary-artist-${artist.browseId}") {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1834,19 +2327,59 @@ fun OnlineScreen(
                     suggestionsVisible = true
                 },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search") },
-                placeholder = { Text("Search YouTube Music") },
+                placeholder = {
+                    // Main-layout placeholder in Main and
+                    // Waifu Theme (0.5.90); Blazify keeps it
+                    // too, as before.
+                    Text("Search songs, artists, albums...")
+                },
                 singleLine = true,
                 shape = RoundedCornerShape(28.dp),
                 // Lighter see-through container (0.5.62): the
                 // default opaque field hid the waifu background.
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = glassCardColor(
-                        MaterialTheme.colorScheme.surface
-                    ),
-                    unfocusedContainerColor = glassCardColor(
-                        MaterialTheme.colorScheme.surface
+                colors = run {
+                    // Blazify search (0.5.87): solid filled
+                    // pill, no outline. Main layout (0.5.88;
+                    // Waifu Theme since 0.5.90): compact
+                    // filled pill with a hairline and a
+                    // primary focus ring (sakura in Main,
+                    // companion colour in Waifu). In Waifu
+                    // Theme the container is a light
+                    // see-through tint so the pose
+                    // background shows and text stays
+                    // readable; Main/Blazify stay solid
+                    // exactly as before.
+                    val searchContainer = if (
+                        LocalWaifuTheme.current
+                    ) {
+                        glassCardColor(
+                            MaterialTheme.colorScheme
+                                .surfaceContainerHigh
+                        )
+                    } else {
+                        MaterialTheme.colorScheme
+                            .surfaceContainerHigh
+                    }
+                    OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = searchContainer,
+                        unfocusedContainerColor = searchContainer,
+                        focusedBorderColor = if (
+                            usesMainLayout()
+                        ) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            Color.Transparent
+                        },
+                        unfocusedBorderColor = if (
+                            usesMainLayout()
+                        ) {
+                            MaterialTheme.colorScheme
+                                .outlineVariant
+                        } else {
+                            Color.Transparent
+                        }
                     )
-                ),
+                },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = {
                     hideKeyboard()
@@ -1864,7 +2397,25 @@ fun OnlineScreen(
             openYtPlaylist == null
         ) {
             item(key = "suggestions") {
-                Column(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().then(
+                        // Waifu: light see-through panel so
+                        // suggestions stay readable over the
+                        // pose background.
+                        if (LocalWaifuTheme.current) {
+                            Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(
+                                    glassCardColor(
+                                        MaterialTheme.colorScheme
+                                            .surfaceContainerLow
+                                    )
+                                )
+                        } else {
+                            Modifier
+                        }
+                    )
+                ) {
                     for (suggestion in suggestions) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1906,34 +2457,77 @@ fun OnlineScreen(
         if (openBrowseTile != null) {
             val tile = openBrowseTile!!
             item(key = "browsetile-head") {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { openBrowseTile = null }) {
-                            Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = tile.title,
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                // Full-bleed artwork header, compact (0.5.81)
+                // so tracks show on the first screen.
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(
+                            if (LocalDesignIdentity.current ==
+                                DesignIdentity.BLAZIFY
+                            ) 208.dp else 176.dp
+                        )
+                        .clip(RoundedCornerShape(20.dp))
+                ) {
+                    OnlineThumbnail(
+                        tile.thumbnailUrl,
+                        Modifier.fillMaxSize(),
+                        cornerRadius = 0.dp
+                    )
+                    Box(
+                        modifier = Modifier.fillMaxSize().background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    Color.Black.copy(alpha = 0.35f),
+                                    Color.Transparent,
+                                    Color.Black.copy(alpha = 0.72f)
+                                )
                             )
-                            Text(
-                                text = listOf(
-                                    when (tile.kind) {
-                                        BrowseTileKind.PLAYLIST -> "Playlist"
-                                        BrowseTileKind.ALBUM -> "Album"
-                                        BrowseTileKind.ARTIST -> "Artist"
-                                        BrowseTileKind.MIX -> "Mix"
-                                        BrowseTileKind.OTHER -> "YouTube Music"
-                                    },
-                                    tile.subtitle
-                                ).filter { it.isNotBlank() }.joinToString(" • "),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                        )
+                    )
+                    IconButton(
+                        onClick = { openBrowseTile = null },
+                        modifier = Modifier.align(Alignment.TopStart)
+                            .padding(8.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.45f))
+                    ) {
+                        Icon(
+                            Icons.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            tint = Color.White
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 16.dp)
+                    ) {
+                        Text(
+                            text = tile.title,
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = listOf(
+                                when (tile.kind) {
+                                    BrowseTileKind.PLAYLIST -> "Playlist"
+                                    BrowseTileKind.ALBUM -> "Album"
+                                    BrowseTileKind.ARTIST -> "Artist"
+                                    BrowseTileKind.MIX -> "Mix"
+                                    BrowseTileKind.OTHER -> "YouTube Music"
+                                },
+                                tile.subtitle
+                            ).filter { it.isNotBlank() }
+                                .joinToString(" \u2022 "),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.White.copy(alpha = 0.85f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
@@ -1954,8 +2548,8 @@ fun OnlineScreen(
                     )
                 }
             } else {
-                for (track in browseTileTracks) {
-                    item(key = "browsetile-${track.videoId}-${track.setVideoId ?: ""}") {
+                for ((trackIndex, track) in browseTileTracks.withIndex()) {
+                    item(key = "browsetile-$trackIndex-${track.videoId}-${track.setVideoId ?: ""}") {
                         rowParams(track, browseTileTracks)()
                     }
                 }
@@ -1974,6 +2568,55 @@ fun OnlineScreen(
                         if (ytPlaylistTracks.isNotEmpty())
                             ytPlaylistTracks.size
                         else playlist.trackCount
+                    // Big artwork header (0.5.79); Liked Music
+                    // gets a collage of its own tracks instead
+                    // of the giant thumbs-up thumbnail.
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(
+                            if (LocalDesignIdentity.current ==
+                                DesignIdentity.BLAZIFY
+                            ) 200.dp else 168.dp
+                        )
+                            .clip(RoundedCornerShape(20.dp))
+                    ) {
+                        if (isLikedMusic(playlist.id, playlist.title)) {
+                            ArtworkCollage(
+                                ytPlaylistTracks.mapNotNull {
+                                    it.thumbnailUrl
+                                },
+                                Modifier.fillMaxSize()
+                            )
+                        } else {
+                            OnlineThumbnail(
+                                playlist.thumbnailUrl,
+                                Modifier.fillMaxSize(),
+                                cornerRadius = 0.dp
+                            )
+                        }
+                        Box(
+                            modifier = Modifier.fillMaxSize().background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        Color.Transparent,
+                                        Color.Black.copy(alpha = 0.55f)
+                                    )
+                                )
+                            )
+                        )
+                        Text(
+                            text = playlist.title,
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.align(Alignment.BottomStart)
+                                .padding(horizontal = 18.dp, vertical = 16.dp)
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = { openYtPlaylist = null }) {
                             Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
@@ -2054,8 +2697,8 @@ fun OnlineScreen(
                     )
                 }
             } else {
-                for (track in ytPlaylistTracks) {
-                    item(key = "ytplaylist-${track.videoId}-${track.setVideoId ?: ""}") {
+                for ((trackIndex, track) in ytPlaylistTracks.withIndex()) {
+                    item(key = "ytplaylist-$trackIndex-${track.videoId}-${track.setVideoId ?: ""}") {
                         OnlineTrackRow(
                             track = track,
                             like = likeStates[track.videoId] ?: OnlineLike.NONE,
@@ -2183,7 +2826,7 @@ fun OnlineScreen(
                 }
             }
             if (searchTab != 0) {
-                val tiles = if (searchTab == 1) albumResults else artistResults
+                val tiles = dedupeTiles(if (searchTab == 1) albumResults else artistResults)
                 if (tileSearching) {
                     item(key = "tileSearching") {
                         Row(
@@ -2214,7 +2857,7 @@ fun OnlineScreen(
                                     .clickable { openBrowseTile = tile }
                                     .padding(vertical = 8.dp)
                             ) {
-                                OnlineThumbnail(tile.thumbnailUrl, Modifier.size(52.dp))
+                                OnlineThumbnail(tile.thumbnailUrl, Modifier.size(64.dp))
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
@@ -2267,7 +2910,7 @@ fun OnlineScreen(
                         modifier = Modifier.padding(vertical = 8.dp)
                     )
                 }
-                for (track in searchResults) {
+                for (track in searchResults.distinctBy { it.videoId }) {
                     item(key = "search-${track.videoId}") {
                         rowParams(track, searchResults)()
                     }
@@ -2392,109 +3035,395 @@ fun OnlineScreen(
             val recent = shelves.firstOrNull {
                 it.title.contains("Listen again", ignoreCase = true)
             } ?: shelves.firstOrNull()
-            val quick = ArrayList<QuickPick>()
+            // Collage art pool for Liked Music (0.5.79): real
+            // thumbnails from playlists, tiles and tracks.
+            val collagePool = (
+                userPlaylists.filterNot {
+                    isLikedMusic(it.id, it.title)
+                }.mapNotNull { it.thumbnailUrl } +
+                    shelves.flatMap { shelf ->
+                        shelf.tiles.filterNot { isLikedMusic(it.browseId, it.title) }.mapNotNull { it.thumbnailUrl } +
+                            shelf.tracks.mapNotNull { it.thumbnailUrl }
+                    }
+                ).distinct()
+            val quickRaw = ArrayList<QuickPick>()
             if (auth.signedIn) {
-                userPlaylists.take(3).forEach { playlist ->
-                    quick.add(QuickPick(playlist.title, playlist.thumbnailUrl) {
-                        openYtPlaylist = playlist
-                    })
-                }
+                dedupePlaylists(userPlaylists).take(3)
+                    .forEach { playlist ->
+                        val liked = isLikedMusic(
+                            playlist.id, playlist.title
+                        )
+                        quickRaw.add(
+                            QuickPick(
+                                title = playlist.title,
+                                thumbnailUrl = if (liked) null
+                                    else playlist.thumbnailUrl,
+                                subtitle = if (playlist.trackCount > 0) {
+                                    "${playlist.trackCount} tracks"
+                                } else "Playlist",
+                                collageUrls = if (liked) collagePool
+                                    else emptyList()
+                            ) { openYtPlaylist = playlist }
+                        )
+                    }
             }
-            recent?.tiles?.forEach { tile ->
-                quick.add(QuickPick(tile.title, tile.thumbnailUrl) {
-                    openBrowseTile = tile
-                })
+            dedupeTiles(recent?.tiles.orEmpty()).forEach { tile ->
+                val liked = isLikedMusic(tile.browseId, tile.title)
+                quickRaw.add(
+                    QuickPick(
+                        title = tile.title,
+                        thumbnailUrl = if (liked) null
+                            else tile.thumbnailUrl,
+                        subtitle = tile.subtitle,
+                        collageUrls = if (liked) collagePool
+                            else emptyList()
+                    ) { openBrowseTile = tile }
+                )
             }
-            val recentTracks = recent?.tracks.orEmpty()
+            val recentTracks = dedupeTracks(recent?.tracks.orEmpty())
             recentTracks.forEach { track ->
-                quick.add(QuickPick(track.title, track.thumbnailUrl) {
-                    hideKeyboard()
-                    onPlayTrack(track, recentTracks)
-                })
+                quickRaw.add(
+                    QuickPick(
+                        track.title, track.thumbnailUrl, track.artist
+                    ) {
+                        hideKeyboard()
+                        onPlayTrack(track, recentTracks)
+                    }
+                )
+            }
+            // One entry per normalised title+subtitle across
+            // every source (0.5.79): a playlist that is also a
+            // shelf tile no longer shows twice.
+            // Title-only here: the same playlist arrives with
+            // different subtitles ("12 tracks" vs "Playlist")
+            // from different sources, and Quick Picks never
+            // needs the same title twice.
+            val quick = quickRaw.distinctBy { pick ->
+                val sub = pick.subtitle.lowercase()
+                dedupeKey(
+                    pick.title,
+                    if (sub == "playlist" || sub.endsWith(" tracks")) "" else pick.subtitle
+                )
             }
             if (quick.isNotEmpty()) {
                 item(key = "quick-title") {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(top = 12.dp, bottom = 4.dp)
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = "Recent",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(onClick = { loadHome(); loadUserPlaylists() }) {
-                            Text("Refresh")
+                        Box(modifier = Modifier.weight(1f)) {
+                            if (LocalDesignIdentity.current ==
+                                DesignIdentity.BLAZIFY
+                            ) {
+                                // Blazify: plain bold section
+                                // title over the Quick picks
+                                // list rows.
+                                Text(
+                                    text = "Quick picks",
+                                    style = MaterialTheme.typography
+                                        .titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(
+                                        top = 16.dp, bottom = 10.dp
+                                    )
+                                )
+                            } else {
+                                // Main layout (Main + Waifu):
+                                // title with no subtitle pill.
+                                ShelfHeader("Quick picks", "")
+                            }
                         }
+                        TextButton(
+                            onClick = { loadHome(); loadUserPlaylists() }
+                        ) { Text("Refresh") }
                     }
                 }
-                quick.take(9).chunked(3).forEachIndexed { index, row ->
+                // Main layout (Main + Waifu): swipe cards,
+                // then a grid of the rest. Blazify (0.5.87):
+                // the same picks
+                // as plain list rows, like the reference home.
+                // Pager handles empty (not composed) and
+                // single-item lists safely.
+                item(key = "quick-pager") {
+                    QuickPicksPager(quick.take(8))
+                }
+                if (quick.size > 8 &&
+                    blazifyLayout
+                ) {
+                    item(key = "jump-back-title") {
+                        Text(
+                            text = "Jump back in",
+                            style = MaterialTheme.typography
+                                .titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(
+                                top = 20.dp, bottom = 2.dp
+                            )
+                        )
+                    }
+                }
+                quick.drop(8).take(9).chunked(3)
+                    .forEachIndexed { index, row ->
                     item(key = "quick-row-$index") {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp)
+                            horizontalArrangement =
+                                Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                                .padding(top = 8.dp)
                         ) {
                             row.forEach { pick ->
                                 QuickTile(pick, Modifier.weight(1f))
                             }
-                            repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
-                        }
-                    }
-                }
-            }
-            // The first 9 entries of the recent shelf may already be in
-            // the grid; a shelf fully shown there is not repeated.
-            val playlistCount = if (auth.signedIn) minOf(3, userPlaylists.size) else 0
-            val recentShown = recent != null &&
-                recent.tiles.size + recent.tracks.size <= 9 - playlistCount
-            for (shelf in shelves) {
-                if (shelf === recent && recentShown) continue
-                item(key = "shelf-title-${shelf.title}") {
-                    Text(
-                        text = shelf.title,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(top = 12.dp, bottom = 4.dp)
-                    )
-                }
-                if (shelf.tiles.isNotEmpty()) {
-                    item(key = "tiles-${shelf.title}") {
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            items(shelf.tiles) { tile ->
-                                Column(
-                                    modifier = Modifier
-                                        .width(150.dp)
-                                        .clickable { openBrowseTile = tile }
-                                ) {
-                                    OnlineThumbnail(tile.thumbnailUrl, Modifier.size(150.dp))
-                                    Text(
-                                        text = tile.title,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = tile.subtitle,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                            repeat(3 - row.size) {
+                                Spacer(Modifier.weight(1f))
                             }
                         }
                     }
                 }
-                for (track in shelf.tracks) {
-                    item(key = "shelf-${shelf.title}-${track.videoId}") {
-                        rowParams(track, shelf.tracks)()
+            }
+            val tasteShown = dedupeTracks(tasteTracks).filter {
+                it.videoId !in recentTracks.map { t -> t.videoId }.toSet()
+            }.take(10)
+            if (tasteShown.isNotEmpty()) {
+                item(key = "taste-title") {
+                    ShelfHeader(
+                        "Made for you",
+                        if (
+                            LocalDesignIdentity.current ==
+                                DesignIdentity.BLAZIFY
+                        ) {
+                            "${tasteShown.size} songs"
+                        } else {
+                            // Main-layout pill label (Main +
+                            // Waifu Theme).
+                            "Curated"
+                        }
+                    )
+                }
+                for (track in tasteShown) {
+                    item(key = "taste-${track.videoId}") {
+                        rowParams(track, tasteTracks)()
+                    }
+                }
+            }
+            // Quick Picks shows up to 8 pager cards + 9 grid
+            // tiles; a recent shelf fully shown there is not
+            // repeated below (0.5.79).
+            val playlistCount = if (auth.signedIn) {
+                minOf(3, dedupePlaylists(userPlaylists).size)
+            } else {
+                0
+            }
+            val recentShown = recent != null &&
+                dedupeTiles(recent.tiles).size +
+                dedupeTracks(recent.tracks).size <=
+                17 - playlistCount
+            val shownShelves = shelves
+                .distinctBy { dedupeKey(it.title) }
+            for ((shelfIndex, shelf) in shownShelves.withIndex()) {
+                if (shelf === recent && recentShown) continue
+                val shelfTiles = dedupeTiles(shelf.tiles)
+                val shelfTracks = dedupeTracks(shelf.tracks)
+                if (shelfTiles.isEmpty() && shelfTracks.isEmpty()) {
+                    continue
+                }
+                item(key = "shelf-title-$shelfIndex-${shelf.title}") {
+                    ShelfHeader(
+                        shelf.title,
+                        // Count pill in every identity now
+                        // that Waifu Theme uses the Main
+                        // layout header (0.5.90).
+                        run {
+                            val count = shelfTiles.size +
+                                shelfTracks.size
+                            if (count == 1) "1 item"
+                            else "$count items"
+                        }
+                    )
+                }
+                if (shelfTiles.isNotEmpty()) {
+                    item(key = "tiles-$shelfIndex-${shelf.title}") {
+                        LazyRow(
+                            horizontalArrangement =
+                                Arrangement.spacedBy(12.dp)
+                        ) {
+                            itemsIndexed(
+                                shelfTiles,
+                                key = { index, tile ->
+                                    "$index-${tile.browseId}"
+                                }
+                            ) { _, tile ->
+                              if (LocalDesignIdentity.current ==
+                                  DesignIdentity.BLAZIFY
+                              ) {
+                                // Blazify shelf tile (0.5.87):
+                                // square artwork with the title
+                                // under it, not overlaid, like
+                                // the reference Yours shelves.
+                                Column(
+                                    modifier = Modifier
+                                        .width(156.dp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .clickable {
+                                            openBrowseTile = tile
+                                        }
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(156.dp)
+                                            .clip(
+                                                RoundedCornerShape(16.dp)
+                                            )
+                                    ) {
+                                        if (isLikedMusic(
+                                                tile.browseId, tile.title
+                                            )
+                                        ) {
+                                            ArtworkCollage(
+                                                collagePool,
+                                                Modifier.size(156.dp)
+                                            )
+                                        } else {
+                                            OnlineThumbnail(
+                                                tile.thumbnailUrl,
+                                                Modifier.size(156.dp),
+                                                cornerRadius = 0.dp
+                                            )
+                                        }
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(
+                                        text = tile.title,
+                                        style = MaterialTheme
+                                            .typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (tile.subtitle.isNotBlank()) {
+                                        Text(
+                                            text = tile.subtitle,
+                                            style = MaterialTheme
+                                                .typography.bodySmall,
+                                            color = MaterialTheme
+                                                .colorScheme
+                                                .onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow =
+                                                TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                              } else {
+                                // Main-layout shelf tile
+                                // (0.5.88; Waifu since
+                                // 0.5.90): card, artwork on
+                                // top, title under it.
+                                // glassCardColor keeps it
+                                // see-through in Waifu.
+                                Column(
+                                    modifier = Modifier
+                                        .width(148.dp)
+                                        .clip(
+                                            RoundedCornerShape(18.dp)
+                                        )
+                                        .background(
+                                            glassCardColor(
+                                                MaterialTheme
+                                                    .colorScheme
+                                                    .surfaceContainer
+                                            )
+                                        )
+                                        .border(
+                                            1.dp,
+                                            MaterialTheme
+                                                .colorScheme
+                                                .outlineVariant,
+                                            RoundedCornerShape(18.dp)
+                                        )
+                                        .clickable {
+                                            openBrowseTile = tile
+                                        }
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(124.dp)
+                                            .clip(
+                                                RoundedCornerShape(
+                                                    topStart = 18.dp,
+                                                    topEnd = 18.dp
+                                                )
+                                            )
+                                    ) {
+                                        if (isLikedMusic(
+                                                tile.browseId,
+                                                tile.title
+                                            )
+                                        ) {
+                                            ArtworkCollage(
+                                                collagePool,
+                                                Modifier.fillMaxSize()
+                                            )
+                                        } else {
+                                            OnlineThumbnail(
+                                                tile.thumbnailUrl,
+                                                Modifier.fillMaxSize(),
+                                                cornerRadius = 0.dp
+                                            )
+                                        }
+                                    }
+                                    Column(
+                                        modifier = Modifier.padding(
+                                            horizontal = 12.dp,
+                                            vertical = 10.dp
+                                        )
+                                    ) {
+                                        Text(
+                                            text = tile.title,
+                                            style = MaterialTheme
+                                                .typography
+                                                .titleSmall,
+                                            fontWeight =
+                                                FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow =
+                                                TextOverflow.Ellipsis
+                                        )
+                                        if (tile.subtitle
+                                                .isNotBlank()
+                                        ) {
+                                            Text(
+                                                text = tile.subtitle,
+                                                style = MaterialTheme
+                                                    .typography
+                                                    .bodySmall,
+                                                color = MaterialTheme
+                                                    .colorScheme
+                                                    .onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow
+                                                    .Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                              }
+                            }
+                        }
+                    }
+                }
+                for (track in shelfTracks) {
+                    item(
+                        key = "shelf-$shelfIndex-${shelf.title}-" +
+                            track.videoId
+                    ) {
+                        rowParams(track, shelfTracks)()
                     }
                 }
             }
         }
-        item(key = "bottomSpace") { Spacer(Modifier.height(110.dp)) }
+        item(key = "bottomSpace") { Spacer(Modifier.height(24.dp)) }
     }
     }
 }
@@ -2503,29 +3432,362 @@ fun OnlineScreen(
 private fun isEditablePlaylist(id: String): Boolean =
     id != "LM" && id != "LL" && !id.startsWith("MPRE") && !id.startsWith("FEmusic_")
 
-private class QuickPick(val title: String, val thumbnailUrl: String?, val onClick: () -> Unit)
+private class QuickPick(
+    val title: String,
+    val thumbnailUrl: String?,
+    val subtitle: String = "",
+    /** Non-empty only for Liked Music: collage instead of art. */
+    val collageUrls: List<String> = emptyList(),
+    val onClick: () -> Unit
+)
 
-/** Square art tile with the title over its bottom edge. */
+/**
+ * Square art tile. Main layout (Main + Waifu Theme): card
+ * with artwork on top and the title under it. Blazify
+ * (0.5.87): artwork with the title under it, like the
+ * reference Yours shelves.
+ */
 @Composable
 private fun QuickTile(pick: QuickPick, modifier: Modifier = Modifier) {
-    BoxWithConstraints(
-        modifier = modifier
-            .aspectRatio(1f)
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = pick.onClick)
-    ) {
-        OnlineThumbnail(pick.thumbnailUrl, Modifier.size(maxWidth))
-        Text(
-            text = pick.title,
-            style = MaterialTheme.typography.labelLarge,
-            color = Color.White,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.55f))
-                .padding(horizontal = 6.dp, vertical = 4.dp)
-        )
+    if (LocalDesignIdentity.current == DesignIdentity.BLAZIFY) {
+        Column(
+            modifier = modifier
+                .clip(RoundedCornerShape(16.dp))
+                .clickable(onClick = pick.onClick)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f)
+                    .clip(RoundedCornerShape(16.dp))
+            ) {
+                if (pick.collageUrls.isNotEmpty() ||
+                    isLikedMusic("", pick.title)
+                ) {
+                    ArtworkCollage(
+                        pick.collageUrls, Modifier.fillMaxSize()
+                    )
+                } else {
+                    OnlineThumbnail(
+                        pick.thumbnailUrl,
+                        Modifier.fillMaxSize(),
+                        cornerRadius = 0.dp
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = pick.title,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (pick.subtitle.isNotBlank()) {
+                Text(
+                    text = pick.subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        return
+    }
+    if (usesMainLayout()) {
+        // Main-layout grid tile (0.5.88; Waifu since
+        // 0.5.90): card, artwork on top, title under it -
+        // same family as the Quick picks swipe cards.
+        // glassCardColor keeps it see-through in Waifu.
+        Column(
+            modifier = modifier
+                .clip(RoundedCornerShape(18.dp))
+                .background(
+                    glassCardColor(
+                        MaterialTheme.colorScheme
+                            .surfaceContainer
+                    )
+                )
+                .border(
+                    1.dp,
+                    MaterialTheme.colorScheme.outlineVariant,
+                    RoundedCornerShape(18.dp)
+                )
+                .clickable(onClick = pick.onClick)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1.15f)
+                    .clip(
+                        RoundedCornerShape(
+                            topStart = 18.dp, topEnd = 18.dp
+                        )
+                    )
+            ) {
+                if (pick.collageUrls.isNotEmpty() ||
+                    isLikedMusic("", pick.title)
+                ) {
+                    ArtworkCollage(
+                        pick.collageUrls, Modifier.fillMaxSize()
+                    )
+                } else {
+                    OnlineThumbnail(
+                        pick.thumbnailUrl,
+                        Modifier.fillMaxSize(),
+                        cornerRadius = 0.dp
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier.padding(
+                    horizontal = 10.dp, vertical = 8.dp
+                )
+            ) {
+                Text(
+                    text = pick.title,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (pick.subtitle.isNotBlank()) {
+                    Text(
+                        text = pick.subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        return
+    }
+}
+
+/**
+ * Quick Picks. Main layout (Main + Waifu Theme): swipeable
+ * cards, artwork on top, title/artist under it, first card
+ * ringed with a play pill. Blazify (0.5.87): the same
+ * picks as plain list rows - small square artwork, title and
+ * artist, a round play button on the right - like the
+ * reference home. Empty lists are never composed by the
+ * caller; a single pick renders as one card/row with no dots.
+ */
+@Composable
+private fun QuickPicksPager(picks: List<QuickPick>) {
+    if (picks.isEmpty()) return
+    if (LocalDesignIdentity.current == DesignIdentity.BLAZIFY) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            picks.forEachIndexed { index, pick ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable(onClick = pick.onClick)
+                        .padding(vertical = 8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                    ) {
+                        if (pick.collageUrls.isNotEmpty() ||
+                            isLikedMusic("", pick.title)
+                        ) {
+                            ArtworkCollage(
+                                pick.collageUrls,
+                                Modifier.fillMaxSize()
+                            )
+                        } else {
+                            OnlineThumbnail(
+                                pick.thumbnailUrl,
+                                Modifier.fillMaxSize(),
+                                cornerRadius = 0.dp
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = pick.title,
+                            style = MaterialTheme.typography
+                                .titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (pick.subtitle.isNotBlank()) {
+                            Text(
+                                text = pick.subtitle,
+                                style = MaterialTheme.typography
+                                    .bodyMedium,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(
+                                MaterialTheme.colorScheme
+                                    .surfaceContainerHigh
+                            )
+                    ) {
+                        Icon(
+                            Icons.Filled.PlayArrow,
+                            contentDescription = "Play",
+                            tint = MaterialTheme.colorScheme
+                                .onSurface,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+                if (index < picks.lastIndex) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(
+                                MaterialTheme.colorScheme
+                                    .outlineVariant
+                                    .copy(alpha = 0.5f)
+                            )
+                    )
+                }
+            }
+        }
+        return
+    }
+    if (usesMainLayout()) {
+        // Main-layout Quick picks (0.5.88; Waifu since
+        // 0.5.90): swipeable cards from the approved
+        // mockup - artwork on top, title/artist under it
+        // inside a card, the first card ringed in the
+        // identity primary with a play pill.
+        // glassCardColor keeps cards see-through in Waifu.
+        // Metrolist-style shelf pattern, Hibiki's own code.
+        // Compact height so Made for you rows show at once.
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            itemsIndexed(
+                picks,
+                key = { index, pick ->
+                    "$index-${pick.title}-${pick.subtitle}"
+                }
+            ) { index, pick ->
+                Column(
+                    modifier = Modifier
+                        .width(148.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(
+                            glassCardColor(
+                                MaterialTheme.colorScheme
+                                    .surfaceContainer
+                            )
+                        )
+                        .border(
+                            1.dp,
+                            if (index == 0) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme
+                                    .outlineVariant
+                            },
+                            RoundedCornerShape(20.dp)
+                        )
+                        .clickable(onClick = pick.onClick)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(124.dp)
+                            .clip(
+                                RoundedCornerShape(
+                                    topStart = 20.dp,
+                                    topEnd = 20.dp
+                                )
+                            )
+                    ) {
+                        if (pick.collageUrls.isNotEmpty() ||
+                            isLikedMusic("", pick.title)
+                        ) {
+                            ArtworkCollage(
+                                pick.collageUrls,
+                                Modifier.fillMaxSize()
+                            )
+                        } else {
+                            OnlineThumbnail(
+                                pick.thumbnailUrl,
+                                Modifier.fillMaxSize(),
+                                cornerRadius = 0.dp
+                            )
+                        }
+                        if (index == 0) {
+                            Box(
+                                contentAlignment =
+                                    Alignment.Center,
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(8.dp)
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        MaterialTheme.colorScheme
+                                            .primary
+                                    )
+                            ) {
+                                Icon(
+                                    Icons.Filled.PlayArrow,
+                                    contentDescription = "Play",
+                                    tint = MaterialTheme
+                                        .colorScheme.onPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                    Column(
+                        modifier = Modifier.padding(
+                            horizontal = 12.dp, vertical = 10.dp
+                        )
+                    ) {
+                        Text(
+                            text = pick.title,
+                            style = MaterialTheme.typography
+                                .titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (pick.subtitle.isNotBlank()) {
+                            Text(
+                                text = pick.subtitle,
+                                style = MaterialTheme.typography
+                                    .bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return
     }
 }

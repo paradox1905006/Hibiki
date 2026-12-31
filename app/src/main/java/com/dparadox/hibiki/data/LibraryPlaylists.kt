@@ -96,6 +96,12 @@ object LibrarySettingsStore {
         }
     }
 
+    /** Re-read from prefs after a backup restore (0.5.77). */
+    fun reload(context: Context) {
+        synchronized(this) { loaded = false }
+        init(context)
+    }
+
     fun update(context: Context, settings: LibrarySettings) {
         init(context)
         // Same guard as init(): FOLDERS with no folders is not a
@@ -171,6 +177,12 @@ object PlaylistStore {
         val p = HibikiPrefs(context.applicationContext)
         prefs = p
         _playlists.value = decode(p.playlistsJson())
+    }
+
+    /** Re-read from prefs after a backup restore (0.5.77). */
+    fun reload(context: Context) {
+        prefs = null
+        init(context)
     }
 
     fun create(name: String): Playlist {

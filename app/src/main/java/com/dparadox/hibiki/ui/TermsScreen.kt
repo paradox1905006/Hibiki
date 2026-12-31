@@ -38,6 +38,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.dparadox.hibiki.data.DesignIdentity
 import com.dparadox.hibiki.R
 
 /**
@@ -171,17 +172,27 @@ fun TermsScreen(onAccept: () -> Unit) {
                     .size(88.dp)
                     .clip(androidx.compose.foundation.shape.CircleShape)
             )
-            Spacer(Modifier.width(16.dp))
-            // Per-character headphone logo next to the default logo.
-            Image(
-                painter = painterResource(
-                    logoResFor(rememberCurrentCompanion())
-                ),
-                contentDescription = "Companion logo",
-                modifier = Modifier
-                    .size(88.dp)
-                    .clip(androidx.compose.foundation.shape.CircleShape)
-            )
+            // Per-character headphone logo next to the default
+            // logo. Blazify carries no waifu art, so a terms
+            // re-show in that identity shows the default logo
+            // alone.
+            if (LocalDesignIdentity.current !=
+                DesignIdentity.BLAZIFY
+            ) {
+                Spacer(Modifier.width(16.dp))
+                Image(
+                    painter = painterResource(
+                        logoResFor(rememberCurrentCompanion())
+                    ),
+                    contentDescription = "Companion logo",
+                    modifier = Modifier
+                        .size(88.dp)
+                        .clip(
+                            androidx.compose.foundation.shape
+                                .CircleShape
+                        )
+                )
+            }
         }
         Spacer(Modifier.height(16.dp))
         Text(

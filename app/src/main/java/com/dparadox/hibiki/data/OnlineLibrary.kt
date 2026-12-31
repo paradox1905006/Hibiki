@@ -114,6 +114,136 @@ object OnlineLikesStore {
     }
 }
 
+/**
+ * Persisted like/dislike counts beside the player thumbs
+ * (0.5.97). The counts themselves were memory-only (the
+ * InnertubeClient cache + a `remember` in the player row), so
+ * an identity switch - which recreates the activity - reset
+ * them to hidden until the network chain answered again, and
+ * a transient failure left them hidden for the song. Real
+ * counts are now persisted per video (keyed also by the
+ * Return YouTube Dislike toggle, like the in-memory cache, so
+ * toggling it off never resurrects an RYD dislike count) with
+ * the same 6 h freshness as the in-memory positive cache.
+ * Expired or absent = hidden and re-fetched; a count is only
+ * ever stored from a real answer, never invented, and a
+ * failed re-fetch never overwrites a stored real count.
+ */
+object LikeCountsStore {
+    private const val PREFS = "hibiki_like_counts"
+    private const val KEY_MAP = "counts_json"
+    private const val MAX_ENTRIES = 128
+    private const val TTL_MS = 6L * 60L * 60L * 1000L
+
+    private data class Entry(
+        val like: String?,
+        val dislike: String?,
+        val expiresAtMs: Long
+    )
+
+    // Insertion-ordered; re-putting moves a key to the newest
+    // end, so eviction drops the least recently stored.
+    private val entries = LinkedHashMap<String, Entry>()
+    @Volatile private var loaded = false
+
+    private fun key(videoId: String, returnYouTubeDislike: Boolean) =
+        videoId + "|ryd=" + returnYouTubeDislike
+
+    @Synchronized
+    fun init(context: Context) {
+        entries.clear()
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_MAP, "{}") ?: "{}"
+        try {
+            val obj = JSONObject(raw)
+            val now = System.currentTimeMillis()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val e = obj.optJSONObject(k) ?: continue
+                val expires = e.optLong("exp", 0L)
+                if (expires <= now) continue
+                val like = e.optString("like", "")
+                    .takeIf { it.isNotBlank() }
+                val dislike = e.optString("dislike", "")
+                    .takeIf { it.isNotBlank() }
+                if (like == null && dislike == null) continue
+                entries[k] = Entry(like, dislike, expires)
+            }
+        } catch (e: Exception) {
+            // Corrupt JSON: start empty rather than crash.
+            entries.clear()
+        }
+        while (entries.size > MAX_ENTRIES) {
+            entries.remove(entries.keys.first())
+        }
+        loaded = true
+    }
+
+    /** Fresh persisted counts, or nulls when none/expired. */
+    @Synchronized
+    fun counts(
+        context: Context,
+        videoId: String,
+        returnYouTubeDislike: Boolean
+    ): Pair<String?, String?> {
+        if (!loaded) init(context)
+        val k = key(videoId, returnYouTubeDislike)
+        val hit = entries[k] ?: return null to null
+        if (System.currentTimeMillis() > hit.expiresAtMs) {
+            entries.remove(k)
+            return null to null
+        }
+        return hit.like to hit.dislike
+    }
+
+    /**
+     * Store a real answer. A side that came back null keeps
+     * its previously stored real value (still within its
+     * freshness window) instead of being wiped by a transient
+     * failure; an all-null answer stores nothing.
+     */
+    @Synchronized
+    fun store(
+        context: Context,
+        videoId: String,
+        returnYouTubeDislike: Boolean,
+        like: String?,
+        dislike: String?
+    ) {
+        if (like == null && dislike == null) return
+        if (!loaded) init(context)
+        val k = key(videoId, returnYouTubeDislike)
+        val now = System.currentTimeMillis()
+        val previous = entries[k]?.takeIf { it.expiresAtMs > now }
+        entries.remove(k)
+        entries[k] = Entry(
+            like = like ?: previous?.like,
+            dislike = dislike ?: previous?.dislike,
+            expiresAtMs = now + TTL_MS
+        )
+        while (entries.size > MAX_ENTRIES) {
+            entries.remove(entries.keys.first())
+        }
+        persist(context)
+    }
+
+    private fun persist(context: Context) {
+        val obj = JSONObject()
+        for ((k, e) in entries) {
+            obj.put(
+                k,
+                JSONObject()
+                    .put("like", e.like ?: "")
+                    .put("dislike", e.dislike ?: "")
+                    .put("exp", e.expiresAtMs)
+            )
+        }
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_MAP, obj.toString()).apply()
+    }
+}
+
 /** Persisted subscribe state for artist channels (see file header). */
 object OnlineSubscriptionsStore {
     private const val PREFS = "hibiki_online_subs"
@@ -305,6 +435,8 @@ object OnlineHomeCache {
     var userPlaylists: List<OnlinePlaylist> = emptyList()
     var lastSearchQuery: String = ""
     var lastSearchResults: List<OnlineTrack> = emptyList()
+    /** Taste-based "Made for you" tracks (0.5.77). */
+    var tasteTracks: List<OnlineTrack> = emptyList()
     private var loadedAtMs: Long = 0L
     private var authKey: String = ""
 
@@ -335,6 +467,7 @@ object OnlineHomeCache {
         userPlaylists = emptyList()
         lastSearchQuery = ""
         lastSearchResults = emptyList()
+        tasteTracks = emptyList()
         loadedAtMs = 0L
         authKey = ""
     }

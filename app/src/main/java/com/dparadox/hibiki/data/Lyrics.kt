@@ -29,6 +29,10 @@ enum class LyricsSource(val label: String) {
     SAVED("Saved on device"),
     EMBEDDED("Embedded in file"),
     LRCLIB("LRCLIB"),
+    BETTER_LYRICS("BetterLyrics"),
+    LYRICS_PLUS("LyricsPlus"),
+    PAXSENIX("Paxsenix"),
+    LYRICS_OVH("Lyrics.ovh"),
     ONLINE("Online"),
     /** Fetched from the song's own source: YouTube Music. */
     YOUTUBE_MUSIC("YouTube Music")
@@ -854,9 +858,38 @@ object LyricsRepository {
         OnlineTrackRegistry.trackForId(song.id)?.videoId
             ?.takeIf { it.isNotBlank() }?.let { return it }
         val uri = song.uri
-        if (uri.host == "music.youtube.com") {
-            uri.getQueryParameter("v")?.takeIf { it.isNotBlank() }
-                ?.let { return it }
+        // Watch-page URIs (library display rows, playlist
+        // entries, shared links): Music and plain YouTube
+        // hosts, plus youtu.be short links. A stream URL
+        // (googlevideo) carries no videoId and never matches.
+        when (uri.host) {
+            "music.youtube.com", "youtube.com",
+            "www.youtube.com", "m.youtube.com" -> {
+                uri.getQueryParameter("v")
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { return it }
+            }
+            "youtu.be" -> {
+                uri.lastPathSegment?.takeIf { it.isNotBlank() }
+                    ?.let { return it }
+            }
+        }
+        // Downloaded YouTube Music songs (0.5.97): the file
+        // URI carries no videoId and the registry entry can
+        // be absent (never played online, evicted past its
+        // 500 cap, backup without the registry), which hid
+        // the like/dislike row for a song that plainly is
+        // from YouTube Music. The download store knows the
+        // videoId by the shared OnlineId. Adopted public
+        // files carry a synthetic "local-" id - not a real
+        // videoId, so they stay unrated rather than rating
+        // a made-up id. Device songs never match: their ids
+        // live outside the OnlineId range.
+        if (OnlineId.isOnlineId(song.id)) {
+            DownloadsStore.downloads.value.firstOrNull {
+                !it.videoId.startsWith("local-") &&
+                    OnlineId.idFor(it.videoId) == song.id
+            }?.videoId?.let { return it }
         }
         return null
     }
@@ -929,32 +962,83 @@ object LyricsRepository {
         context: Context,
         song: Song
     ): Result<LyricsResult> {
+        var plainFallback: LyricsResult? = null
         val videoId = videoIdFor(song)
-        if (videoId == null) return fetchFromLrclib(context, song)
-        val fromYouTube = fetchFromYouTubeMusic(context, song)
-        if (fromYouTube.isSuccess) {
-            AppLog.success("Lyrics", "Fetched for ${song.title}")
-            // YouTube Music text has no timings; take timed lines
-            // from LRCLIB when it has them, so the lines can follow.
-            if (fromYouTube.getOrNull()?.isSynced == true) return fromYouTube
-            val timed = fetchFromLrclib(context, song)
-            return if (timed.getOrNull()?.isSynced == true) timed else fromYouTube
+        if (videoId != null) {
+            val fromYouTube = fetchFromYouTubeMusic(context, song)
+            if (fromYouTube.isSuccess) {
+                AppLog.success("Lyrics", "Fetched for ${song.title}")
+                val yt = fromYouTube.getOrNull()
+                if (yt?.isSynced == true) return fromYouTube
+                // Plain YouTube Music text is kept, but synced
+                // lines from the provider chain below win over it.
+                plainFallback = yt
+            } else {
+                val youTubeError = fromYouTube.exceptionOrNull()
+                if (youTubeError is
+                    kotlinx.coroutines.CancellationException
+                ) {
+                    throw youTubeError
+                }
+            }
         }
-        val youTubeError = fromYouTube.exceptionOrNull()
-        // Any source failure: LRCLIB gets its chance.
-        if (youTubeError is kotlinx.coroutines.CancellationException) {
-            throw youTubeError
+        // Internal auto-fallback chain (0.5.77), no provider UI:
+        // LRCLIB -> BetterLyrics -> LyricsPlus -> Paxsenix ->
+        // Lyrics.ovh. First synced result wins; plain text is
+        // only a fallback. Every provider fails silently into
+        // the next, and results are saved on-device (cache).
+        val chain: List<suspend () -> LyricsResult?> = listOf(
+            { fetchFromLrclib(context, song).getOrNull() },
+            { fetchFromBetterLyrics(context, song) },
+            { fetchFromLyricsPlus(context, song) },
+            { fetchFromPaxsenix(context, song) },
+            { fetchFromLyricsOvh(context, song) }
+        )
+        for (provider in chain) {
+            val result = try {
+                provider()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            } ?: continue
+            if (result.isSynced) {
+                AppLog.success(
+                    "Lyrics",
+                    "Fetched from ${result.source.label} " +
+                        "for ${song.title}"
+                )
+                // Only the chosen result is cached (0.5.78):
+                // saving every plain provider answer on the way
+                // poisoned the saved store with a worse source
+                // than the one finally shown.
+                val chosen = if (result.source ==
+                    LyricsSource.LRCLIB ||
+                    result.source == LyricsSource.YOUTUBE_MUSIC
+                ) {
+                    result
+                } else {
+                    saveProviderResult(context, song, result)
+                }
+                return Result.success(chosen)
+            }
+            if (plainFallback == null) plainFallback = result
         }
-        val fromLrclib = fetchFromLrclib(context, song)
-        if (fromLrclib.isSuccess) {
-            AppLog.success("Lyrics", "Fetched from LRCLIB for ${song.title}")
-            return fromLrclib
+        if (plainFallback != null) {
+            val chosen = if (plainFallback.source ==
+                LyricsSource.LRCLIB ||
+                plainFallback.source == LyricsSource.YOUTUBE_MUSIC
+            ) {
+                plainFallback
+            } else {
+                saveProviderResult(context, song, plainFallback)
+            }
+            return Result.success(chosen)
         }
         AppLog.error("Lyrics", "No lyrics found for ${song.title}")
         return Result.failure(
             IllegalStateException(
-                "Neither YouTube Music nor LRCLIB has lyrics " +
-                    "for this song."
+                "No lyrics found online for this song."
             )
         )
     }
@@ -1087,36 +1171,6 @@ object LyricsRepository {
                     }
                 }
             }
-            if (found == null && artist != null) {
-                val ovh = runCatching {
-                    val path = URLEncoder.encode(artist, "UTF-8")
-                        .replace("+", "%20") + "/" +
-                        URLEncoder.encode(
-                            cleanTitleForSearch(song.title), "UTF-8"
-                        ).replace("+", "%20")
-                    val (code, body) =
-                        httpGet("https://api.lyrics.ovh/v1/" + path)
-                    if (code == 200) {
-                        JSONObject(body).optString("lyrics", "")
-                            .takeIf { it.isNotBlank() }
-                    } else {
-                        null
-                    }
-                }.getOrElse { error ->
-                    if (error is kotlinx.coroutines.CancellationException) throw error
-                    null
-                }
-                if (ovh != null) {
-                    val parsed = parseLyricsText(ovh, LyricsSource.ONLINE)
-                    if (parsed != null) {
-                        ensureActive()
-                        return@runCatching saveFetchedLyrics(
-                            context, song, ovh, parsed
-                        )
-                    }
-                }
-            }
-
             val result = found ?: throw IllegalStateException(
                 if (exactInstrumental) {
                     "LRCLIB marks this track as instrumental."
@@ -1164,6 +1218,357 @@ object LyricsRepository {
             }
         )
     }
+
+
+    // ------------------------------------------------- provider chain
+    // 0.5.77 internal auto-fallback providers. No selection UI:
+    // the user just needs lyrics, wherever they come from. Each
+    // returns null on any miss/failure (silent fail-through),
+    // verifies the match where the response carries metadata,
+    // and saves through the same on-device store as LRCLIB.
+
+    private fun knownArtist(song: Song): String? =
+        song.artist.takeUnless {
+            it.isBlank() || it.equals("Unknown artist", ignoreCase = true)
+        }
+
+    /** Save a provider result as LRC/plain text in the saved store. */
+    private fun saveProviderResult(
+        context: Context,
+        song: Song,
+        result: LyricsResult
+    ): LyricsResult {
+        val raw = if (result.isSynced) {
+            result.lines.joinToString("\n") { line ->
+                val ms = line.timeMs ?: 0L
+                val m = ms / 60_000L
+                val s = (ms % 60_000L) / 1_000L
+                val cs = (ms % 1_000L) / 10L
+                String.format(
+                    java.util.Locale.US,
+                    "[%02d:%02d.%02d]%s", m, s, cs, line.text
+                )
+            }
+        } else {
+            result.plainText
+        }
+        return saveFetchedLyrics(context, song, raw, result)
+    }
+
+    /**
+     * BetterLyrics: word-synced TTML, parsed down to line timing
+     * (the lyrics view highlights lines). Cache misses can
+     * answer 401 when the server enforces keys - that is a miss,
+     * never a blocker.
+     */
+    private suspend fun fetchFromBetterLyrics(
+        context: Context,
+        song: Song
+    ): LyricsResult? = withContext(Dispatchers.IO) {
+        val artist = knownArtist(song) ?: return@withContext null
+        val params = mutableListOf(
+            "s" to cleanTitleForSearch(song.title),
+            "a" to artist
+        )
+        if (song.album.isNotBlank()) params.add("al" to song.album)
+        val durationSeconds = song.durationMs / 1000L
+        if (durationSeconds > 0) {
+            params.add("d" to durationSeconds.toString())
+        }
+        val (code, body) = httpGet(
+            "https://api.betterlyrics.org/getLyrics?" +
+                encodeParams(params),
+            connectTimeoutMs = 8_000, readTimeoutMs = 10_000
+        )
+        if (code != 200) return@withContext null
+        val parsed = parseTtmlLyrics(
+            unwrapLyricsBody(body), LyricsSource.BETTER_LYRICS
+        ) ?: return@withContext null
+        ensureActive()
+        parsed
+    }
+
+    /** LyricsPlus aggregator: word/line timing, shape-tolerant. */
+    private suspend fun fetchFromLyricsPlus(
+        context: Context,
+        song: Song
+    ): LyricsResult? = withContext(Dispatchers.IO) {
+        val artist = knownArtist(song) ?: return@withContext null
+        val params = listOf(
+            "title" to cleanTitleForSearch(song.title),
+            "artist" to artist
+        )
+        val (code, body) = httpGet(
+            "https://lyricsplus.prjktla.my.id/v2/lyrics/get?" +
+                encodeParams(params),
+            connectTimeoutMs = 8_000, readTimeoutMs = 10_000
+        )
+        if (code != 200) return@withContext null
+        val parsed = parseLyricsPlusBody(body)
+            ?: return@withContext null
+        ensureActive()
+        parsed
+    }
+
+    private fun parseLyricsPlusBody(body: String): LyricsResult? {
+        val trimmed = body.removePrefix("\uFEFF").trim()
+        if (trimmed.startsWith("<")) {
+            return parseTtmlLyrics(trimmed, LyricsSource.LYRICS_PLUS)
+        }
+        val root = runCatching { JSONObject(trimmed) }.getOrNull()
+            ?: return parseLyricsText(trimmed, LyricsSource.LYRICS_PLUS)
+        // String fields first (LRC / TTML / plain).
+        for (key in listOf(
+            "syncedLyrics", "ttml", "lyrics", "plainLyrics", "text"
+        )) {
+            val value = root.optString(key, "")
+            if (value.isNotBlank() && value != "null") {
+                val parsed = if (value.trimStart().startsWith("<")) {
+                    parseTtmlLyrics(value, LyricsSource.LYRICS_PLUS)
+                } else {
+                    parseLyricsText(value, LyricsSource.LYRICS_PLUS)
+                }
+                if (parsed != null) return parsed
+            }
+        }
+        // Timed line arrays under a few known key shapes.
+        val arrays = listOfNotNull(
+            root.optJSONArray("lyrics"),
+            root.optJSONArray("lines"),
+            root.optJSONObject("data")?.optJSONArray("lyrics"),
+            root.optJSONObject("data")?.optJSONArray("lines")
+        )
+        for (array in arrays) {
+            val lines = ArrayList<LyricLine>()
+            for (i in 0 until array.length()) {
+                val item = array.optJSONObject(i) ?: continue
+                val text = listOf("text", "line", "lyric")
+                    .firstNotNullOfOrNull { key ->
+                        item.optString(key, "")
+                            .takeIf { it.isNotBlank() }
+                    } ?: continue
+                val timeMs = listOf(
+                    "timeMs", "startMs", "time", "start", "begin"
+                ).firstNotNullOfOrNull { key ->
+                    if (!item.has(key)) {
+                        null
+                    } else {
+                        val raw = item.optDouble(key, -1.0)
+                        when {
+                            raw < 0 -> null
+                            key.endsWith("Ms") -> raw.toLong()
+                            // Seconds (float) vs milliseconds.
+                            raw < 10_000.0 -> (raw * 1000.0).toLong()
+                            else -> raw.toLong()
+                        }
+                    }
+                }
+                lines.add(LyricLine(timeMs, text.trim()))
+            }
+            if (lines.any { it.text.isNotBlank() }) {
+                val synced = lines.any { it.timeMs != null }
+                return LyricsResult(
+                    if (synced) {
+                        lines.filter { it.timeMs != null }
+                            .sortedBy { it.timeMs ?: 0L }
+                    } else {
+                        lines
+                    },
+                    LyricsSource.LYRICS_PLUS
+                )
+            }
+        }
+        return null
+    }
+
+    /**
+     * Paxsenix (Apple Music lyrics): iTunes Search resolves the
+     * song to an Apple track id (strict title/artist/duration
+     * match), then the no-auth lyrics endpoint returns TTML/LRC.
+     * Known slow on a cold lookup, so short timeouts and
+     * skip-on-fail: lyrics must never hang on this provider.
+     */
+    private suspend fun fetchFromPaxsenix(
+        context: Context,
+        song: Song
+    ): LyricsResult? = withContext(Dispatchers.IO) {
+        val artist = knownArtist(song) ?: return@withContext null
+        val term = "$artist ${cleanTitleForSearch(song.title)}"
+        val searchParams = listOf(
+            "term" to term, "entity" to "song", "limit" to "5"
+        )
+        val (searchCode, searchBody) = httpGet(
+            "https://itunes.apple.com/search?" +
+                encodeParams(searchParams),
+            connectTimeoutMs = 6_000, readTimeoutMs = 8_000
+        )
+        if (searchCode != 200) return@withContext null
+        val results = JSONObject(searchBody)
+            .optJSONArray("results") ?: return@withContext null
+        val wantedTitle = normalizeForMatch(song.title)
+        val wantedArtist = normalizeForMatch(artist)
+        var trackId: Long? = null
+        for (i in 0 until results.length()) {
+            val item = results.optJSONObject(i) ?: continue
+            val titleMatch = normalizedMatch(
+                normalizeForMatch(item.optString("trackName", "")),
+                wantedTitle
+            )
+            val artistMatch = normalizedMatch(
+                normalizeForMatch(item.optString("artistName", "")),
+                wantedArtist
+            )
+            if (titleMatch == 0 || artistMatch == 0) continue
+            val itemDurationMs = item.optLong("trackTimeMillis", 0L)
+            if (song.durationMs > 0 && itemDurationMs > 0 &&
+                kotlin.math.abs(itemDurationMs - song.durationMs) >
+                10_000L
+            ) {
+                continue
+            }
+            trackId = item.optLong("trackId", 0L)
+                .takeIf { it > 0L }
+            if (trackId != null) break
+        }
+        val id = trackId ?: return@withContext null
+        val (code, body) = httpGet(
+            "https://lyrics.paxsenix.org/apple-music/lyrics?id=$id",
+            connectTimeoutMs = 6_000, readTimeoutMs = 8_000
+        )
+        if (code != 200) return@withContext null
+        val unwrapped = unwrapLyricsBody(body)
+        val parsed = if (unwrapped.trimStart().startsWith("<")) {
+            parseTtmlLyrics(unwrapped, LyricsSource.PAXSENIX)
+        } else {
+            parseLyricsText(unwrapped, LyricsSource.PAXSENIX)
+        } ?: return@withContext null
+        ensureActive()
+        parsed
+    }
+
+    /** Lyrics.ovh: plain text only, last resort. */
+    private suspend fun fetchFromLyricsOvh(
+        context: Context,
+        song: Song
+    ): LyricsResult? = withContext(Dispatchers.IO) {
+        val artist = knownArtist(song) ?: return@withContext null
+        val path = URLEncoder.encode(artist, "UTF-8")
+            .replace("+", "%20") + "/" +
+            URLEncoder.encode(
+                cleanTitleForSearch(song.title), "UTF-8"
+            ).replace("+", "%20")
+        val (code, body) = httpGet(
+            "https://api.lyrics.ovh/v1/" + path,
+            connectTimeoutMs = 8_000, readTimeoutMs = 10_000
+        )
+        if (code != 200) return@withContext null
+        val text = JSONObject(body).optString("lyrics", "")
+            .takeIf { it.isNotBlank() } ?: return@withContext null
+        val parsed = parseLyricsText(text, LyricsSource.LYRICS_OVH)
+            ?: return@withContext null
+        ensureActive()
+        parsed
+    }
+
+    /**
+     * Some providers wrap TTML/LRC in a JSON envelope (and/or a
+     * BOM). Unwrap to the raw lyrics text.
+     */
+    private fun unwrapLyricsBody(body: String): String {
+        val trimmed = body.removePrefix("\uFEFF").trim()
+        if (!trimmed.startsWith("{")) return trimmed
+        val root = runCatching { JSONObject(trimmed) }.getOrNull()
+            ?: return trimmed
+        for (key in listOf(
+            "ttml", "lyrics", "syncedLyrics", "data", "text",
+            "content"
+        )) {
+            val value = root.opt(key)
+            if (value is String && value.isNotBlank()) return value
+            if (value is JSONObject) {
+                for (inner in listOf(
+                    "ttml", "lyrics", "syncedLyrics", "text"
+                )) {
+                    val innerValue = value.optString(inner, "")
+                    if (innerValue.isNotBlank()) return innerValue
+                }
+            }
+        }
+        return trimmed
+    }
+
+    /**
+     * TTML -> line-timed lyrics. Word/syllable spans inside a
+     * line are flattened to the line text; the line begin time
+     * drives highlighting.
+     */
+    private fun parseTtmlLyrics(
+        ttml: String,
+        source: LyricsSource
+    ): LyricsResult? {
+        val paragraph = Regex(
+            """<p\b([^>]*)>(.*?)</p>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        )
+        val beginAttr = Regex(
+            """begin\s*=\s*"([^"]+)"""", RegexOption.IGNORE_CASE
+        )
+        val lines = ArrayList<LyricLine>()
+        for (match in paragraph.findAll(ttml)) {
+            val begin = beginAttr.find(match.groupValues[1])
+                ?.groupValues?.getOrNull(1)
+                ?: beginAttr.find(match.groupValues[2])
+                    ?.groupValues?.getOrNull(1)
+                ?: continue
+            val timeMs = parseTtmlTimeMs(begin) ?: continue
+            val text = unescapeXml(
+                match.groupValues[2]
+                    .replace(Regex("""<br\s*/?>"""), " ")
+                    .replace(Regex("""<[^>]+>"""), "")
+            ).replace(Regex("""\s+"""), " ").trim()
+            if (text.isNotBlank()) lines.add(LyricLine(timeMs, text))
+        }
+        if (lines.isEmpty()) return null
+        return LyricsResult(
+            lines.sortedBy { it.timeMs ?: 0L }, source
+        )
+    }
+
+    /** TTML clock: hh:mm:ss.fff, mm:ss.fff, ss.fff, 12.3s, 1m2.5s. */
+    private fun parseTtmlTimeMs(value: String): Long? {
+        val v = value.trim()
+        Regex("""^(?:(\d+)m)?([\d.]+)s$""").matchEntire(v)?.let { m ->
+            val minutes = m.groupValues[1].toLongOrNull() ?: 0L
+            val seconds = m.groupValues[2].toDoubleOrNull()
+                ?: return null
+            return minutes * 60_000L + (seconds * 1000.0).toLong()
+        }
+        val parts = v.split(":")
+        if (parts.size !in 1..3) return null
+        var totalMs = 0L
+        for ((index, part) in parts.withIndex()) {
+            val isLast = index == parts.lastIndex
+            val number = part.toDoubleOrNull() ?: return null
+            totalMs += when {
+                isLast -> (number * 1000.0).toLong()
+                parts.size - index == 3 ->
+                    (number * 3_600_000.0).toLong()
+                else -> (number * 60_000.0).toLong()
+            }
+        }
+        return totalMs
+    }
+
+    private fun unescapeXml(text: String): String = text
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace(Regex("""&#(\d+);""")) { m ->
+            m.groupValues[1].toIntOrNull()
+                ?.let { it.toChar().toString() } ?: ""
+        }
+        .replace("&amp;", "&")
 
     private fun lyricsField(item: JSONObject, key: String): Boolean =
         item.optString(key, "").let { it.isNotBlank() && it != "null" }
@@ -1333,11 +1738,15 @@ object LyricsRepository {
         return out.toByteArray()
     }
 
-    private fun httpGet(url: String): Pair<Int, String> {
+    private fun httpGet(
+        url: String,
+        connectTimeoutMs: Int = 10_000,
+        readTimeoutMs: Int = 15_000
+    ): Pair<Int, String> {
         val connection = URL(url).openConnection() as HttpURLConnection
         try {
-            connection.connectTimeout = 10_000
-            connection.readTimeout = 15_000
+            connection.connectTimeout = connectTimeoutMs
+            connection.readTimeout = readTimeoutMs
             connection.requestMethod = "GET"
             connection.setRequestProperty(
                 "User-Agent", "Hibiki Android music player"

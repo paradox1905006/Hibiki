@@ -401,6 +401,13 @@ object EqualizerManager {
 
     private var prefs: HibikiPrefs? = null
 
+    /** Re-read EQ prefs after a backup restore (0.5.78). */
+    fun reload(context: Context) {
+        prefs = null
+        baseline = null
+        init(context)
+    }
+
     fun init(context: Context) {
         if (prefs != null) return
         prefs = HibikiPrefs(context.applicationContext)

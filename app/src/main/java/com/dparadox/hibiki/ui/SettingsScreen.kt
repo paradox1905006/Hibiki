@@ -1,6 +1,8 @@
 package com.dparadox.hibiki.ui
 
+import android.app.Activity
 import android.app.NotificationManager
+import android.content.ContextWrapper
 import android.content.ComponentName
 import android.os.Build
 import android.content.Context
@@ -36,6 +38,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CreateNewFolder
@@ -60,6 +63,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -81,13 +85,18 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
+import com.dparadox.hibiki.data.BackupException
+import com.dparadox.hibiki.data.BackupInfo
 import com.dparadox.hibiki.data.CompanionChoice
+import com.dparadox.hibiki.data.HibikiBackup
+import com.dparadox.hibiki.data.ParsedBackup
 import com.dparadox.hibiki.data.CompanionStore
 import com.dparadox.hibiki.data.WaifuThemeStore
 import com.dparadox.hibiki.data.HibikiPrefs
 import com.dparadox.hibiki.data.LibraryMode
 import com.dparadox.hibiki.data.LibrarySettingsStore
 import com.dparadox.hibiki.data.libraryFolderDisplayPath
+import com.dparadox.hibiki.data.DesignIdentity
 import com.dparadox.hibiki.data.ThemeMode
 import com.dparadox.hibiki.data.ThemeSettingsStore
 import com.dparadox.hibiki.data.UpdateChecker
@@ -119,7 +128,7 @@ import java.util.Locale
  * Updates, About.
  */
 private enum class SettingsPage {
-    ROOT, COMPANION, STATS, APPEARANCE, VISUALIZER, LOCK, WIDGETS, LIBRARY, UPDATES, LOGS, ABOUT
+    ROOT, COMPANION, STATS, APPEARANCE, VISUALIZER, LOCK, WIDGETS, LIBRARY, BACKUP, UPDATES, LOGS, ABOUT
 }
 
 private data class SettingsCategory(
@@ -140,7 +149,7 @@ private val settingsCategories = listOf(
     ),
     SettingsCategory(
         SettingsPage.APPEARANCE, "Appearance",
-        "Light/Dark/AMOLED, Liquid Glass", Icons.Filled.Palette
+        "Design identity, Light/Dark/AMOLED", Icons.Filled.Palette
     ),
     SettingsCategory(
         SettingsPage.VISUALIZER, "Visualizer",
@@ -159,6 +168,10 @@ private val settingsCategories = listOf(
         "Folders and library source", Icons.Filled.LibraryMusic
     ),
     SettingsCategory(
+        SettingsPage.BACKUP, "Backup",
+        "Export or import settings and data", Icons.Filled.Lock
+    ),
+    SettingsCategory(
         SettingsPage.UPDATES, "Updates",
         "Check for updates", Icons.Filled.SystemUpdate
     ),
@@ -171,6 +184,29 @@ private val settingsCategories = listOf(
         "Version, terms and links", Icons.Filled.Info
     )
 )
+
+/**
+ * Switching design identity (0.5.87) recreates the activity,
+ * so the whole UI - home, library, player, nav - changes to
+ * the other layout cleanly in one go and feels like opening a
+ * different app, instead of half the screens keeping the old
+ * arrangement. The identity is already persisted by
+ * ThemeSettingsStore.update before this runs, so the
+ * recreated activity reads the new look. Re-picking the
+ * identity that is already active does nothing.
+ */
+private fun recreateIfIdentityChanged(
+    context: Context,
+    old: DesignIdentity,
+    new: DesignIdentity
+) {
+    if (old == new) return
+    var ctx: Context? = context
+    while (ctx is ContextWrapper && ctx !is Activity) {
+        ctx = ctx.baseContext
+    }
+    (ctx as? Activity)?.recreate()
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -321,6 +357,7 @@ private fun SettingsSubPage(
             SettingsPage.LOCK -> LockScreenToggle()
             SettingsPage.WIDGETS -> WidgetSettingsSection()
             SettingsPage.LIBRARY -> LibrarySettingsSection()
+            SettingsPage.BACKUP -> BackupSettingsSection()
             SettingsPage.UPDATES -> UpdateSettingsSection()
             SettingsPage.LOGS -> LogsSettingsSection()
             SettingsPage.ABOUT -> AboutSettingsSection()
@@ -345,6 +382,132 @@ private fun AppearanceSettingsSection() {
             .liquidGlass(RoundedCornerShape(22.dp))
     ) {
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Text(
+                text = "Design identity",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "One complete look for the whole app. " +
+                    "Waifu Theme uses the Hibiki Main layout " +
+                    "with the companion signature over it.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(10.dp))
+            // Three identities, like VaultX's multiple
+            // identities: Waifu signature, Hibiki Main, and
+            // Blazify (0.5.87), a completely different layout
+            // structure inspired by the Blazify player.
+            val identities = listOf(
+                Triple(
+                    DesignIdentity.WAIFU, "Waifu Theme",
+                    "Hibiki Main layout with companion " +
+                        "colours, pose background, character " +
+                        "logos and face greetings over it - " +
+                        "Hibiki's signature."
+                ),
+                Triple(
+                    DesignIdentity.MAIN, "Hibiki Main",
+                    "Sakura-pink and plum: swipe Quick " +
+                        "picks, Made for you rows, ring " +
+                        "player and a floating pill nav. " +
+                        "No waifu theme."
+                ),
+                Triple(
+                    DesignIdentity.BLAZIFY, "Blazify",
+                    "A different app layout: greeting-card " +
+                        "home, Quick picks list, flat bottom " +
+                        "nav and a ring player. No waifu art. " +
+                        "Switching restarts the app screen."
+                )
+            )
+            identities.forEach { (identity, title, subtitle) ->
+                val selected = theme.identity == identity
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(
+                            if (selected) {
+                                MaterialTheme.colorScheme
+                                    .primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme
+                                    .surfaceVariant.copy(
+                                        alpha = if (
+                                            theme.identity ==
+                                                DesignIdentity.BLAZIFY
+                                        ) 1f else 0.45f
+                                    )
+                            }
+                        )
+                        .border(
+                            width = if (selected) 2.dp else 1.dp,
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant
+                            },
+                            shape = RoundedCornerShape(16.dp)
+                        )
+                        .clickable {
+                            val previousIdentity = theme.identity
+                            ThemeSettingsStore.update(
+                                context,
+                                theme.copy(identity = identity)
+                            )
+                            recreateIfIdentityChanged(
+                                context, previousIdentity, identity
+                            )
+                        }
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    // Paired on-colours (0.5.83): the selected
+                    // row sits on primaryContainer, so its text
+                    // must be onPrimaryContainer - with Material
+                    // You light that container is pale and the
+                    // old inherited white text was unreadable.
+                    val rowTitleColor = if (selected) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    }
+                    val rowSubtitleColor = if (selected) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                            .copy(alpha = 0.85f)
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = if (selected) {
+                                FontWeight.Bold
+                            } else {
+                                FontWeight.SemiBold
+                            },
+                            color = rowTitleColor
+                        )
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = rowSubtitleColor
+                        )
+                    }
+                    if (selected) {
+                        Icon(
+                            Icons.Filled.Check,
+                            contentDescription = "Selected",
+                            tint = rowTitleColor
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            Spacer(Modifier.height(6.dp))
             Text(
                 text = "Theme",
                 style = MaterialTheme.typography.titleSmall,
@@ -398,7 +561,8 @@ private fun AppearanceSettingsSection() {
                     )
                     Text(
                         text = "Translucent glassy cards with a soft " +
-                            "animated sheen. Works with Dark and AMOLED.",
+                        "animated sheen. Works with Dark " +
+                        "and AMOLED.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -412,8 +576,451 @@ private fun AppearanceSettingsSection() {
                     }
                 )
             }
+            Spacer(Modifier.height(14.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Material You colours",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Use your wallpaper colours " +
+                            "(Android 12+). Applies in Hibiki " +
+                            "Main (warmed into its sakura " +
+                            "accent) and Blazify (warmed into " +
+                            "its ember accent); never in " +
+                            "Waifu Theme.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = theme.materialYou,
+                    onCheckedChange = {
+                        ThemeSettingsStore.update(
+                            context, theme.copy(materialYou = it)
+                        )
+                    }
+                )
+            }
         }
     }
+}
+
+/**
+ * Backup export / import (0.5.77). Two export types: without
+ * login (plain file, fresh sign-in after restore) and with
+ * login details (password-encrypted, contains account access).
+ * Import validates first and always confirms the overwrite.
+ */
+@Composable
+private fun BackupSettingsSection() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var pendingExport by remember { mutableStateOf<ByteArray?>(null) }
+    var showExportPassword by remember { mutableStateOf(false) }
+    var importBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var importInfo by remember { mutableStateOf<BackupInfo?>(null) }
+    var parsedImport by remember { mutableStateOf<ParsedBackup?>(null) }
+    var showImportPassword by remember { mutableStateOf(false) }
+
+    fun toast(message: String) {
+        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+    }
+
+    val createDocument = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(
+            "application/octet-stream"
+        )
+    ) { uri ->
+        val bytes = pendingExport
+        pendingExport = null
+        if (uri == null || bytes == null) return@rememberLauncherForActivityResult
+        busy = true
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    context.contentResolver.openOutputStream(uri)
+                        ?.use { it.write(bytes) } != null
+                } catch (e: Exception) {
+                    false
+                }
+            }
+            busy = false
+            toast(
+                if (ok) "Backup saved." else "Could not save the backup."
+            )
+        }
+    }
+
+    fun startExport(includeLogin: Boolean, password: String?) {
+        busy = true
+        scope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) {
+                    HibikiBackup.export(context, includeLogin, password)
+                }
+                pendingExport = bytes
+                busy = false
+                createDocument.launch(
+                    if (includeLogin) {
+                        "hibiki-backup-with-login.hbk"
+                    } else {
+                        "hibiki-backup.hbk"
+                    }
+                )
+            } catch (e: Exception) {
+                busy = false
+                toast("Could not create the backup.")
+            }
+        }
+    }
+
+    val openDocument = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy = true
+        scope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)
+                        ?.use { input ->
+                            val out = java.io.ByteArrayOutputStream()
+                            val buffer = ByteArray(8192)
+                            var total = 0
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                total += read
+                                if (total > 64 * 1024 * 1024) {
+                                    throw BackupException(
+                                        "That file is not a Hibiki backup."
+                                    )
+                                }
+                                out.write(buffer, 0, read)
+                            }
+                            out.toByteArray()
+                        }
+                } ?: throw BackupException(
+                    "Could not read that file."
+                )
+                val info = withContext(Dispatchers.IO) {
+                    HibikiBackup.inspect(bytes)
+                }
+                importBytes = bytes
+                importInfo = info
+                busy = false
+                if (info.encrypted) {
+                    showImportPassword = true
+                } else {
+                    parsedImport = withContext(Dispatchers.IO) {
+                        HibikiBackup.parse(bytes, null)
+                    }
+                }
+            } catch (e: BackupException) {
+                busy = false
+                toast(e.message ?: "That file is not a Hibiki backup.")
+            } catch (e: Exception) {
+                busy = false
+                toast("Could not read that file.")
+            }
+        }
+    }
+
+    if (showExportPassword) {
+        BackupPasswordDialog(
+            title = "Backup with login details",
+            body = "This backup contains your YouTube Music " +
+                "sign-in. Anyone with this file and its password " +
+                "can access your account. The file is encrypted " +
+                "with the password you set here - keep both safe, " +
+                "and never share them.",
+            confirmLabel = "Export",
+            requireConfirm = true,
+            onDismiss = { showExportPassword = false },
+            onConfirm = { password ->
+                showExportPassword = false
+                startExport(includeLogin = true, password = password)
+            }
+        )
+    }
+    if (showImportPassword) {
+        BackupPasswordDialog(
+            title = "Encrypted backup",
+            body = "This backup contains login details and is " +
+                "encrypted. Enter the password it was created with.",
+            confirmLabel = "Unlock",
+            requireConfirm = false,
+            onDismiss = {
+                showImportPassword = false
+                importBytes = null
+                importInfo = null
+            },
+            onConfirm = { password ->
+                showImportPassword = false
+                val bytes = importBytes
+                if (bytes != null) {
+                    busy = true
+                    scope.launch {
+                        try {
+                            parsedImport = withContext(Dispatchers.IO) {
+                                HibikiBackup.parse(bytes, password)
+                            }
+                        } catch (e: BackupException) {
+                            toast(
+                                e.message
+                                    ?: "Wrong password, or the " +
+                                    "backup file is damaged."
+                            )
+                            // Keep the picked file (0.5.78):
+                            // a typo must not force re-picking.
+                            showImportPassword = true
+                        } finally {
+                            busy = false
+                        }
+                    }
+                }
+            }
+        )
+    }
+    val parsed = parsedImport
+    val info = importInfo
+    if (parsed != null && info != null) {
+        val dateText = if (info.createdAtMs > 0) {
+            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+                .format(Date(info.createdAtMs))
+        } else {
+            "unknown date"
+        }
+        AlertDialog(
+            onDismissRequest = {
+                parsedImport = null
+                importBytes = null
+                importInfo = null
+            },
+            title = { Text("Restore this backup?") },
+            text = {
+                Text(
+                    "Backup from Hibiki " +
+                        info.appVersion.ifBlank { "?" } +
+                        ", created $dateText.\n\n" +
+                        "Your current settings, stats, history " +
+                        "and playlists will be replaced.\n\n" +
+                        if (info.includesLogin) {
+                            "The backed-up YouTube Music sign-in " +
+                                "will be restored too."
+                        } else {
+                            "This backup has no login details. " +
+                                "You will be signed out and need " +
+                                "to sign in again."
+                        }
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    parsedImport = null
+                    busy = true
+                    scope.launch {
+                        try {
+                            val identityBeforeRestore =
+                                ThemeSettingsStore.settings.value
+                                    .identity
+                            withContext(Dispatchers.IO) {
+                                HibikiBackup.restore(context, parsed)
+                            }
+                            ThumbnailModeStore.read(context)
+                            // A restored identity that differs
+                            // from the current one restarts the
+                            // screen like a manual switch, so
+                            // no screen keeps the old layout. An
+                            // older backup naming the removed
+                            // third identity restores as Blazify
+                            // (see HibikiPrefs.designIdentity).
+                            recreateIfIdentityChanged(
+                                context,
+                                identityBeforeRestore,
+                                ThemeSettingsStore.settings.value
+                                    .identity
+                            )
+                            toast(
+                                if (info.includesLogin) {
+                                    "Backup restored."
+                                } else {
+                                    "Backup restored. Sign in " +
+                                        "again in Online."
+                                }
+                            )
+                        } catch (e: BackupException) {
+                            toast(
+                                e.message ?: "Restore failed. " +
+                                    "Your previous data was kept."
+                            )
+                        } catch (e: Exception) {
+                            toast(
+                                "Restore failed. Your previous " +
+                                    "data was kept."
+                            )
+                        } finally {
+                            busy = false
+                            importBytes = null
+                            importInfo = null
+                        }
+                    }
+                }) { Text("Restore") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    parsedImport = null
+                    importBytes = null
+                    importInfo = null
+                }) { Text("Cancel") }
+            }
+        )
+    }
+
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = glassCardColor(
+                MaterialTheme.colorScheme.surfaceVariant
+                    .copy(alpha = 0.55f)
+            )
+        ),
+        modifier = Modifier.fillMaxWidth()
+            .liquidGlass(RoundedCornerShape(22.dp))
+    ) {
+        Column(
+            modifier = Modifier.padding(
+                horizontal = 16.dp, vertical = 14.dp
+            )
+        ) {
+            Text(
+                text = "Export backup",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "Settings, stats, history, playlists, " +
+                    "favourites and saved lyrics. Downloaded " +
+                    "song files stay on the device " +
+                    "(Download/Hibiki) and are not in the backup.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(12.dp))
+            Button(
+                onClick = { startExport(false, null) },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Export without login")
+            }
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = { showExportPassword = true },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Export with login details (encrypted)")
+            }
+            Spacer(Modifier.height(20.dp))
+            Text(
+                text = "Import backup",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "Restoring replaces your current data. " +
+                    "You will see what the backup contains " +
+                    "and confirm before anything changes.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(12.dp))
+            Button(
+                onClick = {
+                    openDocument.launch(arrayOf("*/*"))
+                },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (busy) "Working..." else "Import backup")
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackupPasswordDialog(
+    title: String,
+    body: String,
+    confirmLabel: String,
+    requireConfirm: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var password by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf("") }
+    val valid = password.length >= 8 &&
+        (!requireConfirm || password == confirm)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column {
+                Text(
+                    text = body,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Password (at least 8 characters)") },
+                    singleLine = true,
+                    visualTransformation =
+                        androidx.compose.ui.text.input
+                            .PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (requireConfirm) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = confirm,
+                        onValueChange = { confirm = it },
+                        label = { Text("Confirm password") },
+                        singleLine = true,
+                        visualTransformation =
+                            androidx.compose.ui.text.input
+                                .PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (confirm.isNotEmpty() && password != confirm) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Passwords do not match.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(password) },
+                enabled = valid
+            ) { Text(confirmLabel) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }
 
 @Composable
@@ -455,6 +1062,43 @@ private fun AboutSettingsSection() {
                     "updates, and for the optional Online " +
                     "(YouTube Music) section, which can sign in " +
                     "with your Google account in-app.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Design inspiration: the Blazify identity " +
+                    "is inspired by Blazify " +
+                    "(github.com/rajendra7169/blazify), " +
+                    "implemented Hibiki's own way.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Design inspiration: Hibiki Main's " +
+                    "Online home and player patterns " +
+                    "(shelf headers, chip row, Quick picks " +
+                    "cards, search suggestions) are inspired " +
+                    "by Metrolist " +
+                    "(github.com/MetrolistGroup/Metrolist, " +
+                    "GPL-3.0), implemented Hibiki's own way; " +
+                    "no Metrolist source code was copied.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Like / dislike counts: YouTube " +
+                    "does not publish a dislike count, so " +
+                    "the count beside the dislike thumb " +
+                    "(and the like count when YouTube's " +
+                    "own answer carries none) comes from " +
+                    "Return YouTube Dislike " +
+                    "(returnyoutubedislike.com) - only " +
+                    "the video ID is sent, never your " +
+                    "account. Turn it off in Settings > " +
+                    "Library.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -650,7 +1294,10 @@ private fun CompanionSettingsSection() {
     ) {
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                CompanionFace(character = current, size = 72.dp, animated = true)
+                CompanionFace(
+                    character = current, size = 72.dp,
+                    animated = true, forceCharacter = true
+                )
                 Spacer(Modifier.width(14.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -739,7 +1386,8 @@ private fun CompanionSettingsSection() {
                             CompanionFace(
                                 character = character,
                                 size = 52.dp,
-                                ringWidth = if (selected) 2.dp else 1.dp
+                                ringWidth = if (selected) 2.dp else 1.dp,
+                                forceCharacter = true
                             )
                             Spacer(Modifier.height(6.dp))
                             Text(
@@ -782,6 +1430,7 @@ private fun WaifuThemeControls(currentName: String) {
     val context = LocalContext.current
     LaunchedEffect(Unit) { WaifuThemeStore.init(context) }
     val waifu by WaifuThemeStore.state.collectAsState()
+    val theme by ThemeSettingsStore.settings.collectAsState()
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -801,7 +1450,26 @@ private fun WaifuThemeControls(currentName: String) {
         }
         Switch(
             checked = waifu.enabled,
-            onCheckedChange = { WaifuThemeStore.setEnabled(context, it) }
+            onCheckedChange = { enabled ->
+                // The toggle and the design identity are one
+                // truth (0.5.81): on = Waifu identity, off =
+                // Hibiki Main. Blazify is picked in Appearance.
+                // Like every identity switch, this recreates
+                // the activity (0.5.87).
+                val previousIdentity = theme.identity
+                val nextIdentity = if (enabled) {
+                    DesignIdentity.WAIFU
+                } else {
+                    DesignIdentity.MAIN
+                }
+                ThemeSettingsStore.update(
+                    context,
+                    theme.copy(identity = nextIdentity)
+                )
+                recreateIfIdentityChanged(
+                    context, previousIdentity, nextIdentity
+                )
+            }
         )
     }
     if (waifu.enabled) {
@@ -1330,6 +1998,36 @@ fun VisualizerSettingsSection() {
                 },
                 valueRange = 0.4f..2f
             )
+            Text(
+                text = "Opacity \u00b7 " +
+                        "${(settings.opacity * 100).roundToInt()}%",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Slider(
+                value = settings.opacity,
+                onValueChange = {
+                    VisualizerSettingsStore.update(
+                        context, settings.copy(opacity = it)
+                    )
+                },
+                valueRange = 0.1f..1f
+            )
+            Text(
+                text = "Thickness \u00b7 " +
+                        "${(settings.thickness * 100).roundToInt()}%",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Slider(
+                value = settings.thickness,
+                onValueChange = {
+                    VisualizerSettingsStore.update(
+                        context, settings.copy(thickness = it)
+                    )
+                },
+                valueRange = 0.4f..1.8f
+            )
 
             Spacer(Modifier.height(8.dp))
             var showOverlayExplain by remember { mutableStateOf(false) }
@@ -1795,6 +2493,53 @@ fun LibrarySettingsSection() {
         }
     }
     Spacer(Modifier.height(14.dp))
+    // Endless autoplay (0.5.77).
+    var autoplay by remember {
+        mutableStateOf(HibikiPrefs(context).autoplayEnabled())
+    }
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = glassCardColor(
+                MaterialTheme.colorScheme.surfaceVariant
+                    .copy(alpha = 0.55f)
+            )
+        ),
+        modifier = Modifier.fillMaxWidth()
+            .liquidGlass(RoundedCornerShape(22.dp))
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(
+                horizontal = 16.dp, vertical = 14.dp
+            )
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Autoplay related songs",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "When your queue or playlist ends, " +
+                        "keep playing related songs until you " +
+                        "stop. Repeat and the sleep timer " +
+                        "still win over autoplay.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = autoplay,
+                onCheckedChange = {
+                    autoplay = it
+                    HibikiPrefs(context).setAutoplayEnabled(it)
+                }
+            )
+        }
+    }
+    Spacer(Modifier.height(14.dp))
     // JioSaavn last-resort fallback (0.5.74).
     var jioSaavnFallback by remember {
         mutableStateOf(
@@ -1839,6 +2584,61 @@ fun LibrarySettingsSection() {
                     jioSaavnFallback = it
                     HibikiPrefs(context)
                         .setJioSaavnFallbackEnabled(it)
+                }
+            )
+        }
+    }
+    Spacer(Modifier.height(14.dp))
+    // Return YouTube Dislike counts (0.5.93).
+    var returnYouTubeDislike by remember {
+        mutableStateOf(
+            HibikiPrefs(context)
+                .returnYouTubeDislikeEnabled()
+        )
+    }
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = glassCardColor(
+                MaterialTheme.colorScheme.surfaceVariant
+                    .copy(alpha = 0.55f)
+            )
+        ),
+        modifier = Modifier.fillMaxWidth()
+            .liquidGlass(RoundedCornerShape(22.dp))
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(
+                horizontal = 16.dp, vertical = 14.dp
+            )
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Dislike counts " +
+                        "(Return YouTube Dislike)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "YouTube does not publish a " +
+                        "dislike count. Show the estimate " +
+                        "from Return YouTube Dislike " +
+                        "beside the thumbs instead (only " +
+                        "the video ID is sent). Off: " +
+                        "counts come from YouTube only, " +
+                        "so the dislike side stays hidden.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = returnYouTubeDislike,
+                onCheckedChange = {
+                    returnYouTubeDislike = it
+                    HibikiPrefs(context)
+                        .setReturnYouTubeDislikeEnabled(it)
                 }
             )
         }

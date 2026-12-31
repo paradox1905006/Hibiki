@@ -746,11 +746,21 @@ object InnertubeClient {
         // five sequential clients, was the 30–40 s tap-to-play.
         // Browse / search / lyrics keep the patient defaults.
         connectTimeoutMs: Int = 10_000,
-        readTimeoutMs: Int = 15_000
+        readTimeoutMs: Int = 15_000,
+        // 0.5.93: the like-count fallback asks the plain
+        // YouTube WEB client (www.youtube.com) instead of
+        // YouTube Music. Defaults keep every existing call
+        // byte-identical; sendAuth=false keeps the account
+        // cookie / SAPISIDHASH off that request entirely.
+        baseUrl: String = BASE_URL,
+        apiKey: String = API_KEY,
+        origin: String = "https://music.youtube.com",
+        sendAuth: Boolean = true,
+        clientNameHeader: String? = null
     ): PostOutcome {
         var connection: HttpURLConnection? = null
         return try {
-            val url = URL("$BASE_URL$endpoint?key=$API_KEY")
+            val url = URL("$baseUrl$endpoint?key=$apiKey")
             connection = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = connectTimeoutMs
@@ -758,16 +768,19 @@ object InnertubeClient {
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("User-Agent", userAgent)
-                setRequestProperty("Origin", "https://music.youtube.com")
-                setRequestProperty("Referer", "https://music.youtube.com/")
+                setRequestProperty("Origin", origin)
+                setRequestProperty("Referer", "$origin/")
                 // 0.5.40: the per-request headers InterTune's
                 // InnerTube sends on every call (the old code
                 // sent none of these).
-                setRequestProperty("X-Origin", "https://music.youtube.com")
+                setRequestProperty("X-Origin", origin)
                 setRequestProperty(
                     "X-YouTube-Client-Name",
-                    body.optJSONObject("context")?.optJSONObject("client")
-                        ?.optString("clientName", "WEB_REMIX") ?: "WEB_REMIX"
+                    clientNameHeader
+                        ?: body.optJSONObject("context")
+                            ?.optJSONObject("client")
+                            ?.optString("clientName", "WEB_REMIX")
+                        ?: "WEB_REMIX"
                 )
                 setRequestProperty(
                     "X-YouTube-Client-Version",
@@ -777,10 +790,10 @@ object InnertubeClient {
                 if (auth.visitorData.isNotBlank()) {
                     setRequestProperty("X-Goog-Visitor-Id", auth.visitorData)
                 }
-                if (auth.cookie.isNotBlank()) {
+                if (sendAuth && auth.cookie.isNotBlank()) {
                     setRequestProperty("Cookie", auth.cookie)
                 }
-                if (auth.hasSapCookie) {
+                if (sendAuth && auth.hasSapCookie) {
                     // The account index the session belongs to:
                     // SESSION_INDEX from window.yt.config_, the
                     // same value Metrolist sends as authUser
@@ -797,8 +810,13 @@ object InnertubeClient {
                         auth.sessionIndex.toString()
                     )
                 }
-                OnlineAuthStore.sapisidHashHeader(auth)?.let { header ->
-                    setRequestProperty("Authorization", header)
+                if (sendAuth) {
+                    OnlineAuthStore.sapisidHashHeader(auth)
+                        ?.let { header ->
+                            setRequestProperty(
+                                "Authorization", header
+                            )
+                        }
                 }
             }
             connection.outputStream.use { out ->
@@ -2285,6 +2303,771 @@ object InnertubeClient {
             durationMs = 0L,
             thumbnailUrl = bestThumbnail(row)
         )
+    }
+
+    /**
+     * Related / Up Next tracks for [videoId] (0.5.77 autoplay):
+     * the automix ("RDAMVM") panel YouTube Music itself queues
+     * after this song. The seed song is excluded; order is
+     * YouTube's. Empty on any failure - autoplay then simply
+     * stops instead of guessing.
+     */
+    suspend fun relatedTracks(
+        videoId: String,
+        auth: OnlineAuthState
+    ): List<OnlineTrack> {
+        val response = nextRows(videoId, auth) ?: return emptyList()
+        val rows = ArrayList<JSONObject>()
+        findObjects(response, "playlistPanelVideoRenderer", rows)
+        val out = LinkedHashMap<String, OnlineTrack>()
+        for (row in rows) {
+            val id = row.optString("videoId")
+            if (id.isBlank() || id == videoId || out.containsKey(id)) {
+                continue
+            }
+            val title = runsText(row.optJSONObject("title"))
+            if (title.isBlank()) continue
+            val byline = runsText(
+                row.optJSONObject("longBylineText")
+                    ?: row.optJSONObject("shortBylineText")
+            )
+            out[id] = OnlineTrack(
+                videoId = id,
+                title = title,
+                artist = byline.split(" \u2022 ").firstOrNull()
+                    ?.trim().orEmpty(),
+                album = "",
+                durationMs = parseDurationMs(
+                    runsText(row.optJSONObject("lengthText"))
+                ),
+                thumbnailUrl = bestThumbnail(row)
+            )
+        }
+        // The related shelf below the panel uses list rows; merge
+        // anything playable the panel did not already give us.
+        for (track in collectTracksAnywhere(response)) {
+            if (track.videoId != videoId &&
+                !out.containsKey(track.videoId) &&
+                track.title.isNotBlank()
+            ) {
+                out[track.videoId] = track
+            }
+        }
+        return out.values.toList()
+    }
+
+    /** Compact count text ("1.2K", "4.2M"); null when unparsable. */
+    private fun formatLikeCount(raw: String?): String? {
+        val text = raw?.trim().orEmpty()
+        if (text.isBlank()) return null
+        // Already abbreviated by YouTube ("1.2K", "4.2M").
+        if (Regex("^[0-9][0-9,.]*[KMB]$", RegexOption.IGNORE_CASE)
+                .matches(text)
+        ) {
+            return text.uppercase()
+        }
+        val number = text.replace(",", "").toLongOrNull()
+            ?: return null
+        if (number < 1000L) return number.toString()
+        val units = listOf("K", "M", "B")
+        var value = number.toDouble()
+        var unit = -1
+        while (value >= 1000.0 && unit < units.lastIndex) {
+            value /= 1000.0
+            unit++
+        }
+        var rounded = kotlin.math.round(value * 10.0) / 10.0
+        if (rounded >= 1000.0 && unit < units.lastIndex) {
+            rounded /= 1000.0
+            unit++
+        }
+        val shown = if (rounded % 1.0 == 0.0) {
+            rounded.toLong().toString()
+        } else {
+            String.format(
+                java.util.Locale.US, "%.1f", rounded
+            )
+        }
+        return shown + units[unit]
+    }
+
+    /** What one /next answer carried, for the count chain. */
+    private data class LikeParse(
+        val like: String?,
+        val dislike: String?,
+        val likeSource: String,
+        val sawAccessibilityText: Boolean,
+        val likeStatus: String?,
+        val hasSegmented: Boolean,
+        val hasEntity: Boolean,
+        val hasLikeRenderer: Boolean,
+        val hasToggleRenderer: Boolean
+    )
+
+    /**
+     * Parse like / dislike counts out of one /next answer.
+     *
+     * Where the count really lives (0.5.90): the segmented
+     * like button in playerOverlays.playerOverlayRenderer
+     * .videoActionBar.videoActionBarViewModel.buttons[]
+     * .buttonViewModel.segmentedLikeDislikeButtonViewModel
+     * .likeCountEntity, whose
+     * likeCountIf{Indifferent,Liked,Disliked}Number fields
+     * hold the raw count for each account state (the
+     * matching one is picked using likeButtonRenderer's
+     * likeStatus). Fallbacks, all scoped to the like/dislike
+     * button subtrees so a comment count can never leak in:
+     * the button view model's numeric title, accessibility
+     * text ("like this video along with 4,209,059 other
+     * people", "1.2K likes"), the older toggleButtonRenderer
+     * (iconType LIKE/DISLIKE + default/toggled text), and
+     * legacy likeCount/dislikeCount inside those subtrees.
+     */
+    private fun parseLikeCounts(
+        response: JSONObject,
+        videoId: String
+    ): LikeParse {
+        var like: String? = null
+        var dislike: String? = null
+        var likeSource = ""
+        var sawAccessibilityText = false
+
+        fun countText(value: Any?): String? = when (value) {
+            is String -> formatLikeCount(value)
+            is Number -> formatLikeCount(value.toLong().toString())
+            is JSONObject -> formatLikeCount(
+                runsText(value).trim().ifBlank {
+                    value.optString("simpleText").trim()
+                }
+            )
+            else -> null
+        }
+
+        val segmented = ArrayList<JSONObject>()
+        findObjects(
+            response, "segmentedLikeDislikeButtonViewModel",
+            segmented
+        )
+        val likeRenderers = ArrayList<JSONObject>()
+        findObjects(response, "likeButtonRenderer", likeRenderers)
+        val toggleRenderers = ArrayList<JSONObject>()
+        findObjects(
+            response, "toggleButtonRenderer", toggleRenderers
+        )
+        val entities = ArrayList<JSONObject>()
+        findObjects(response, "likeCountEntity", entities)
+
+        // Account state for this video, so the entity field
+        // that already includes/excludes the user's own like
+        // is the one shown (never off by one).
+        val likeStatus = likeRenderers.firstOrNull {
+            it.optJSONObject("target")?.optString("videoId") ==
+                videoId
+        }?.optString("likeStatus")?.takeIf { it.isNotBlank() }
+            ?: likeRenderers.firstNotNullOfOrNull {
+                it.optString("likeStatus")
+                    .takeIf { status -> status.isNotBlank() }
+            }
+
+        // 1) likeCountEntity raw numbers.
+        val entityKeys = when (likeStatus) {
+            "LIKE" -> listOf(
+                "likeCountIfLikedNumber",
+                "likeCountIfIndifferentNumber",
+                "likeCountIfDislikedNumber"
+            )
+            "DISLIKE" -> listOf(
+                "likeCountIfDislikedNumber",
+                "likeCountIfIndifferentNumber",
+                "likeCountIfLikedNumber"
+            )
+            else -> listOf(
+                "likeCountIfIndifferentNumber",
+                "likeCountIfLikedNumber",
+                "likeCountIfDislikedNumber"
+            )
+        } + listOf(
+            "expandedLikeCountIfIndifferentNumber",
+            "expandedLikeCountIfLikedNumber",
+            "expandedLikeCountIfDislikedNumber",
+            "likeCountNumber"
+        )
+        for (entity in entities) {
+            if (like != null) break
+            for (key in entityKeys) {
+                val parsed = countText(entity.opt(key))
+                if (parsed != null) {
+                    like = parsed
+                    likeSource = "likeCountEntity.$key"
+                    break
+                }
+            }
+            if (dislike == null) {
+                dislike = countText(
+                    entity.opt("dislikeCountIfIndifferentNumber")
+                ) ?: countText(
+                    entity.opt("dislikeCountNumber")
+                )
+            }
+        }
+
+        // 2) Button title / accessibility text, scoped to the
+        // segmented button subtree.
+        fun scanAccessibility(value: Any?) {
+            when (value) {
+                is JSONObject -> {
+                    val icon = value.optString("iconName")
+                        .uppercase()
+                    val title = value.optString("title")
+                    if (title.isNotBlank() &&
+                        (icon.startsWith("LIKE") ||
+                            icon.startsWith("DISLIKE"))
+                    ) {
+                        val parsed = formatLikeCount(title)
+                        if (parsed != null) {
+                            if (icon.startsWith("DISLIKE")) {
+                                if (dislike == null) {
+                                    dislike = parsed
+                                }
+                            } else if (like == null) {
+                                like = parsed
+                                likeSource =
+                                    "segmented button title"
+                            }
+                        }
+                    }
+                    val texts = listOf(
+                        value.optString("accessibilityText"),
+                        value.optJSONObject("accessibilityData")
+                            ?.optString("label").orEmpty(),
+                        value.optJSONObject("accessibility")
+                            ?.optJSONObject("accessibilityData")
+                            ?.optString("label").orEmpty()
+                    )
+                    for (text in texts) {
+                        if (text.isBlank()) continue
+                        sawAccessibilityText = true
+                        val alongWith = Regex(
+                            "along with ([0-9][0-9,]*) other",
+                            RegexOption.IGNORE_CASE
+                        ).find(text)
+                        if (like == null && alongWith != null) {
+                            like = formatLikeCount(
+                                alongWith.groupValues[1]
+                            )
+                            if (like != null) {
+                                likeSource = "accessibility text"
+                            }
+                        }
+                        val likesLabel = Regex(
+                            "^([0-9][0-9,.]*[KMB]?) likes?$",
+                            RegexOption.IGNORE_CASE
+                        ).find(text.trim())
+                        if (like == null && likesLabel != null) {
+                            like = formatLikeCount(
+                                likesLabel.groupValues[1]
+                            )
+                            if (like != null) {
+                                likeSource = "accessibility label"
+                            }
+                        }
+                        val dislikesLabel = Regex(
+                            "^([0-9][0-9,.]*[KMB]?) dislikes?$",
+                            RegexOption.IGNORE_CASE
+                        ).find(text.trim())
+                        if (dislike == null &&
+                            dislikesLabel != null
+                        ) {
+                            dislike = formatLikeCount(
+                                dislikesLabel.groupValues[1]
+                            )
+                        }
+                    }
+                    val keys = value.keys()
+                    while (keys.hasNext()) {
+                        scanAccessibility(value.opt(keys.next()))
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until value.length()) {
+                        scanAccessibility(value.opt(i))
+                    }
+                }
+            }
+        }
+        for (node in segmented) scanAccessibility(node)
+
+        // 3) Older toggleButtonRenderer (iconType + text).
+        for (toggle in toggleRenderers) {
+            val icon = toggle.optString("iconType").uppercase()
+            if (!icon.startsWith("LIKE") &&
+                !icon.startsWith("DISLIKE")
+            ) {
+                continue
+            }
+            val parsed = countText(
+                toggle.optJSONObject("defaultText")
+            ) ?: countText(toggle.optJSONObject("toggledText"))
+            if (parsed == null) continue
+            if (icon.startsWith("DISLIKE")) {
+                if (dislike == null) dislike = parsed
+            } else if (like == null) {
+                like = parsed
+                likeSource = "toggleButtonRenderer text"
+            }
+        }
+
+        // 4) Legacy likeCount/dislikeCount, only inside the
+        // like-button subtrees (never anywhere in the answer,
+        // where a comment's count could be picked up).
+        fun scanLegacy(value: Any?) {
+            when (value) {
+                is JSONObject -> {
+                    if (like == null && value.has("likeCount")) {
+                        like = countText(value.opt("likeCount"))
+                        if (like != null) {
+                            likeSource = "legacy likeCount"
+                        }
+                    }
+                    if (dislike == null &&
+                        value.has("dislikeCount")
+                    ) {
+                        dislike =
+                            countText(value.opt("dislikeCount"))
+                    }
+                    val keys = value.keys()
+                    while (keys.hasNext()) {
+                        scanLegacy(value.opt(keys.next()))
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until value.length()) {
+                        scanLegacy(value.opt(i))
+                    }
+                }
+            }
+        }
+        for (node in segmented) scanLegacy(node)
+        for (node in likeRenderers) scanLegacy(node)
+
+        return LikeParse(
+            like = like,
+            dislike = dislike,
+            likeSource = likeSource,
+            sawAccessibilityText = sawAccessibilityText,
+            likeStatus = likeStatus,
+            hasSegmented = segmented.isNotEmpty(),
+            hasEntity = entities.isNotEmpty(),
+            hasLikeRenderer = likeRenderers.isNotEmpty(),
+            hasToggleRenderer = toggleRenderers.isNotEmpty()
+        )
+    }
+
+    // Like-count cache (0.5.93), memory only: counts move
+    // slowly, and re-opening the player / sign-in landing
+    // must not re-ask three services for the same song.
+    // Positive answers keep 6 h, "no count anywhere" 10 min
+    // (so a transient failure heals without hammering).
+    private data class CachedLikeCounts(
+        val like: String?,
+        val dislike: String?,
+        val expiresAtMs: Long
+    )
+
+    private val likeCountsCache =
+        LinkedHashMap<String, CachedLikeCounts>()
+
+    @Synchronized
+    private fun cachedLikeCounts(
+        key: String
+    ): Pair<String?, String?>? {
+        val hit = likeCountsCache[key] ?: return null
+        if (System.currentTimeMillis() > hit.expiresAtMs) {
+            likeCountsCache.remove(key)
+            return null
+        }
+        return hit.like to hit.dislike
+    }
+
+    @Synchronized
+    private fun storeLikeCounts(
+        key: String,
+        like: String?,
+        dislike: String?
+    ) {
+        val ttlMs = if (like != null || dislike != null) {
+            6L * 60L * 60L * 1000L
+        } else {
+            10L * 60L * 1000L
+        }
+        likeCountsCache[key] = CachedLikeCounts(
+            like, dislike,
+            System.currentTimeMillis() + ttlMs
+        )
+        while (likeCountsCache.size > 128) {
+            likeCountsCache.remove(likeCountsCache.keys.first())
+        }
+    }
+
+    // Plain YouTube WEB client (0.5.93 fallback). Public
+    // web Innertube key, the same one public clients use;
+    // not a secret and not tied to any account. The WEB
+    // /next answer carries the segmented like button with
+    // likeCountEntity that the WEB_REMIX (Music) answer
+    // omits (user log 2026-12-31: playerOverlays,
+    // likeButtonRenderer, toggleButtonRenderer and
+    // likeStatus=LIKE present, but videoActionBar /
+    // segmentedLikeDislikeButtonViewModel / likeCountEntity
+    // / accessibilityText all absent).
+    private const val WEB_API_KEY =
+        "AIza" + "SyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+    private const val WEB_BASE_URL =
+        "https://www.youtube.com/youtubei/v1/"
+    private const val WEB_CLIENT_VERSION = "2.20240726.00.00"
+    private const val WEB_USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+            "AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/126.0.0.0 Safari/537.36"
+
+    /**
+     * WEB-client /next for the like count only. Anonymous:
+     * no account cookie, no SAPISIDHASH, no onBehalfOfUser
+     * (sendAuth=false) - the count is public, and the
+     * Music session must not leak to another origin.
+     * visitorData (not a secret) rides along so the bot
+     * check sees the same visitor the app already is.
+     * 5 s timeouts; null on any failure.
+     */
+    private suspend fun webNextLikeParse(
+        videoId: String,
+        auth: OnlineAuthState
+    ): LikeParse? = withContext(Dispatchers.IO) {
+        val client = JSONObject()
+            .put("clientName", "WEB")
+            .put("clientVersion", WEB_CLIENT_VERSION)
+            .put("hl", "en")
+            .put("gl", "US")
+        if (auth.visitorData.isNotBlank()) {
+            client.put("visitorData", auth.visitorData)
+        }
+        val body = JSONObject()
+            .put(
+                "context",
+                JSONObject().put("client", client)
+            )
+            .put("videoId", videoId)
+            .put("racyCheckOk", true)
+            .put("contentCheckOk", true)
+        val outcome = postDetailed(
+            endpoint = "next",
+            body = body,
+            auth = auth,
+            userAgent = WEB_USER_AGENT,
+            connectTimeoutMs = 5_000,
+            readTimeoutMs = 5_000,
+            baseUrl = WEB_BASE_URL,
+            apiKey = WEB_API_KEY,
+            origin = "https://www.youtube.com",
+            sendAuth = false,
+            // X-YouTube-Client-Name is the numeric client id
+            // on the web (1 = WEB), not the name string.
+            clientNameHeader = "1"
+        )
+        val json = outcome.json
+        if (outcome.status != HttpURLConnection.HTTP_OK ||
+            json == null
+        ) {
+            AppLog.info(
+                "Likes",
+                "WEB /next gave no usable answer (status " +
+                    outcome.status + "); trying the next " +
+                    "fallback. No count invented."
+            )
+            null
+        } else {
+            parseLikeCounts(json, videoId)
+        }
+    }
+
+    /**
+     * Last fallback: Return YouTube Dislike
+     * (https://returnyoutubedislike.com), the public API
+     * that estimates the dislike count YouTube stopped
+     * publishing. Only the videoId is sent - no account,
+     * no cookie. 5 s timeouts; nulls on any failure, and
+     * an all-zero answer counts as "no data", never shown
+     * as a real 0 / 0.
+     */
+    private suspend fun returnYouTubeDislikeCounts(
+        videoId: String
+    ): Pair<String?, String?> = withContext(Dispatchers.IO) {
+        var connection: HttpURLConnection? = null
+        try {
+            val encoded = java.net.URLEncoder.encode(
+                videoId, "UTF-8"
+            )
+            connection = (URL(
+                "https://returnyoutubedislikeapi.com" +
+                    "/votes?videoId=" + encoded
+            ).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5_000
+                readTimeout = 5_000
+                setRequestProperty(
+                    "User-Agent",
+                    "Hibiki (Android; " +
+                        "+https://github.com/" +
+                        "paradox1905006/Hibiki)"
+                )
+                setRequestProperty("Accept", "application/json")
+            }
+            if (connection.responseCode !=
+                HttpURLConnection.HTTP_OK
+            ) {
+                return@withContext null to null
+            }
+            val text = connection.inputStream
+                .bufferedReader(Charsets.UTF_8)
+                .use { it.readText() }
+            val json = JSONObject(text)
+            val likes = if (json.has("likes")) {
+                json.optLong("likes", -1L)
+            } else {
+                -1L
+            }
+            val dislikes = if (json.has("dislikes")) {
+                json.optLong("dislikes", -1L)
+            } else {
+                -1L
+            }
+            if (likes <= 0L && dislikes <= 0L) {
+                return@withContext null to null
+            }
+            val like = if (likes >= 0L) {
+                formatLikeCount(likes.toString())
+            } else {
+                null
+            }
+            val dislike = if (dislikes >= 0L) {
+                formatLikeCount(dislikes.toString())
+            } else {
+                null
+            }
+            like to dislike
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Fail silently: counts hide, playback never
+            // waits on this. No URL / response in the log.
+            AppLog.info(
+                "Likes",
+                "Return YouTube Dislike gave no count; " +
+                    "counts stay hidden. Never invented."
+            )
+            null to null
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    /**
+     * Like / dislike counts for [videoId] beside the player
+     * thumbs, as a real fallback chain (0.5.93) - the
+     * YouTube Music /next answer alone carries no count
+     * (user log 2026-12-31, see WEB_API_KEY above), so the
+     * count never showed:
+     *
+     * 1. YouTube Music /next (WEB_REMIX), parsed as before.
+     * 2. Plain YouTube WEB /next, same parser - its answer
+     *    carries the segmented like button / likeCountEntity.
+     * 3. Return YouTube Dislike API (only when
+     *    [returnYouTubeDislikeEnabled], Settings toggle,
+     *    default on) - the only source of a dislike count,
+     *    since YouTube does not publish one.
+     *
+     * Each step only fills what is still missing, so a
+     * YouTube-reported like count is never replaced by an
+     * estimate. Counts are never invented: when nothing
+     * answers, both stay null and hidden, and Settings >
+     * Logs records which fields were present/absent in the
+     * Music answer (field names and the likeStatus enum
+     * only - no URLs, cookies or response content) plus
+     * the source of any count shown. Runs off the playback
+     * path; every step is timeout-bounded and failures are
+     * silent.
+     */
+    suspend fun likeCounts(
+        videoId: String,
+        auth: OnlineAuthState,
+        returnYouTubeDislikeEnabled: Boolean = true
+    ): Pair<String?, String?> {
+        if (videoId.isBlank()) return null to null
+        val cacheKey =
+            videoId + "|ryd=" + returnYouTubeDislikeEnabled
+        cachedLikeCounts(cacheKey)?.let { return it }
+
+        var like: String? = null
+        var dislike: String? = null
+        var likeVia = ""
+        var dislikeVia = ""
+
+        // 1) YouTube Music /next.
+        val musicResponse = nextRows(videoId, auth)
+        val musicParse = musicResponse?.let {
+            parseLikeCounts(it, videoId)
+        }
+        if (musicParse != null) {
+            like = musicParse.like
+            dislike = musicParse.dislike
+            if (like != null) {
+                likeVia = "YTM /next (" +
+                    musicParse.likeSource + ")"
+            }
+            if (dislike != null) dislikeVia = "YTM /next"
+        }
+
+        // 2) Plain YouTube WEB /next, for a missing like.
+        if (like == null) {
+            val webParse = webNextLikeParse(videoId, auth)
+            if (webParse != null) {
+                if (webParse.like != null) {
+                    like = webParse.like
+                    likeVia = "WEB /next (" +
+                        webParse.likeSource + ")"
+                }
+                if (dislike == null &&
+                    webParse.dislike != null
+                ) {
+                    dislike = webParse.dislike
+                    dislikeVia = "WEB /next"
+                }
+            }
+        }
+
+        // 3) Return YouTube Dislike, for whatever is still
+        // missing (in practice the dislike count).
+        if ((like == null || dislike == null) &&
+            returnYouTubeDislikeEnabled
+        ) {
+            val (rydLike, rydDislike) =
+                returnYouTubeDislikeCounts(videoId)
+            if (like == null && rydLike != null) {
+                like = rydLike
+                likeVia = "Return YouTube Dislike"
+            }
+            if (dislike == null && rydDislike != null) {
+                dislike = rydDislike
+                dislikeVia = "Return YouTube Dislike"
+            }
+        }
+
+        if (like != null || dislike != null) {
+            AppLog.info(
+                "Likes",
+                "Likes: " + (like ?: "hidden") +
+                    " via " + likeVia.ifBlank { "none" } +
+                    "; dislikes: " + (dislike ?: "hidden") +
+                    " via " + dislikeVia.ifBlank { "none" } +
+                    "."
+            )
+        } else {
+            fun present(flag: Boolean) =
+                if (flag) "present" else "absent"
+            val musicDetail = if (musicResponse == null ||
+                musicParse == null
+            ) {
+                "YTM /next gave no response"
+            } else {
+                "YTM /next: playerOverlays=" +
+                    present(musicResponse.has("playerOverlays")) +
+                    ", videoActionBar=" + present(
+                        ArrayList<JSONObject>().also {
+                            findObjects(
+                                musicResponse,
+                                "videoActionBar", it
+                            )
+                        }.isNotEmpty()
+                    ) +
+                    ", segmentedLikeDislikeButtonViewModel=" +
+                    present(musicParse.hasSegmented) +
+                    ", likeCountEntity=" +
+                    present(musicParse.hasEntity) +
+                    ", likeButtonRenderer=" +
+                    present(musicParse.hasLikeRenderer) +
+                    ", toggleButtonRenderer=" +
+                    present(musicParse.hasToggleRenderer) +
+                    ", accessibilityText=" +
+                    present(musicParse.sawAccessibilityText) +
+                    ", likeStatus=" +
+                    (musicParse.likeStatus ?: "absent")
+            }
+            AppLog.info(
+                "Likes",
+                "No like count anywhere: " + musicDetail +
+                    "; WEB /next and " +
+                    if (returnYouTubeDislikeEnabled) {
+                        "Return YouTube Dislike also gave none"
+                    } else {
+                        "Return YouTube Dislike is off in " +
+                            "Settings"
+                    } +
+                    ". Counts stay hidden; never invented."
+            )
+        }
+        storeLikeCounts(cacheKey, like, dislike)
+        return like to dislike
+    }
+
+    /**
+     * Taste-based suggestions (0.5.77): searches seeded by the
+     * user's own Stats top artists / songs, interleaved so one
+     * artist cannot fill the whole shelf. Signed-in home shelves
+     * already carry YouTube's own taste picks; this is Hibiki's
+     * own-history shelf on top of them. Empty when there is no
+     * listening history yet or every search fails.
+     */
+    suspend fun tasteSuggestions(
+        auth: OnlineAuthState,
+        topArtists: List<String>,
+        topSongs: List<Pair<String, String>>
+    ): List<OnlineTrack> {
+        val queries = ArrayList<String>()
+        topArtists.take(3).forEach { artist ->
+            if (artist.isNotBlank()) queries.add(artist)
+        }
+        topSongs.take(2).forEach { (title, artist) ->
+            val q = listOf(title, artist)
+                .filter { it.isNotBlank() }.joinToString(" ")
+            if (q.isNotBlank()) queries.add(q)
+        }
+        if (queries.isEmpty()) return emptyList()
+        val buckets = ArrayList<List<OnlineTrack>>()
+        for (query in queries) {
+            val found = try {
+                search(query, auth)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                emptyList()
+            }
+            if (found.isNotEmpty()) buckets.add(found)
+        }
+        val out = LinkedHashMap<String, OnlineTrack>()
+        var round = 0
+        while (out.size < 20) {
+            var added = false
+            for (bucket in buckets) {
+                val track = bucket.getOrNull(round) ?: continue
+                if (!out.containsKey(track.videoId)) {
+                    out[track.videoId] = track
+                    added = true
+                    if (out.size >= 20) break
+                }
+            }
+            if (!added) break
+            round++
+        }
+        return out.values.toList()
     }
 
     /**

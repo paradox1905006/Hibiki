@@ -41,6 +41,12 @@ object CompanionStore {
         }
     }
 
+    /** Re-read from prefs after a backup restore (0.5.77). */
+    fun reload(context: Context) {
+        synchronized(this) { loaded = false }
+        init(context)
+    }
+
     fun update(context: Context, choice: CompanionChoice) {
         init(context)
         _choice.value = choice
@@ -72,6 +78,12 @@ object WaifuThemeStore {
             )
             loaded = true
         }
+    }
+
+    /** Re-read from prefs after a backup restore (0.5.77). */
+    fun reload(context: Context) {
+        synchronized(this) { loaded = false }
+        init(context)
     }
 
     fun setEnabled(context: Context, enabled: Boolean) {
